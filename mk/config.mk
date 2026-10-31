@@ -124,7 +124,27 @@ AUDIODEV ?= pa
 
 QEMU_SERIAL_FLAGS := -serial stdio
 
-QEMU_FLAGS := 	-m 2048 \
+# ==================================================
+#            BIOS & BOOT FIRMWARE
+# ==================================================
+
+# Optional complete BIOS image (not the <32 KiB payload; e.g. IPO_BIOS/build/bios.bin)
+BIOS ?=
+
+# Optional custom Boot Firmware (e.g. make run BOOT_FIRMWARE=../IPO_Boot_Firmware/build/boot_firmware.bin)
+BOOT_FIRMWARE  ?=
+
+# If both are specified, BOOT_FIRMWARE takes precedence. Either selected file is attached as the system BIOS ROM.
+ifneq ($(BOOT_FIRMWARE),)
+  QEMU_BIOS_FLAGS := -bios $(BOOT_FIRMWARE)
+else ifneq ($(BIOS),)
+  QEMU_BIOS_FLAGS := -bios $(BIOS)
+endif
+
+CPU ?= pentium3
+
+QEMU_FLAGS := 	-M pc -cpu $(CPU) -m 2048 \
+				$(QEMU_BIOS_FLAGS) \
 				-drive format=raw,file=$(OS_IMAGE),if=ide,index=0,file.locking=off \
               	-drive format=raw,file=$(DISK_IMG),if=ide,index=1,file.locking=off \
                	-cdrom $(DISK_ISO) \
