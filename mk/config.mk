@@ -141,7 +141,7 @@ else ifneq ($(BIOS),)
   QEMU_BIOS_FLAGS := -bios $(BIOS)
 endif
 
-CPU ?= pentium3
+CPU ?= pentium3,+rdrand
 
 QEMU_FLAGS := 	-M pc -cpu $(CPU) -m 2048 \
 				$(QEMU_BIOS_FLAGS) \
