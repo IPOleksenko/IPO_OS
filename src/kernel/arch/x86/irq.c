@@ -1,8 +1,13 @@
 #include <kernel/irq.h>
 #include <kernel/process.h>
 #include <kernel/smp.h>
+#include <driver/audio_core.h>
+#include <file_system/ipo_fs.h>
+#include <wm.h>
+#include <driver/input/keyboard.h>
 #include <memory/kmalloc.h>
 #include <system/timer.h>
+#include <stdio.h>
 #include <ioport.h>
 #include <string.h>
 
@@ -14,7 +19,7 @@
 typedef struct {
     bool active;
     uint32_t handle;
-    uint8_t irq;
+    uint32_t irq;
     uint32_t owner_pid;
     irq_handler_fn_t fn;
     void *ctx;
@@ -23,7 +28,7 @@ typedef struct {
 typedef struct {
     bool active;
     uint32_t handle;
-    uint8_t irq;
+    uint32_t irq;
     uint32_t owner_pid;
     uint32_t pending;
     uint64_t last_ms;
@@ -82,34 +87,36 @@ static void pic_set_mask_bit(uint8_t irq, bool masked) {
 }
 
 static bool irq_enable_locked(uint8_t irq) {
-    if (irq < IRQ_MIN_LINE || irq > IRQ_MAX_LINE) return false;
     if (!irq_ensure_line_cap_locked(irq)) return false;
     if (s_irq_enable_refs[irq] == 0u) {
-        if (irq >= 8u) {
-            if (s_cascade_refs == 0u) {
-                pic_set_mask_bit(2u, false);
+        if (irq > 0u && irq < 16u) {
+            if (irq >= 8u) {
+                if (s_cascade_refs == 0u) {
+                    pic_set_mask_bit(2u, false);
+                }
+                s_cascade_refs++;
             }
-            s_cascade_refs++;
+            pic_set_mask_bit(irq, false);
         }
-        pic_set_mask_bit(irq, false);
     }
     s_irq_enable_refs[irq]++;
     return true;
 }
 
 static bool irq_disable_locked(uint8_t irq) {
-    if (irq < IRQ_MIN_LINE || irq > IRQ_MAX_LINE) return false;
     if (!s_irq_enable_refs || (size_t)irq >= s_irq_line_cap) return false;
     if (s_irq_enable_refs[irq] == 0u) return false;
     s_irq_enable_refs[irq]--;
     if (s_irq_enable_refs[irq] == 0u) {
-        if (irq != 2u || s_cascade_refs == 0u) {
-            pic_set_mask_bit(irq, true);
-        }
-        if (irq >= 8u && s_cascade_refs > 0u) {
-            s_cascade_refs--;
-            if (s_cascade_refs == 0u && s_irq_enable_refs[2u] == 0u) {
-                pic_set_mask_bit(2u, true);
+        if (irq > 0u && irq < 16u) {
+            if (irq != 2u || s_cascade_refs == 0u) {
+                pic_set_mask_bit(irq, true);
+            }
+            if (irq >= 8u && s_cascade_refs > 0u) {
+                s_cascade_refs--;
+                if (s_cascade_refs == 0u && s_irq_enable_refs[2u] == 0u) {
+                    pic_set_mask_bit(2u, true);
+                }
             }
         }
     }
@@ -118,7 +125,7 @@ static bool irq_disable_locked(uint8_t irq) {
 
 void irq_init(void) {
     spinlock_init(&s_irq_lock);
-    (void)irq_ensure_line_cap_locked(15u);
+    (void)irq_ensure_line_cap_locked(0u);
     if (s_irq_counts && s_irq_line_cap > 0u) {
         memset((void *)s_irq_counts, 0, s_irq_line_cap * sizeof(uint32_t));
     }
@@ -169,27 +176,27 @@ static bool irq_ensure_slot(void **arr_ptr, uint32_t *cap_ptr, size_t elem_size,
 }
 
 void irq_common_dispatch(uint32_t irq) {
-    if (irq == 7u) {
-        outb(PIC1_CMD, 0x0Bu);
-        io_wait();
-        if ((inb(PIC1_CMD) & 0x80u) == 0u) {
-            return;
+    if (irq < 16u) {
+        if (irq == 7u) {
+            outb(PIC1_CMD, 0x0Bu);
+            io_wait();
+            if ((inb(PIC1_CMD) & 0x80u) == 0u) {
+                return;
+            }
+        } else if (irq == 15u) {
+            outb(PIC2_CMD, 0x0Bu);
+            io_wait();
+            if ((inb(PIC2_CMD) & 0x80u) == 0u) {
+                outb(PIC1_CMD, 0x20u);
+                return;
+            }
         }
-    } else if (irq == 15u) {
-        outb(PIC2_CMD, 0x0Bu);
-        io_wait();
-        if ((inb(PIC2_CMD) & 0x80u) == 0u) {
-            outb(PIC1_CMD, 0x20u);
-            return;
+
+        if (irq >= 8u) {
+            outb(PIC2_CMD, 0x20u);
         }
+        outb(PIC1_CMD, 0x20u);
     }
-
-    if (irq >= 8u) {
-        outb(PIC2_CMD, 0x20u);
-    }
-    outb(PIC1_CMD, 0x20u);
-
-    if (irq >= 16u) return;
 
     ipo_reg_t flags = spin_lock_irqsave(&s_irq_lock);
     if (s_irq_counts && (size_t)irq < s_irq_line_cap) {
@@ -198,17 +205,14 @@ void irq_common_dispatch(uint32_t irq) {
     uint64_t now_ms = timer_millis();
 
     for (uint32_t i = 0; i < s_sub_cap; i++) {
-        if (s_subs[i].active && s_subs[i].irq == (uint8_t)irq) {
+        if (s_subs[i].active && s_subs[i].irq == irq) {
             s_subs[i].pending++;
             s_subs[i].last_ms = now_ms;
         }
     }
 
-    process_shared_ctx_t *sctx = process_get_shared_context();
-    uint32_t active_pid = 0;
-    if (sctx && sctx->magic == PROCESS_SHARED_MAGIC && sctx->current_process) {
-        active_pid = sctx->current_process->pid;
-    }
+    process_t *cur_p = process_get_current();
+    uint32_t active_pid = cur_p ? cur_p->pid : 0u;
 
     /* Walk handlers in ascending handle order without holding s_irq_lock during callbacks */
     uint32_t min_handle = 0u;
@@ -219,7 +223,7 @@ void irq_common_dispatch(uint32_t irq) {
         bool found = false;
 
         for (uint32_t i = 0; i < s_handler_cap; i++) {
-            if (!s_handlers[i].active || s_handlers[i].irq != (uint8_t)irq || !s_handlers[i].fn) {
+            if (!s_handlers[i].active || s_handlers[i].irq != irq || !s_handlers[i].fn) {
                 continue;
             }
             if (s_handlers[i].owner_pid != 0u && s_handlers[i].owner_pid != active_pid) {
@@ -240,10 +244,30 @@ void irq_common_dispatch(uint32_t irq) {
         if (best_handle == UINT32_MAX) break;
     }
     spin_unlock_irqrestore(&s_irq_lock, flags);
+
+    if (irq == 1u && process_is_batch_active() && process_in_process_context() &&
+        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
+        process_t *cur = process_get_current();
+        process_t *fg = process_get_foreground();
+        if (keyboard_consume_ctrl_c_preempt() || (cur && fg && cur != fg)) {
+            process_yield_kernel();
+        }
+    }
+
+    if (irq == 12u && wm_session_active() && process_is_batch_active() &&
+        process_in_process_context() && !putchar_is_locked() &&
+        !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
+        process_yield_kernel();
+    }
+
+    if (irq == 5u && audio_has_pending_work() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked() &&
+        process_is_batch_active() && process_in_process_context() && !putchar_is_locked()) {
+        process_yield_kernel();
+    }
 }
 
 uint32_t irq_register_handler(uint8_t irq, irq_handler_fn_t fn, void *ctx, uint32_t owner_pid) {
-    if (irq < IRQ_MIN_LINE || irq > IRQ_MAX_LINE || !fn) return 0u;
+    if (!fn) return 0u;
 
     ipo_reg_t flags = spin_lock_irqsave(&s_irq_lock);
 
@@ -293,8 +317,6 @@ int irq_unregister_handler(uint32_t handle, uint32_t caller_pid) {
 }
 
 uint32_t irq_subscribe(uint8_t irq, uint32_t owner_pid) {
-    if (irq < IRQ_MIN_LINE || irq > IRQ_MAX_LINE) return 0u;
-
     ipo_reg_t flags = spin_lock_irqsave(&s_irq_lock);
 
     uint32_t slot = 0;
@@ -343,6 +365,9 @@ int irq_unsubscribe(uint32_t handle, uint32_t caller_pid) {
 
 uint32_t irq_poll(uint32_t handle, uint32_t caller_pid, uint32_t *out_total, uint64_t *out_last_ms) {
     if (handle == 0u) return 0u;
+    uint32_t total = 0u;
+    uint64_t last_ms = 0u;
+    bool found = false;
     ipo_reg_t flags = spin_lock_irqsave(&s_irq_lock);
 
     uint32_t pending = 0u;
@@ -351,16 +376,19 @@ uint32_t irq_poll(uint32_t handle, uint32_t caller_pid, uint32_t *out_total, uin
             (caller_pid == 0u || s_subs[i].owner_pid == caller_pid)) {
             pending = s_subs[i].pending;
             s_subs[i].pending = 0u;
-            if (out_total) {
-                *out_total = (s_irq_counts && (size_t)s_subs[i].irq < s_irq_line_cap)
-                             ? s_irq_counts[s_subs[i].irq] : 0u;
-            }
-            if (out_last_ms) *out_last_ms = s_subs[i].last_ms;
+            total = (s_irq_counts && (size_t)s_subs[i].irq < s_irq_line_cap)
+                    ? s_irq_counts[s_subs[i].irq] : 0u;
+            last_ms = s_subs[i].last_ms;
+            found = true;
             break;
         }
     }
 
     spin_unlock_irqrestore(&s_irq_lock, flags);
+    if (found) {
+        if (out_total) *out_total = total;
+        if (out_last_ms) *out_last_ms = last_ms;
+    }
     return pending;
 }
 

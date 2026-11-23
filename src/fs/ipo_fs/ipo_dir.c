@@ -11,23 +11,64 @@ bool is_valid_filename(const char *name) {
 int dir_find_entry(uint64_t dir_inode_no, const char *name, struct ipo_dir_entry *out_entry, uint64_t *out_offset) {
     struct ipo_inode din;
     if (!read_inode(dir_inode_no, &din)) return -1;
-    if ((din.mode & IPO_INODE_TYPE_DIR) == 0) return -1;
+    if ((din.mode & IPO_INODE_TYPE_DIR) == 0 || !name) return -1;
 
     size_t target_len = strlen(name);
-    uint64_t offset = 0;
-    char *name_buf = (char *)kmalloc(target_len + 1);
-    if (!name_buf) return -1;
+    if (din.size == 0) return -1;
 
+    size_t win_cap = (din.size < 65536ULL) ? (size_t)din.size : 65536u;
+    if (win_cap < IPO_FS_BLOCK_SIZE && din.size >= IPO_FS_BLOCK_SIZE) win_cap = IPO_FS_BLOCK_SIZE;
+    uint8_t *win_buf = (uint8_t *)kmalloc(win_cap);
+    if (!win_buf && win_cap > IPO_FS_BLOCK_SIZE) {
+        win_cap = IPO_FS_BLOCK_SIZE;
+        win_buf = (uint8_t *)kmalloc(win_cap);
+    }
+
+    uint64_t win_off = 0;
+    size_t win_len = 0;
+    char *name_buf = win_buf ? NULL : (char *)kmalloc(target_len + 1u);
+    if (!win_buf && !name_buf) return -1;
+
+    uint64_t offset = 0;
     while (offset < din.size) {
         struct ipo_dir_entry hdr;
-        if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
+        if (win_buf) {
+            if (offset < win_off || offset > win_off + win_len ||
+                (uint64_t)sizeof(hdr) > (win_off + win_len) - offset) {
+                uint64_t rem = din.size - offset;
+                uint32_t to_read = (rem > (uint64_t)win_cap) ? (uint32_t)win_cap : (uint32_t)rem;
+                int got = inode_read_bytes(&din, win_buf, to_read, offset);
+                if (got <= 0) break;
+                win_off = offset;
+                win_len = (size_t)got;
+                if (win_len < sizeof(hdr)) break;
+            }
+            memcpy(&hdr, win_buf + (size_t)(offset - win_off), sizeof(hdr));
+        } else {
+            if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
+        }
         if (hdr.rec_len < sizeof(hdr)) break;
 
         uint64_t entry_ino = dir_entry_get_inode(&hdr);
         if (entry_ino != 0 && hdr.name_len == target_len) {
-            if (inode_read_bytes(&din, name_buf, (uint32_t)target_len, offset + sizeof(hdr)) == (int)target_len) {
-                if (memcmp(name_buf, name, target_len) == 0) {
+            uint64_t name_off = offset + sizeof(hdr);
+            if (win_buf && name_off >= win_off && name_off <= win_off + win_len &&
+                (uint64_t)target_len <= (win_off + win_len) - name_off) {
+                if (memcmp(win_buf + (size_t)(name_off - win_off), name, target_len) == 0) {
+                    kfree(win_buf);
+                    if (out_entry) *out_entry = hdr;
+                    if (out_offset) *out_offset = offset;
+                    return 0;
+                }
+            } else {
+                if (!name_buf) {
+                    name_buf = (char *)kmalloc(target_len + 1u);
+                    if (!name_buf) break;
+                }
+                if (inode_read_bytes(&din, name_buf, (uint32_t)target_len, name_off) == (int)target_len &&
+                    memcmp(name_buf, name, target_len) == 0) {
                     kfree(name_buf);
+                    if (win_buf) kfree(win_buf);
                     if (out_entry) *out_entry = hdr;
                     if (out_offset) *out_offset = offset;
                     return 0;
@@ -36,7 +77,8 @@ int dir_find_entry(uint64_t dir_inode_no, const char *name, struct ipo_dir_entry
         }
         offset += hdr.rec_len;
     }
-    kfree(name_buf);
+    if (name_buf) kfree(name_buf);
+    if (win_buf) kfree(win_buf);
     return -1;
 }
 
@@ -78,6 +120,8 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
         return false;
     }
     if (inode_write_bytes(dir_inode_no, &din, name, (uint32_t)(name_len + 1), target_offset + sizeof(hdr)) != (int)(name_len + 1)) {
+        dir_entry_set_inode(&hdr, 0);
+        inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset);
         return false;
     }
 

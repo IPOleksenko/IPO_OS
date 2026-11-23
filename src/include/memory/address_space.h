@@ -25,9 +25,13 @@ address_space_t *address_space_create(void);
 bool address_space_destroy(address_space_t *space);
 
 bool address_space_activate(address_space_t *space);
+ipo_paddr_t address_space_get_root_paddr(const address_space_t *space);
 
 /* Restore boot page directory captured on first address_space_create(). */
 bool address_space_activate_kernel(void);
+
+/* Configure Write-Combining (WC) caching on linear framebuffer identity pages. */
+bool address_space_mark_lfb_wc(ipo_paddr_t lfb_base, ipo_size_t bytes);
 
 /* Emergency lock break for exception recovery before yielding to scheduler. */
 void address_space_force_unlock(void);
@@ -50,6 +54,8 @@ void address_space_call_on_stack(address_space_t *target, void (*fn)(void *),
  */
 bool address_space_map(address_space_t *space, ipo_vaddr_t virtual_address,
                        ipo_paddr_t physical_address, ipo_reg_t flags);
+bool address_space_map_kernel(ipo_vaddr_t virtual_address,
+                              ipo_paddr_t physical_address, ipo_reg_t flags);
 bool address_space_unmap(address_space_t *space, ipo_vaddr_t virtual_address);
 bool address_space_set_identity_range(address_space_t *space,
                                       ipo_vaddr_t virtual_address,

@@ -7,6 +7,12 @@
 
 bool ipc_init(void);
 void ipc_process_terminated(ipo_id_t pid);
+bool ipc_is_locked(void);
+void ipc_force_unlock(void);
+bool ipc_stream_is_locked(void);
+void ipc_stream_force_unlock(void);
+bool ipc_shared_memory_is_locked(void);
+void ipc_shared_memory_force_unlock(void);
 ipo_uarg_t ipc_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv);
 bool ipc_stream_init(void);
 void ipc_stream_process_terminated(ipo_id_t pid);

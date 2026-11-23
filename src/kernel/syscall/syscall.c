@@ -27,6 +27,11 @@
 #include <system/rtc.h>
 #include <driver/sound.h>
 #include <driver/audio_core.h>
+#include <ipo/audio.h>
+#include <ipo/gfx.h>
+#include <ipo/gpu.h>
+#include <driver/vbe_bga.h>
+#include <driver/virtio_gpu.h>
 #include <vga.h>
 #include <vga_gfx.h>
 #include <wm.h>
@@ -35,6 +40,42 @@
 
 static ipo_syscall_handler_t *ipo_syscall_table = NULL;
 static ipo_uarg_t ipo_syscall_table_size = 0;
+
+static spinlock_t s_user_kfree_lock = {0};
+static void **s_user_kfree_ptrs = NULL;
+static size_t s_user_kfree_count = 0u;
+static size_t s_user_kfree_cap = 0u;
+
+static void syscall_register_user_kfree(void *ptr) {
+    if (!ptr) return;
+    ipo_reg_t flags = spin_lock_irqsave(&s_user_kfree_lock);
+    for (size_t i = 0u; i < s_user_kfree_count; i++) {
+        if (s_user_kfree_ptrs[i] == ptr) {
+            spin_unlock_irqrestore(&s_user_kfree_lock, flags);
+            return;
+        }
+    }
+    if (kgrow_array((void **)&s_user_kfree_ptrs, &s_user_kfree_cap,
+                    s_user_kfree_count + 1u, sizeof(void *), 16u)) {
+        s_user_kfree_ptrs[s_user_kfree_count++] = ptr;
+    }
+    spin_unlock_irqrestore(&s_user_kfree_lock, flags);
+}
+
+static bool syscall_release_user_kfree(void *ptr) {
+    if (!ptr) return false;
+    bool owned = false;
+    ipo_reg_t flags = spin_lock_irqsave(&s_user_kfree_lock);
+    for (size_t i = 0u; i < s_user_kfree_count; i++) {
+        if (s_user_kfree_ptrs[i] == ptr) {
+            s_user_kfree_ptrs[i] = s_user_kfree_ptrs[--s_user_kfree_count];
+            owned = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&s_user_kfree_lock, flags);
+    return owned;
+}
 
 typedef struct {
     char *name;
@@ -45,6 +86,7 @@ typedef struct {
 static ipo_shared_var_t *ipo_shared_vars = NULL;
 static uint32_t ipo_shared_var_count = 0u;
 static uint32_t ipo_shared_var_capacity = 0u;
+static spinlock_t s_shared_var_lock = {0};
 
 extern void syscall_trap_init(void);
 
@@ -68,10 +110,12 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
         return -1;
     }
 
+    ipo_reg_t vflags = spin_lock_irqsave(&s_shared_var_lock);
     ipo_shared_var_t *existing = find_shared_var_locked(name);
     if (existing != NULL) {
         void *new_value = kmalloc(value_len == 0u ? 1u : value_len);
         if (new_value == NULL) {
+            spin_unlock_irqrestore(&s_shared_var_lock, vflags);
             return -1;
         }
 
@@ -84,6 +128,7 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
         kfree(existing->value);
         existing->value = new_value;
         existing->value_len = value_len;
+        spin_unlock_irqrestore(&s_shared_var_lock, vflags);
         return 0;
     }
 
@@ -91,6 +136,7 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
         uint32_t new_capacity = (ipo_shared_var_capacity == 0u) ? 8u : ipo_shared_var_capacity * 2u;
         ipo_shared_var_t *new_table = kmalloc(new_capacity * sizeof(ipo_shared_var_t));
         if (new_table == NULL) {
+            spin_unlock_irqrestore(&s_shared_var_lock, vflags);
             return -1;
         }
 
@@ -107,6 +153,7 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
     size_t name_len = strlen(name) + 1u;
     char *name_copy = kmalloc(name_len);
     if (name_copy == NULL) {
+        spin_unlock_irqrestore(&s_shared_var_lock, vflags);
         return -1;
     }
     memcpy(name_copy, name, name_len);
@@ -114,6 +161,7 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
     void *value_copy = kmalloc(value_len == 0u ? 1u : value_len);
     if (value_copy == NULL) {
         kfree(name_copy);
+        spin_unlock_irqrestore(&s_shared_var_lock, vflags);
         return -1;
     }
 
@@ -128,6 +176,7 @@ static int set_shared_var(const char *name, const void *value, uint32_t value_le
     ipo_shared_vars[ipo_shared_var_count].value_len = value_len;
     ipo_shared_var_count++;
 
+    spin_unlock_irqrestore(&s_shared_var_lock, vflags);
     return 0;
 }
 
@@ -136,12 +185,15 @@ static int get_shared_var(const char *name, void *out_buffer, uint32_t out_capac
         return -1;
     }
 
+    ipo_reg_t vflags = spin_lock_irqsave(&s_shared_var_lock);
     ipo_shared_var_t *entry = find_shared_var_locked(name);
     if (entry == NULL) {
+        spin_unlock_irqrestore(&s_shared_var_lock, vflags);
         return -1;
     }
 
-    uint32_t copy_len = entry->value_len;
+    uint32_t full_len = entry->value_len;
+    uint32_t copy_len = full_len;
     if (copy_len > out_capacity) {
         copy_len = out_capacity;
     }
@@ -149,9 +201,10 @@ static int get_shared_var(const char *name, void *out_buffer, uint32_t out_capac
     if (entry->value != NULL && copy_len > 0u) {
         memcpy(out_buffer, entry->value, copy_len);
     }
+    spin_unlock_irqrestore(&s_shared_var_lock, vflags);
 
     if (out_len != NULL) {
-        *out_len = entry->value_len;
+        *out_len = full_len;
     }
 
     return (int)copy_len;
@@ -162,6 +215,7 @@ static int delete_shared_var(const char *name) {
         return -1;
     }
 
+    ipo_reg_t vflags = spin_lock_irqsave(&s_shared_var_lock);
     for (uint32_t i = 0u; i < ipo_shared_var_count; i++) {
         if (ipo_shared_vars[i].name != NULL &&
             strcmp(ipo_shared_vars[i].name, name) == 0) {
@@ -174,27 +228,33 @@ static int delete_shared_var(const char *name) {
 
             ipo_shared_var_count--;
             memset(&ipo_shared_vars[ipo_shared_var_count], 0, sizeof(ipo_shared_var_t));
+            spin_unlock_irqrestore(&s_shared_var_lock, vflags);
             return 0;
         }
     }
 
+    spin_unlock_irqrestore(&s_shared_var_lock, vflags);
     return -1;
 }
 
 void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler) {
-    if (num >= 65536u) {
-        return;
-    }
-
     if (ipo_syscall_table == NULL || num >= ipo_syscall_table_size) {
         ipo_uarg_t new_size = ipo_syscall_table_size ? ipo_syscall_table_size : 64u;
         while (new_size <= num) {
+            if (new_size > (((ipo_uarg_t)-1) / 2u)) {
+                if (num == ((ipo_uarg_t)-1)) return;
+                new_size = num + 1u;
+                break;
+            }
             new_size *= 2u;
+        }
+        size_t alloc_bytes = 0u;
+        if (!ipo_size_mul_ok((size_t)new_size, sizeof(ipo_syscall_handler_t), &alloc_bytes)) {
+            return;
         }
 
         ipo_syscall_handler_t *new_table =
-            (ipo_syscall_handler_t *)kmalloc(
-                (size_t)new_size * sizeof(ipo_syscall_handler_t));
+            (ipo_syscall_handler_t *)kmalloc(alloc_bytes);
 
         if (new_table == NULL) {
             return;
@@ -242,7 +302,7 @@ static ipo_uarg_t syscall_builtin_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_
     uint32_t syscall_num = argv[0];
     uint32_t handler_ptr = argv[1];
 
-    if (syscall_num < 0x2000u || syscall_num >= 65536u || handler_ptr == 0u) {
+    if (syscall_num < 0x2000u || handler_ptr == 0u) {
         return IPO_SYSCALL_ENOSYS;
     }
 
@@ -351,7 +411,15 @@ static ipo_uarg_t syscall_builtin_write(ipo_uarg_t num, ipo_uarg_t argc, ipo_uar
         if (!syscall_user_buf_ok(text, len)) {
             return IPO_SYSCALL_ENOSYS;
         }
-        putchar_write(text, (ipo_size_t)len);
+        if (argc >= 3u && argv[2] == 0x53455249u) {
+            ipo_reg_t sflags = serial_lock_acquire();
+            for (uint32_t i = 0; i < len; i++) {
+                serial_putc_raw(text[i]);
+            }
+            serial_lock_release(sflags);
+        } else {
+            putchar_write(text, (ipo_size_t)len);
+        }
         count = len;
     } else {
         if (!syscall_user_str_ok(text)) {
@@ -403,18 +471,22 @@ static ipo_uarg_t syscall_builtin_fs_read(ipo_uarg_t num, ipo_uarg_t argc, ipo_u
     if (!syscall_user_buf_ok(buf, count)) {
         return (uint32_t)-1;
     }
-    uint32_t offset = 0;
 
-    if (argc >= 4u) {
-        offset = argv[3];
+    uint64_t offset = 0ULL;
+    bool use_cur_pos = (argc < 4u);
+    if (argc >= 5u) {
+        offset = ((uint64_t)argv[4] << 32) | (uint64_t)argv[3];
+    } else if (argc == 4u) {
+        offset = (uint64_t)argv[3];
     } else {
-        if (fd < 0 || (uint32_t)fd >= fds_capacity || !fds || !fds[fd].used) return (uint32_t)-1;
-        offset = fds[fd].offset;
+        int64_t cur = ipo_fs_lseek(fd, 0, IPO_FS_SEEK_CUR);
+        if (cur < 0) return (uint32_t)-1;
+        offset = (uint64_t)cur;
     }
 
-    int res = ipo_fs_read(fd, buf, count, offset);
-    if (res > 0 && argc < 4u) {
-        fds[fd].offset += (uint32_t)res;
+    int res = ipo_fs_read64(fd, buf, count, offset);
+    if (res > 0 && use_cur_pos) {
+        (void)ipo_fs_lseek(fd, (int64_t)res, IPO_FS_SEEK_CUR);
     }
     return (uint32_t)res;
 }
@@ -432,18 +504,22 @@ static ipo_uarg_t syscall_builtin_fs_write(ipo_uarg_t num, ipo_uarg_t argc, ipo_
     if (!syscall_user_buf_ok(buf, count)) {
         return (uint32_t)-1;
     }
-    uint32_t offset = 0;
 
-    if (argc >= 4u) {
-        offset = argv[3];
+    uint64_t offset = 0ULL;
+    bool use_cur_pos = (argc < 4u);
+    if (argc >= 5u) {
+        offset = ((uint64_t)argv[4] << 32) | (uint64_t)argv[3];
+    } else if (argc == 4u) {
+        offset = (uint64_t)argv[3];
     } else {
-        if (fd < 0 || (uint32_t)fd >= fds_capacity || !fds || !fds[fd].used) return (uint32_t)-1;
-        offset = fds[fd].offset;
+        int64_t cur = ipo_fs_lseek(fd, 0, IPO_FS_SEEK_CUR);
+        if (cur < 0) return (uint32_t)-1;
+        offset = (uint64_t)cur;
     }
 
-    int res = ipo_fs_write(fd, buf, count, offset);
-    if (res > 0 && argc < 4u) {
-        fds[fd].offset += (uint32_t)res;
+    int res = ipo_fs_write64(fd, buf, count, offset);
+    if (res > 0 && use_cur_pos) {
+        (void)ipo_fs_lseek(fd, (int64_t)res, IPO_FS_SEEK_CUR);
     }
     return (uint32_t)res;
 }
@@ -458,33 +534,101 @@ static ipo_uarg_t syscall_builtin_fs_seek(ipo_uarg_t num, ipo_uarg_t argc, ipo_u
     int fd = (int)argv[0];
     int32_t offset = (int32_t)argv[1];
     int whence = (int)argv[2];
+    int64_t new_pos = ipo_fs_lseek(fd, (int64_t)offset, whence);
+    if (new_pos < 0 || new_pos > 0x7FFFFFFFLL) {
+        return (uint32_t)-1;
+    }
+    return (uint32_t)new_pos;
+}
 
-    if (fd < 0 || (uint32_t)fd >= fds_capacity || !fds || !fds[fd].used) {
+static ipo_uarg_t syscall_builtin_fs_lseek64(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+
+    if (argc < 4u || argv == NULL) {
         return (uint32_t)-1;
     }
 
-    struct ipo_inode inode;
-    if (!read_inode(fds[fd].inode, &inode)) {
+    int fd = (int)argv[0];
+    int64_t offset = (int64_t)(((uint64_t)argv[2] << 32) | (uint64_t)argv[1]);
+    int whence = (int)argv[3];
+    int64_t *out_pos = (argc >= 5u && argv[4] != 0u) ? (int64_t *)(uintptr_t)argv[4] : NULL;
+    if (out_pos && !syscall_user_buf_ok(out_pos, sizeof(*out_pos))) {
         return (uint32_t)-1;
     }
 
-    int32_t new_pos = 0;
-    if (whence == 0) { // SEEK_SET
-        new_pos = offset;
-    } else if (whence == 1) { // SEEK_CUR
-        new_pos = (int32_t)fds[fd].offset + offset;
-    } else if (whence == 2) { // SEEK_END
-        new_pos = (int32_t)inode.size + offset;
-    } else {
-        return (uint32_t)-1;
-    }
-
+    int64_t new_pos = ipo_fs_lseek(fd, offset, whence);
     if (new_pos < 0) {
         return (uint32_t)-1;
     }
-
-    fds[fd].offset = (uint32_t)new_pos;
+    if (out_pos) {
+        *out_pos = new_pos;
+        return 0u;
+    }
+    if (new_pos > 0x7FFFFFFFLL) {
+        return (uint32_t)-1;
+    }
     return (uint32_t)new_pos;
+}
+
+static ipo_uarg_t syscall_builtin_fs_truncate(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+
+    if (argc < 2u || argv == NULL) {
+        return IPO_SYSCALL_ENOSYS;
+    }
+
+    const char *path = (const char *)(uintptr_t)argv[0];
+    if (!syscall_user_str_ok(path)) {
+        return (uint32_t)-1;
+    }
+    uint64_t size = (uint64_t)argv[1];
+    if (argc >= 3u) {
+        size |= ((uint64_t)argv[2] << 32);
+    }
+    return ipo_fs_truncate(path, size) ? 0u : (uint32_t)-1;
+}
+
+static ipo_uarg_t syscall_builtin_fs_ftruncate(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+
+    if (argc < 2u || argv == NULL) {
+        return IPO_SYSCALL_ENOSYS;
+    }
+
+    int fd = (int)argv[0];
+    uint64_t size = (uint64_t)argv[1];
+    if (argc >= 3u) {
+        size |= ((uint64_t)argv[2] << 32);
+    }
+    return ipo_fs_ftruncate(fd, size) ? 0u : (uint32_t)-1;
+}
+
+static ipo_uarg_t syscall_builtin_fs_mkdir(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+
+    if (argc < 1u || argv == NULL) {
+        return IPO_SYSCALL_ENOSYS;
+    }
+
+    const char *path = (const char *)(uintptr_t)argv[0];
+    if (!syscall_user_str_ok(path)) {
+        return (uint32_t)-1;
+    }
+    return ipo_fs_mkdir(path) ? 0u : (uint32_t)-1;
+}
+
+static ipo_uarg_t syscall_builtin_fs_rmdir(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+
+    if (argc < 1u || argv == NULL) {
+        return IPO_SYSCALL_ENOSYS;
+    }
+
+    const char *path = (const char *)(uintptr_t)argv[0];
+    if (!syscall_user_str_ok(path)) {
+        return (uint32_t)-1;
+    }
+    return ipo_fs_rmdir(path) ? 0u : (uint32_t)-1;
 }
 
 static ipo_uarg_t syscall_builtin_fs_delete(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -594,10 +738,30 @@ static ipo_uarg_t syscall_builtin_exec(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
         return IPO_SYSCALL_ENOSYS;
     }
 
-    return (uint32_t)process_exec(
-        (const char *)(uintptr_t)argv[0],
-        (int)argv[1],
-        (char **)(uintptr_t)argv[2]);
+    const char *path = (const char *)(uintptr_t)argv[0];
+    int exec_argc = (int)argv[1];
+    char **exec_argv = (char **)(uintptr_t)argv[2];
+    if (!syscall_user_str_ok(path)) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    if (exec_argc < 0) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    if (exec_argc > 0) {
+        if (!exec_argv ||
+            (ipo_size_t)exec_argc > IPO_SIZE_MAX / sizeof(char *) ||
+            !syscall_user_buf_ok(exec_argv, (ipo_size_t)exec_argc * sizeof(char *))) {
+            return (ipo_uarg_t)(ipo_sarg_t)-1;
+        }
+        for (int i = 0; i < exec_argc; i++) {
+            if (!exec_argv[i]) break;
+            if (!syscall_user_str_ok(exec_argv[i])) {
+                return (ipo_uarg_t)(ipo_sarg_t)-1;
+            }
+        }
+    }
+
+    return (uint32_t)process_exec(path, exec_argc, exec_argv);
 }
 
 static ipo_uarg_t syscall_builtin_getcwd(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -644,16 +808,20 @@ static ipo_uarg_t syscall_builtin_set_return_value(ipo_uarg_t num, ipo_uarg_t ar
         type_name = "char";
     } else if (type == PROC_RET_STRING) {
         str_val = (const char *)(uintptr_t)argv[1];
+        if (str_val && !syscall_user_str_ok(str_val)) return (uint32_t)-1;
         if (argc > 2u && argv[2] != 0) {
             type_name = (const char *)(uintptr_t)argv[2];
+            if (!syscall_user_str_ok(type_name)) return (uint32_t)-1;
         } else {
             type_name = "char*";
         }
     } else if (type == PROC_RET_STRUCT) {
         data = (const void *)(uintptr_t)argv[1];
         size = argc > 2u ? argv[2] : 0;
+        if (size > 0u && !syscall_user_buf_ok(data, size)) return (uint32_t)-1;
         if (argc > 3u && argv[3] != 0) {
             type_name = (const char *)(uintptr_t)argv[3];
+            if (!syscall_user_str_ok(type_name)) return (uint32_t)-1;
         } else {
             type_name = "struct";
         }
@@ -662,7 +830,9 @@ static ipo_uarg_t syscall_builtin_set_return_value(ipo_uarg_t num, ipo_uarg_t ar
         type_name = "void*";
     } else if ((uint32_t)type == 99u) {
         if (argc > 1u && argv[1] != 0) {
-            process_set_return_format(process_get_current(), (const char *)(uintptr_t)argv[1]);
+            const char *fmt = (const char *)(uintptr_t)argv[1];
+            if (!syscall_user_str_ok(fmt)) return (uint32_t)-1;
+            process_set_return_format(process_get_current(), fmt);
         }
         return 0;
     }
@@ -711,6 +881,20 @@ static ipo_uarg_t syscall_builtin_keymap_set(ipo_uarg_t num, ipo_uarg_t argc, ip
     uint32_t count = argv[2];
     const dynamic_glyph_def_t *glyphs = (argc >= 5) ? (const dynamic_glyph_def_t *)(uintptr_t)argv[3] : NULL;
     uint32_t glyph_count = (argc >= 5) ? argv[4] : 0u;
+
+    if (!syscall_user_str_ok(name)) return IPO_SYSCALL_ENOSYS;
+    if (count > 0u) {
+        if (!entries || count > IPO_SIZE_MAX / sizeof(keymap_entry_t) ||
+            !syscall_user_buf_ok(entries, (ipo_size_t)count * sizeof(keymap_entry_t))) {
+            return IPO_SYSCALL_ENOSYS;
+        }
+    }
+    if (glyph_count > 0u) {
+        if (!glyphs || glyph_count > IPO_SIZE_MAX / sizeof(dynamic_glyph_def_t) ||
+            !syscall_user_buf_ok(glyphs, (ipo_size_t)glyph_count * sizeof(dynamic_glyph_def_t))) {
+            return IPO_SYSCALL_ENOSYS;
+        }
+    }
 
     int res = dynamic_keymap_register_with_font(name, entries, count, glyphs, glyph_count);
     terminal_render_language_bar();
@@ -805,6 +989,7 @@ static ipo_uarg_t syscall_builtin_keymap_get(ipo_uarg_t num, ipo_uarg_t argc, ip
 static ipo_uarg_t syscall_builtin_font_load(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     const char *path = (argc >= 1u && argv != NULL) ? (const char *)(uintptr_t)argv[0] : NULL;
+    if (path && !syscall_user_str_ok(path)) return IPO_SYSCALL_ENOSYS;
     int res = vga_font_load_database(path);
     return (res == 0) ? IPO_SYSCALL_OK : IPO_SYSCALL_ENOSYS;
 }
@@ -814,6 +999,8 @@ static ipo_uarg_t syscall_builtin_font_get_info(ipo_uarg_t num, ipo_uarg_t argc,
     char *name_buf = (argc >= 1u && argv != NULL) ? (char *)(uintptr_t)argv[0] : NULL;
     uint32_t max_len = (argc >= 2u && argv != NULL) ? argv[1] : 0;
     uint32_t *out_count = (argc >= 3u && argv != NULL) ? (uint32_t *)(uintptr_t)argv[2] : NULL;
+    if (name_buf && max_len > 0u && !syscall_user_buf_ok(name_buf, max_len)) return (uint32_t)-1;
+    if (out_count && !syscall_user_buf_ok(out_count, sizeof(uint32_t))) return (uint32_t)-1;
     return (uint32_t)vga_font_get_info(name_buf, max_len, out_count);
 }
 
@@ -846,6 +1033,7 @@ static ipo_uarg_t syscall_builtin_keymap_disable(ipo_uarg_t num, ipo_uarg_t argc
     (void)num;
     if (argc < 1u || argv == NULL) return IPO_SYSCALL_ENOSYS;
     const char *target = (const char *)(uintptr_t)argv[0];
+    if (!target || !syscall_user_str_ok(target)) return IPO_SYSCALL_ENOSYS;
     return (uint32_t)dynamic_keymap_disable(target);
 }
 
@@ -853,6 +1041,7 @@ static ipo_uarg_t syscall_builtin_keymap_enable(ipo_uarg_t num, ipo_uarg_t argc,
     (void)num;
     if (argc < 1u || argv == NULL) return IPO_SYSCALL_ENOSYS;
     const char *target = (const char *)(uintptr_t)argv[0];
+    if (!target || !syscall_user_str_ok(target)) return IPO_SYSCALL_ENOSYS;
     return (uint32_t)dynamic_keymap_enable(target);
 }
 
@@ -860,6 +1049,7 @@ static ipo_uarg_t syscall_builtin_keymap_remove(ipo_uarg_t num, ipo_uarg_t argc,
     (void)num;
     if (argc < 1u || argv == NULL) return IPO_SYSCALL_ENOSYS;
     const char *target = (const char *)(uintptr_t)argv[0];
+    if (!target || !syscall_user_str_ok(target)) return IPO_SYSCALL_ENOSYS;
     return (uint32_t)dynamic_keymap_remove(target);
 }
 
@@ -895,6 +1085,9 @@ static ipo_uarg_t syscall_builtin_keymap_get_name(ipo_uarg_t num, ipo_uarg_t arg
     if (argc >= 2u && argv != NULL && argv[0] != 0 && argv[1] > 0) {
         char *user_buf = (char *)(uintptr_t)argv[0];
         uint32_t max_len = argv[1];
+        if (!syscall_user_buf_ok(user_buf, max_len)) {
+            return IPO_SYSCALL_ENOSYS;
+        }
         strncpy(user_buf, name ? name : default_keymap_name, max_len - 1);
         user_buf[max_len - 1] = '\0';
         return 0;
@@ -908,6 +1101,20 @@ static ipo_uarg_t syscall_builtin_driver_register(ipo_uarg_t num, ipo_uarg_t arg
         return IPO_SYSCALL_ENOSYS;
     }
     driver_t *drv = (driver_t *)(uintptr_t)argv[0];
+    if (!drv || !syscall_user_buf_ok(drv, sizeof(*drv)) ||
+        !drv->name || !syscall_user_str_ok(drv->name) ||
+        (drv->description && !syscall_user_str_ok(drv->description)) ||
+        (drv->init && !syscall_user_buf_ok((const void *)(uintptr_t)drv->init, 1u)) ||
+        (drv->cleanup && !syscall_user_buf_ok((const void *)(uintptr_t)drv->cleanup, 1u)) ||
+        (drv->on_tick && !syscall_user_buf_ok((const void *)(uintptr_t)drv->on_tick, 1u)) ||
+        (drv->on_key && !syscall_user_buf_ok((const void *)(uintptr_t)drv->on_key, 1u)) ||
+        (drv->on_command && !syscall_user_buf_ok((const void *)(uintptr_t)drv->on_command, 1u)) ||
+        (drv->on_char_output && !syscall_user_buf_ok((const void *)(uintptr_t)drv->on_char_output, 1u)) ||
+        (drv->read && !syscall_user_buf_ok((const void *)(uintptr_t)drv->read, 1u)) ||
+        (drv->write && !syscall_user_buf_ok((const void *)(uintptr_t)drv->write, 1u)) ||
+        (drv->ioctl && !syscall_user_buf_ok((const void *)(uintptr_t)drv->ioctl, 1u))) {
+        return IPO_SYSCALL_ENOSYS;
+    }
     int res = driver_register(drv);
     return (uint32_t)res;
 }
@@ -918,6 +1125,9 @@ static ipo_uarg_t syscall_builtin_driver_unregister(ipo_uarg_t num, ipo_uarg_t a
         return IPO_SYSCALL_ENOSYS;
     }
     const char *name = (const char *)(uintptr_t)argv[0];
+    if (!name || !syscall_user_str_ok(name)) {
+        return IPO_SYSCALL_ENOSYS;
+    }
     int res = driver_unregister(name);
     return (uint32_t)res;
 }
@@ -935,6 +1145,10 @@ static ipo_uarg_t syscall_builtin_driver_set_desc(ipo_uarg_t num, ipo_uarg_t arg
     }
     const char *name = (const char *)(uintptr_t)argv[0];
     const char *desc = (const char *)(uintptr_t)argv[1];
+    if (!name || !syscall_user_str_ok(name) ||
+        (desc && !syscall_user_str_ok(desc))) {
+        return IPO_SYSCALL_ENOSYS;
+    }
     int res = driver_set_description(name, desc);
     return (uint32_t)res;
 }
@@ -979,6 +1193,11 @@ static ipo_uarg_t syscall_builtin_binfmt_register(ipo_uarg_t num, ipo_uarg_t arg
     uint32_t magic_len = argv[2];
     uint32_t offset = argv[3];
     const char *runner_path = (const char *)(uintptr_t)argv[4];
+    if (!name || !syscall_user_str_ok(name) ||
+        !magic || magic_len == 0u || !syscall_user_buf_ok(magic, magic_len) ||
+        !runner_path || !syscall_user_str_ok(runner_path)) {
+        return IPO_SYSCALL_ENOSYS;
+    }
 
     int res = binfmt_register(name, magic, magic_len, offset, runner_path);
     return (uint32_t)res;
@@ -990,6 +1209,9 @@ static ipo_uarg_t syscall_builtin_binfmt_unregister(ipo_uarg_t num, ipo_uarg_t a
         return IPO_SYSCALL_ENOSYS;
     }
     const char *name = (const char *)(uintptr_t)argv[0];
+    if (!name || !syscall_user_str_ok(name)) {
+        return IPO_SYSCALL_ENOSYS;
+    }
     int res = binfmt_unregister(name);
     return (uint32_t)res;
 }
@@ -1435,6 +1657,7 @@ static ipo_uarg_t syscall_builtin_read(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     buffer[len] = '\0';
 
     if (max_len == 0u && out_ptr != NULL) {
+        syscall_register_user_kfree(buffer);
         *out_ptr = buffer;
     }
 
@@ -1463,10 +1686,10 @@ static ipo_uarg_t syscall_builtin_async_start(ipo_uarg_t num, ipo_uarg_t argc, i
     void (*task_fn)(void) =
         (void (*)(void))(uintptr_t)argv[2];
 
-    if (task_fn == NULL) {
+    if (!task_name || !syscall_user_str_ok(task_name) ||
+        task_fn == NULL || !syscall_user_buf_ok((const void *)(uintptr_t)task_fn, 1u)) {
         serial_printf(
-            "[syscall] async start rejected: null fn for '%s'\n",
-            task_name ? task_name : "(null)");
+            "[syscall] async start rejected: invalid args\n");
 
         return IPO_SYSCALL_ENOSYS;
     }
@@ -1494,6 +1717,9 @@ static ipo_uarg_t syscall_builtin_async_stop(ipo_uarg_t num, ipo_uarg_t argc, ip
 
     const char *task_name =
         (const char *)(uintptr_t)argv[0];
+    if (!task_name || !syscall_user_str_ok(task_name)) {
+        return IPO_SYSCALL_ENOSYS;
+    }
 
     return (uint32_t)async_stop_task(task_name);
 }
@@ -1509,7 +1735,8 @@ static ipo_uarg_t syscall_builtin_var_set(ipo_uarg_t num, ipo_uarg_t argc, ipo_u
     const void *value = (const void *)(uintptr_t)argv[1];
     uint32_t value_len = argv[2];
 
-    if (name == NULL) {
+    if (name == NULL || !syscall_user_str_ok(name) ||
+        (value_len > 0u && (!value || !syscall_user_buf_ok(value, value_len)))) {
         return IPO_SYSCALL_ENOSYS;
     }
 
@@ -1533,7 +1760,9 @@ static ipo_uarg_t syscall_builtin_var_get(ipo_uarg_t num, ipo_uarg_t argc, ipo_u
     void *out_buffer = (void *)(uintptr_t)argv[1];
     uint32_t out_capacity = argv[2];
 
-    if (name == NULL || out_buffer == NULL || out_capacity == 0u) {
+    if (name == NULL || !syscall_user_str_ok(name) ||
+        out_buffer == NULL || out_capacity == 0u ||
+        !syscall_user_buf_ok(out_buffer, out_capacity)) {
         return IPO_SYSCALL_ENOSYS;
     }
 
@@ -1557,7 +1786,7 @@ static ipo_uarg_t syscall_builtin_var_delete(ipo_uarg_t num, ipo_uarg_t argc, ip
     }
 
     const char *name = (const char *)(uintptr_t)argv[0];
-    if (name == NULL) {
+    if (name == NULL || !syscall_user_str_ok(name)) {
         return IPO_SYSCALL_ENOSYS;
     }
 
@@ -1659,22 +1888,21 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             ipo_vaddr_t current_limit = proc->heap_chunks[active_idx].limit;
             ipo_size_t inc_sz = (ipo_size_t)inc;
             ipo_vaddr_t needed = 0u;
-            if (!ipo_vaddr_add_ok(current_brk, inc_sz, &needed) ||
-                needed > (ipo_vaddr_t)0xB0000000ULL) {
-                return (ipo_uarg_t)(ipo_sarg_t)-1;
-            }
 
             bool can_expand = false;
             ipo_vaddr_t aligned_limit = 0;
-            if (needed <= current_limit) {
-                can_expand = true;
-                aligned_limit = current_limit;
-            } else {
-                ipo_vaddr_t aligned = 0u;
-                if (ipo_vaddr_align_up_ok(needed, 4096u, &aligned) &&
-                    aligned <= (ipo_vaddr_t)0xB0000000ULL) {
-                    aligned_limit = aligned;
-                    can_expand = process_heap_chunk_can_expand(proc, active_idx, aligned_limit);
+            if (ipo_vaddr_add_ok(current_brk, inc_sz, &needed) &&
+                needed <= (ipo_vaddr_t)0xB0000000ULL) {
+                if (needed <= current_limit) {
+                    can_expand = true;
+                    aligned_limit = current_limit;
+                } else {
+                    ipo_vaddr_t aligned = 0u;
+                    if (ipo_vaddr_align_up_ok(needed, 4096u, &aligned) &&
+                        aligned <= (ipo_vaddr_t)0xB0000000ULL) {
+                        aligned_limit = aligned;
+                        can_expand = process_heap_chunk_can_expand(proc, active_idx, aligned_limit);
+                    }
                 }
             }
 
@@ -1696,11 +1924,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                                   (unsigned long long)aligned_limit,
                                   (unsigned long long)(inc_sz / 1024u));
                 }
-                if (inc_sz <= 65536u) {
-                    memset((void *)(uintptr_t)current_brk, 0, inc_sz);
-                } else {
-                    memset((void *)(uintptr_t)current_brk, 0, 4096u);
-                }
+                memset((void *)(uintptr_t)current_brk, 0, inc_sz);
                 proc->heap_chunks[active_idx].brk = needed;
                 proc->user_heap_break = needed;
                 return (ipo_uarg_t)current_brk;
@@ -1712,15 +1936,14 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                                   proc->pid, (unsigned long long)(inc_sz / 1024u));
                     return (ipo_uarg_t)(ipo_sarg_t)-1;
                 }
-                if (inc_sz <= 65536u) {
-                    memset((void *)(uintptr_t)new_chunk_base, 0, inc_sz);
-                } else {
-                    memset((void *)(uintptr_t)new_chunk_base, 0, 4096u);
-                }
+                memset((void *)(uintptr_t)new_chunk_base, 0, inc_sz);
                 return (ipo_uarg_t)new_chunk_base;
             }
         } else {
-            ipo_size_t dec = (ipo_size_t)(0 - inc);
+            if ((ipo_uarg_t)inc == ((ipo_uarg_t)1u << (sizeof(ipo_uarg_t) * 8u - 1u))) {
+                return (ipo_uarg_t)(ipo_sarg_t)-1;
+            }
+            ipo_size_t dec = (ipo_size_t)(0u - (ipo_uarg_t)inc);
             ipo_vaddr_t current_brk = proc->heap_chunks[active_idx].brk;
             ipo_vaddr_t current_base = proc->heap_chunks[active_idx].base;
 
@@ -1738,6 +1961,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                 }
                 proc->heap_chunk_count--;
                 active_idx = proc->heap_chunk_count - 1;
+                proc->user_heap_base = proc->heap_chunks[active_idx].base;
                 proc->user_heap_break = proc->heap_chunks[active_idx].brk;
                 proc->user_heap_limit = proc->heap_chunks[active_idx].limit;
                 return (ipo_uarg_t)current_brk;
@@ -1783,7 +2007,10 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
         user_heap_break += (ipo_vaddr_t)inc_sz;
         return (ipo_uarg_t)prev;
     } else {
-        ipo_size_t dec = (ipo_size_t)(0 - inc);
+        if ((ipo_uarg_t)inc == ((ipo_uarg_t)1u << (sizeof(ipo_uarg_t) * 8u - 1u))) {
+            return (ipo_uarg_t)(ipo_sarg_t)-1;
+        }
+        ipo_size_t dec = (ipo_size_t)(0u - (ipo_uarg_t)inc);
         if (dec > (ipo_size_t)(user_heap_break - (ipo_vaddr_t)USER_HEAP_START)) {
             return (ipo_uarg_t)(ipo_sarg_t)-1;
         }
@@ -1804,9 +2031,80 @@ static ipo_uarg_t syscall_builtin_time(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     uint32_t secs = timer_seconds();
     if (argc >= 1u && argv != NULL && argv[0] != 0u) {
         uint32_t *out = (uint32_t *)(uintptr_t)argv[0];
+        if (!syscall_user_buf_ok(out, sizeof(uint32_t))) {
+            return (ipo_uarg_t)(ipo_sarg_t)-1;
+        }
         *out = secs;
     }
     return secs;
+}
+
+static ipo_uarg_t syscall_builtin_clock_gettime(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || argv == NULL) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    uint32_t clock_id = (uint32_t)argv[0];
+    ipo_timespec_t *out_ts = (ipo_timespec_t *)(uintptr_t)argv[1];
+    if (!out_ts || !syscall_user_buf_ok(out_ts, sizeof(*out_ts))) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    if (clock_id == IPO_CLOCK_MONOTONIC) {
+        uint64_t ns = timer_nanos64();
+        out_ts->tv_sec = ns / 1000000000ULL;
+        out_ts->tv_nsec = ns % 1000000000ULL;
+        return 0u;
+    }
+    if (clock_id == IPO_CLOCK_REALTIME) {
+        uint64_t sec0 = 0ULL;
+        uint32_t ms = 0u;
+        rtc_get_seconds_parts(&sec0, &ms);
+        if (sec0 >= 62167219200ULL) {
+            out_ts->tv_sec = sec0 - 62167219200ULL;
+            out_ts->tv_nsec = (uint64_t)ms * 1000000ULL;
+        } else {
+            uint64_t ns = timer_nanos64();
+            out_ts->tv_sec = ns / 1000000000ULL;
+            out_ts->tv_nsec = ns % 1000000000ULL;
+        }
+        return 0u;
+    }
+    return (ipo_uarg_t)(ipo_sarg_t)-1;
+}
+
+static ipo_uarg_t syscall_builtin_mmap(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 4u || argv == NULL) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    process_t *proc = process_get_current();
+    ipo_vaddr_t addr = process_mmap(proc,
+                                    (ipo_vaddr_t)argv[0],
+                                    (ipo_size_t)argv[1],
+                                    (uint32_t)argv[2],
+                                    (uint32_t)argv[3]);
+    return (addr == 0u) ? (ipo_uarg_t)(ipo_sarg_t)-1 : (ipo_uarg_t)addr;
+}
+
+static ipo_uarg_t syscall_builtin_munmap(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || argv == NULL) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    process_t *proc = process_get_current();
+    return (ipo_uarg_t)(ipo_sarg_t)process_munmap(proc, (ipo_vaddr_t)argv[0], (ipo_size_t)argv[1]);
+}
+
+static ipo_uarg_t syscall_builtin_mprotect(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || argv == NULL) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    process_t *proc = process_get_current();
+    return (ipo_uarg_t)(ipo_sarg_t)process_mprotect(proc,
+                                                    (ipo_vaddr_t)argv[0],
+                                                    (ipo_size_t)argv[1],
+                                                    (uint32_t)argv[2]);
 }
 
 static ipo_uarg_t syscall_builtin_millis(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -1951,22 +2249,30 @@ static ipo_uarg_t syscall_builtin_rtc_get_status(ipo_uarg_t num, ipo_uarg_t argc
     }
     rtc_info_t info;
     rtc_get_info(&info);
-    char msg[128];
-    snprintf(msg, sizeof(msg), "hw=%s irq8=%s subsec=%s err=%d",
-             info.hw_ready ? "ready" : "err",
-             info.irq8_active ? "active" : "inactive",
-             info.subsecond_available ? "pie1024" : "1s",
-             (int)info.last_error);
-    size_t mlen = strlen(msg);
-    char *copy = (char *)kmalloc(mlen + 1u);
-    if (copy) memcpy(copy, msg, mlen + 1u);
+    const char *hw_s = info.hw_ready ? "ready" : "err";
+    const char *irq_s = info.irq8_active ? "active" : "inactive";
+    const char *sub_s = info.subsecond_available ? "pie1024" : "1s";
+    int need = snprintf(NULL, 0, "hw=%s irq8=%s subsec=%s err=%d",
+                        hw_s, irq_s, sub_s, (int)info.last_error);
+    char *copy = NULL;
+    if (need >= 0) {
+        size_t alloc_sz = (size_t)need + 1u;
+        copy = (char *)kmalloc(alloc_sz);
+        if (copy) {
+            snprintf(copy, alloc_sz, "hw=%s irq8=%s subsec=%s err=%d",
+                     hw_s, irq_s, sub_s, (int)info.last_error);
+        }
+    }
     return syscall_rtc_copy_alloc_str(copy, RTC_ERR_NOMEM, out_buf, cap);
 }
 
 static ipo_uarg_t syscall_builtin_free(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc >= 1u && argv != NULL && argv[0] != 0u) {
-        kfree((void *)(uintptr_t)argv[0]);
+        void *ptr = (void *)(uintptr_t)argv[0];
+        if (syscall_release_user_kfree(ptr)) {
+            kfree(ptr);
+        }
     }
     return 0;
 }
@@ -1977,11 +2283,11 @@ static ipo_uarg_t syscall_builtin_exit(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     if (argc > 0 && argv != NULL) {
         code = (int)argv[0];
     }
-    sound_stop();
     process_t *proc = process_get_current();
     if (proc != NULL) {
+        audio_cleanup_streams_for_owner(proc);
         wm_destroy_windows_for_pid(proc->pid);
-        proc->is_running = 0;
+        __atomic_store_n(&proc->is_running, 0u, __ATOMIC_RELEASE);
         proc->exit_code = code;
         if (!process_get_separate_windows() ||
             (proc->is_wm_app && !wm_has_windows_for_pid(proc->pid)) ||
@@ -2004,17 +2310,44 @@ void syscall_reset_user_heap(void) {
     user_heap_break = USER_HEAP_START;
 }
 
+static wm_window_t *syscall_wm_window_owned_arg(ipo_uarg_t argc, ipo_uarg_t *argv) {
+    if (argc < 1u || !argv || !argv[0]) return NULL;
+    wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
+    if (!wm_is_window_valid(win)) return NULL;
+    process_t *cur = process_get_current();
+    if (cur && cur->pid != 0u && win->owner_pid != 0u && win->owner_pid != cur->pid) {
+        return NULL;
+    }
+    return win;
+}
+
 static ipo_uarg_t syscall_builtin_wm_create_window(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc;
     if (!argv || !argv[0]) return 0;
     const wm_window_options_t *opts = (const wm_window_options_t *)(uintptr_t)argv[0];
-    return (uint32_t)(uintptr_t)wm_create_window(opts);
+    if (!syscall_user_buf_ok(opts, sizeof(wm_window_options_t))) return 0;
+    if (opts->title && !syscall_user_str_ok(opts->title)) return 0;
+    if (opts->shape_mask) {
+        if (opts->mask_w == 0u || opts->mask_h == 0u ||
+            (size_t)opts->mask_w > SIZE_MAX / (size_t)opts->mask_h ||
+            !syscall_user_buf_ok(opts->shape_mask, (size_t)opts->mask_w * (size_t)opts->mask_h)) {
+            return 0;
+        }
+    }
+    if (opts->framebuf) {
+        if (opts->w == 0u || opts->h == 0u ||
+            (size_t)opts->w > SIZE_MAX / (size_t)opts->h ||
+            !syscall_user_buf_ok(opts->framebuf, (size_t)opts->w * (size_t)opts->h)) {
+            return 0;
+        }
+    }
+    return (ipo_uarg_t)(uintptr_t)wm_create_window(opts);
 }
 
 static ipo_uarg_t syscall_builtin_wm_destroy_window(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
-    (void)num; (void)argc;
-    if (!argv || !argv[0]) return 0;
-    wm_destroy_window((wm_window_t *)(uintptr_t)argv[0]);
+    (void)num;
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (win) wm_destroy_window(win);
     return 0;
 }
 
@@ -2051,9 +2384,9 @@ static ipo_uarg_t syscall_builtin_wm_get_list(ipo_uarg_t num, ipo_uarg_t argc, i
 }
 
 static ipo_uarg_t syscall_builtin_wm_set_focus(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
-    (void)num; (void)argc;
-    if (!argv || !argv[0]) return 0;
-    wm_set_focus((wm_window_t *)(uintptr_t)argv[0]);
+    (void)num;
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (win) wm_set_focus(win);
     return 0;
 }
 
@@ -2070,9 +2403,9 @@ static ipo_uarg_t syscall_builtin_wm_focus_prev(ipo_uarg_t num, ipo_uarg_t argc,
 }
 
 static ipo_uarg_t syscall_builtin_wm_invalidate(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
-    (void)num; (void)argc;
-    if (!argv || !argv[0]) return 0;
-    wm_invalidate((wm_window_t *)(uintptr_t)argv[0]);
+    (void)num;
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (win) wm_invalidate(win);
     return 0;
 }
 
@@ -2083,22 +2416,22 @@ static ipo_uarg_t syscall_builtin_wm_is_valid(ipo_uarg_t num, ipo_uarg_t argc, i
 }
 
 static ipo_uarg_t syscall_builtin_wm_toggle_maximize(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
-    (void)num; (void)argc;
-    if (!argv || !argv[0]) return 0;
-    wm_toggle_maximize((wm_window_t *)(uintptr_t)argv[0]);
+    (void)num;
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (win) wm_toggle_maximize(win);
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_wm_resize(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
-    (void)num; (void)argc;
-    if (!argv || argc < 3 || !argv[0]) return 0;
-    return wm_resize((wm_window_t *)(uintptr_t)argv[0], (uint16_t)argv[1], (uint16_t)argv[2]) ? 1u : 0u;
+    (void)num;
+    if (!argv || argc < 3u) return 0;
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (!win) return 0;
+    return wm_resize(win, (uint16_t)argv[1], (uint16_t)argv[2]) ? 1u : 0u;
 }
 
 static wm_window_t *syscall_wm_window_arg(ipo_uarg_t argc, ipo_uarg_t *argv) {
-    if (argc < 1u || !argv || !argv[0]) return NULL;
-    wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
-    return wm_is_window_valid(win) ? win : NULL;
+    return syscall_wm_window_owned_arg(argc, argv);
 }
 
 static ipo_uarg_t syscall_builtin_wm_init(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2147,7 +2480,9 @@ static ipo_uarg_t syscall_builtin_wm_set_title(ipo_uarg_t num, ipo_uarg_t argc, 
     (void)num;
     wm_window_t *win = syscall_wm_window_arg(argc, argv);
     if (win && argc >= 2u) {
-        wm_set_title(win, (const char *)(uintptr_t)argv[1]);
+        const char *title = (const char *)(uintptr_t)argv[1];
+        if (title && !syscall_user_str_ok(title)) return 0;
+        wm_set_title(win, title);
     }
     return 0;
 }
@@ -2156,8 +2491,16 @@ static ipo_uarg_t syscall_builtin_wm_set_shape(ipo_uarg_t num, ipo_uarg_t argc, 
     (void)num;
     wm_window_t *win = syscall_wm_window_arg(argc, argv);
     if (win && argc >= 4u) {
-        wm_set_shape(win, (const uint8_t *)(uintptr_t)argv[1],
-                     (uint16_t)argv[2], (uint16_t)argv[3]);
+        const uint8_t *mask = (const uint8_t *)(uintptr_t)argv[1];
+        uint16_t mw = (uint16_t)argv[2];
+        uint16_t mh = (uint16_t)argv[3];
+        if (mask) {
+            if (mw == 0u || mh == 0u || (size_t)mw > SIZE_MAX / (size_t)mh ||
+                !syscall_user_buf_ok(mask, (size_t)mw * (size_t)mh)) {
+                return 0;
+            }
+        }
+        wm_set_shape(win, mask, mw, mh);
     }
     return 0;
 }
@@ -2165,10 +2508,11 @@ static ipo_uarg_t syscall_builtin_wm_set_shape(ipo_uarg_t num, ipo_uarg_t argc, 
 static ipo_uarg_t syscall_builtin_wm_poll_event(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || !argv ||
-        (process_in_process_context() && !ipc_user_range(argv, 2u * sizeof(uint32_t)))) {
+        (process_in_process_context() && !ipc_user_range(argv, 2u * sizeof(ipo_uarg_t)))) {
         return 0u;
     }
-    wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
+    wm_window_t *win = syscall_wm_window_arg(argc, argv);
+    if (!win) return 0u;
     wm_event_t *out = (wm_event_t *)(uintptr_t)argv[1];
     if (!out ||
         (process_in_process_context() && !ipc_user_range(out, sizeof(wm_event_t)))) {
@@ -2214,6 +2558,42 @@ static ipo_uarg_t syscall_builtin_wm_get_cursor_visible(ipo_uarg_t num, ipo_uarg
     (void)num;
     wm_window_t *win = syscall_wm_window_arg(argc, argv);
     return wm_get_cursor_visible(win) ? 1u : 0u;
+}
+
+static ipo_uarg_t syscall_builtin_wm_get_screen_bounds(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || argv == NULL) return 0u;
+    int *out_w = (int *)(uintptr_t)argv[0];
+    int *out_h = (int *)(uintptr_t)argv[1];
+    if (out_w && !syscall_user_buf_ok(out_w, sizeof(int))) return 0u;
+    if (out_h && !syscall_user_buf_ok(out_h, sizeof(int))) return 0u;
+    int w = 0, h = 0;
+    wm_get_screen_bounds(&w, &h);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return 1u;
+}
+
+static ipo_uarg_t syscall_builtin_wm_set_cursor_scale(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || argv == NULL) return 0u;
+    int width = (int)argv[0];
+    int height = (int)argv[1];
+    return wm_set_cursor_scale(width, height) ? 1u : 0u;
+}
+
+static ipo_uarg_t syscall_builtin_wm_get_cursor_scale(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || argv == NULL) return 0u;
+    int *out_w = (int *)(uintptr_t)argv[0];
+    int *out_h = (int *)(uintptr_t)argv[1];
+    if (out_w && !syscall_user_buf_ok(out_w, sizeof(int))) return 0u;
+    if (out_h && !syscall_user_buf_ok(out_h, sizeof(int))) return 0u;
+    int w = 0, h = 0;
+    wm_get_cursor_scale(&w, &h);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return 1u;
 }
 
 static ipo_uarg_t syscall_builtin_process_yield(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2351,13 +2731,52 @@ static ipo_uarg_t syscall_builtin_system_interrupt(ipo_uarg_t num, ipo_uarg_t ar
     return system_is_interrupted() ? 1u : 0u;
 }
 
+static bool syscall_process_has_kbd_focus(void) {
+    if (!process_in_process_context()) return true;
+    process_t *cur = process_get_current();
+    if (!cur) return true;
+    if (wm_session_active() && process_wm_has_focus()) {
+        return wm_pid_has_keyboard_focus(cur->pid);
+    }
+    if (process_is_batch_active()) {
+        process_t *fg = process_get_foreground();
+        if (fg && cur != fg && cur->window_id != fg->window_id) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool syscall_process_has_pointer_focus(void) {
+    if (!process_in_process_context()) return true;
+    process_t *cur = process_get_current();
+    if (!cur) return true;
+    if (wm_session_active()) {
+        return process_wm_has_focus() && wm_pid_has_pointer_focus(cur->pid);
+    }
+    if (process_is_batch_active()) {
+        process_t *fg = process_get_foreground();
+        if (fg && cur != fg && cur->window_id != fg->window_id) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ipo_uarg_t syscall_builtin_kbd_get_scancode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
+    if (!syscall_process_has_kbd_focus()) {
+        return 0u;
+    }
     return (uint32_t)keyboard_get_scancode();
 }
 
 static ipo_uarg_t syscall_builtin_kbd_wait_scancode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
+    while (!syscall_process_has_kbd_focus()) {
+        if (system_is_interrupted()) return 0u;
+        process_yield();
+    }
     return (uint32_t)keyboard_wait_scancode();
 }
 
@@ -2390,6 +2809,9 @@ static ipo_uarg_t syscall_builtin_kbd_flush(ipo_uarg_t num, ipo_uarg_t argc, ipo
 
 static ipo_uarg_t syscall_builtin_kbd_get_modifiers(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
+    if (!syscall_process_has_kbd_focus()) {
+        return 0u;
+    }
     return (uint32_t)keyboard_get_modifiers();
 }
 
@@ -2428,7 +2850,60 @@ static ipo_uarg_t syscall_builtin_mouse_get_state(ipo_uarg_t num, ipo_uarg_t arg
         if (!syscall_user_buf_ok(out, sizeof(*out))) {
             return IPO_SYSCALL_ENOSYS;
         }
-        mouse_get_state(out);
+        uint8_t *user_pkt = out->raw_packet;
+        size_t user_pkt_cap = out->raw_packet_len;
+        if (user_pkt && user_pkt_cap > 0u && !syscall_user_buf_ok(user_pkt, user_pkt_cap)) {
+            user_pkt = NULL;
+            user_pkt_cap = 0u;
+        }
+        mouse_state_t kstate;
+        memset(&kstate, 0, sizeof(kstate));
+        mouse_get_state(&kstate);
+        bool focused = syscall_process_has_pointer_focus();
+        process_t *cur = process_in_process_context() ? process_get_current() : NULL;
+        mouse_state_t ustate;
+        memset(&ustate, 0, sizeof(ustate));
+        ustate.raw_packet = user_pkt;
+        ustate.raw_packet_len = kstate.raw_packet_len;
+        if (focused) {
+            if (cur) {
+                cur->ptr_last_x = kstate.x;
+                cur->ptr_last_y = kstate.y;
+                cur->ptr_last_col = kstate.col;
+                cur->ptr_last_row = kstate.row;
+                cur->ptr_last_scroll = kstate.scroll_pos;
+                cur->ptr_state_init = true;
+            }
+            ustate.x = kstate.x;
+            ustate.y = kstate.y;
+            ustate.col = kstate.col;
+            ustate.row = kstate.row;
+            ustate.dx = kstate.dx;
+            ustate.dy = kstate.dy;
+            ustate.dz = kstate.dz;
+            ustate.scroll_pos = kstate.scroll_pos;
+            ustate.left_button = kstate.left_button;
+            ustate.right_button = kstate.right_button;
+            ustate.middle_button = kstate.middle_button;
+            if (user_pkt && user_pkt_cap > 0u && kstate.raw_packet && kstate.raw_packet_len > 0u) {
+                size_t n = kstate.raw_packet_len < user_pkt_cap ? kstate.raw_packet_len : user_pkt_cap;
+                memcpy(user_pkt, kstate.raw_packet, n);
+            }
+            ustate.buttons = kstate.buttons;
+        } else if (cur && cur->ptr_state_init) {
+            ustate.x = cur->ptr_last_x;
+            ustate.y = cur->ptr_last_y;
+            ustate.col = cur->ptr_last_col;
+            ustate.row = cur->ptr_last_row;
+            ustate.scroll_pos = cur->ptr_last_scroll;
+        }
+        ustate.max_x = kstate.max_x;
+        ustate.max_y = kstate.max_y;
+        ustate.has_wheel = kstate.has_wheel;
+        ustate.dev_id = kstate.dev_id;
+        ustate.packet_size = kstate.packet_size;
+        ustate.event_count = kstate.event_count;
+        *out = ustate;
     }
     return 0;
 }
@@ -2443,7 +2918,29 @@ static ipo_uarg_t syscall_builtin_mouse_get_motion(ipo_uarg_t num, ipo_uarg_t ar
     if (!syscall_user_buf_ok(dx, sizeof(*dx)) || !syscall_user_buf_ok(dy, sizeof(*dy))) {
         return IPO_SYSCALL_ENOSYS;
     }
-    mouse_get_cumulative_motion(dx, dy);
+    int64_t hw_x = 0, hw_y = 0;
+    mouse_get_cumulative_motion(&hw_x, &hw_y);
+    process_t *cur = process_in_process_context() ? process_get_current() : NULL;
+    if (!cur) {
+        *dx = hw_x;
+        *dy = hw_y;
+        return 0;
+    }
+    if (!cur->ptr_motion_init) {
+        cur->ptr_last_hw_cum_x = hw_x;
+        cur->ptr_last_hw_cum_y = hw_y;
+        cur->ptr_cum_x = 0;
+        cur->ptr_cum_y = 0;
+        cur->ptr_motion_init = true;
+    }
+    if (syscall_process_has_pointer_focus()) {
+        cur->ptr_cum_x += (hw_x - cur->ptr_last_hw_cum_x);
+        cur->ptr_cum_y += (hw_y - cur->ptr_last_hw_cum_y);
+    }
+    cur->ptr_last_hw_cum_x = hw_x;
+    cur->ptr_last_hw_cum_y = hw_y;
+    *dx = cur->ptr_cum_x;
+    *dy = cur->ptr_cum_y;
     return 0;
 }
 
@@ -2549,6 +3046,331 @@ static ipo_uarg_t syscall_builtin_vga_get_text_info(ipo_uarg_t num, ipo_uarg_t a
     return 0;
 }
 
+static ipo_uarg_t syscall_builtin_gfx_api_version(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num; (void)argc; (void)argv;
+    return IPO_GFX_API_VERSION;
+}
+
+static ipo_uarg_t syscall_builtin_gfx_get_caps(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gfx_caps_t *out = (ipo_gfx_caps_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(out, sizeof(*out))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_get_caps(out);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_enum_modes(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[1]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gfx_mode_info_t *out = (ipo_gfx_mode_info_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(out, sizeof(*out))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_enum_modes((uint32_t)argv[0], out);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_set_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_set_mode((uint32_t)argv[0], (uint32_t)argv[1], (uint32_t)argv[2]);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_get_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gfx_mode_info_t *out = (ipo_gfx_mode_info_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(out, sizeof(*out))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_get_mode(out);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_select_format(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv || !argv[0] || !argv[1] || !argv[2]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const ipo_color_select_req_t *req = (const ipo_color_select_req_t *)(uintptr_t)argv[0];
+    ipo_pixel_format_t *r = (ipo_pixel_format_t *)(uintptr_t)argv[1];
+    ipo_pixel_format_t *h = (ipo_pixel_format_t *)(uintptr_t)argv[2];
+    if (!syscall_user_buf_ok(req, sizeof(*req)) ||
+        !syscall_user_buf_ok(r, sizeof(*r)) ||
+        !syscall_user_buf_ok(h, sizeof(*h))) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    ipo_color_select_best_formats(req, r, h);
+    return 0u;
+}
+
+static bool gfx_user_surface_copy(const ipo_gfx_surface_desc_t *usurf,
+                                  ipo_gfx_surface_desc_t *out_surf,
+                                  ipo_pixel_format_t *out_custom_fmt) {
+    if (!usurf || !out_surf || !out_custom_fmt) return false;
+    memset(out_custom_fmt, 0, sizeof(*out_custom_fmt));
+    if (!syscall_user_buf_ok(usurf, sizeof(*usurf))) return false;
+    *out_surf = *usurf;
+    if (!out_surf->pixels || out_surf->width == 0u || out_surf->height == 0u) {
+        return false;
+    }
+    ipo_pixel_format_t fmt;
+    if (out_surf->format_id == IPO_COLOR_FMT_CUSTOM) {
+        if (!out_surf->custom_format ||
+            !syscall_user_buf_ok(out_surf->custom_format, sizeof(ipo_pixel_format_t))) {
+            return false;
+        }
+        *out_custom_fmt = *out_surf->custom_format;
+        out_custom_fmt->channels_owned = 0u;
+        out_custom_fmt->channels_cap = 0u;
+        if (out_custom_fmt->num_channels == 0u || !out_custom_fmt->channels) {
+            return false;
+        }
+        size_t ch_bytes = 0u;
+        if (!ipo_size_mul_ok((size_t)out_custom_fmt->num_channels, sizeof(ipo_channel_desc_t), &ch_bytes)) {
+            return false;
+        }
+        if (!syscall_user_buf_ok(out_custom_fmt->channels, ch_bytes)) {
+            return false;
+        }
+        ipo_channel_desc_t *kch = (ipo_channel_desc_t *)kmalloc(ch_bytes);
+        if (!kch) return false;
+        memcpy(kch, out_custom_fmt->channels, ch_bytes);
+        out_custom_fmt->channels = kch;
+        out_custom_fmt->channels_owned = 1u;
+        out_custom_fmt->channels_cap = out_custom_fmt->num_channels;
+        out_surf->custom_format = out_custom_fmt;
+        fmt = *out_custom_fmt;
+    } else {
+        out_surf->custom_format = NULL;
+        ipo_color_format_from_id((ipo_color_format_id_t)out_surf->format_id, &fmt);
+    }
+    if (!ipo_color_format_is_valid(&fmt)) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    size_t row_bytes = 0u;
+    if (!ipo_size_mul_ok((size_t)out_surf->width, (size_t)fmt.bytes_per_pixel, &row_bytes)) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    size_t stride = out_surf->stride_bytes ? (size_t)out_surf->stride_bytes : row_bytes;
+    if (stride < row_bytes) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    size_t total_bytes = 0u;
+    if (!ipo_size_mul_ok(stride, (size_t)out_surf->height, &total_bytes) || total_bytes == 0u) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    if (!syscall_user_buf_ok(out_surf->pixels, total_bytes)) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    return true;
+}
+
+static ipo_uarg_t syscall_builtin_gfx_present_window(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[0] || !argv[1]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
+    const ipo_gfx_surface_desc_t *usurf = (const ipo_gfx_surface_desc_t *)(uintptr_t)argv[1];
+    ipo_gfx_surface_desc_t ksurf;
+    ipo_pixel_format_t kcustom;
+    if (!gfx_user_surface_copy(usurf, &ksurf, &kcustom)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    int rc = ipo_gfx_k_present_window(win, &ksurf);
+    ipo_color_format_free(&kcustom);
+    return (ipo_uarg_t)(ipo_sarg_t)rc;
+}
+
+static ipo_uarg_t syscall_builtin_gfx_present_screen(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const ipo_gfx_surface_desc_t *usurf = (const ipo_gfx_surface_desc_t *)(uintptr_t)argv[0];
+    ipo_gfx_surface_desc_t ksurf;
+    ipo_pixel_format_t kcustom;
+    if (!gfx_user_surface_copy(usurf, &ksurf, &kcustom)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    int rc = ipo_gfx_k_present_screen(&ksurf);
+    ipo_color_format_free(&kcustom);
+    return (ipo_uarg_t)(ipo_sarg_t)rc;
+}
+
+static ipo_uarg_t syscall_builtin_gfx_get_stats(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gfx_stats_t *out = (ipo_gfx_stats_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(out, sizeof(*out))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_get_stats(out);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_get_palette32(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    uint32_t *out = (uint32_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(out, 256u * sizeof(uint32_t))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)ipo_gfx_k_get_palette32(out);
+}
+
+static ipo_uarg_t syscall_builtin_gfx_bga_op(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv) return 0u;
+    switch (argv[0]) {
+        case IPO_BGA_OP_IS_AVAILABLE: return vbe_bga_is_available() ? 1u : 0u;
+        case IPO_BGA_OP_IS_ENABLED:   return vbe_bga_is_enabled() ? 1u : 0u;
+        case IPO_BGA_OP_GET_WIDTH:    return (ipo_uarg_t)vbe_bga_get_width();
+        case IPO_BGA_OP_GET_HEIGHT:   return (ipo_uarg_t)vbe_bga_get_height();
+        case IPO_BGA_OP_GET_BPP:      return (ipo_uarg_t)vbe_bga_get_bpp();
+        case IPO_BGA_OP_GET_LFB_ADDR: return (ipo_uarg_t)vbe_bga_get_lfb_address();
+        case IPO_BGA_OP_GET_VRAM:     return (ipo_uarg_t)vbe_bga_get_vram_bytes();
+        case IPO_BGA_OP_PROBE: {
+            vbe_bga_info_t info;
+            bool ok = vbe_bga_probe(&info);
+            if (ok && argc >= 2u && argv[1]) {
+                vbe_bga_info_t *uinfo = (vbe_bga_info_t *)(uintptr_t)argv[1];
+                if (!syscall_user_buf_ok(uinfo, sizeof(*uinfo))) return 0u;
+                *uinfo = info;
+            }
+            return ok ? 1u : 0u;
+        }
+        case IPO_BGA_OP_SET_MODE:
+            if (argc >= 4u) {
+                return ipo_gfx_k_set_mode((uint32_t)argv[1], (uint32_t)argv[2], (uint32_t)argv[3]) == 0 ? 1u : 0u;
+            }
+            return 0u;
+        case IPO_BGA_OP_RESTORE_TEXT:
+            if (process_is_foreground() && !wm_session_active()) {
+                vbe_bga_restore_text_mode();
+            }
+            return 0u;
+        default: return 0u;
+    }
+}
+
+static ipo_uarg_t syscall_builtin_gpu_get_info(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gpu_info_t *uout = (ipo_gpu_info_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(uout, sizeof(*uout))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gpu_info_t kinfo;
+    memset(&kinfo, 0, sizeof(kinfo));
+    if (uout->name && uout->name_cap > 0u && syscall_user_buf_ok(uout->name, uout->name_cap)) {
+        kinfo.name = uout->name;
+        kinfo.name_cap = uout->name_cap;
+    }
+    int rc = virtio_gpu_get_info(&kinfo);
+    if (rc == 0) {
+        if (!uout->name || uout->name_cap == 0u) {
+            kinfo.name = NULL;
+            kinfo.name_cap = 0u;
+        }
+        *uout = kinfo;
+    }
+    return (ipo_uarg_t)(ipo_sarg_t)rc;
+}
+
+static ipo_uarg_t syscall_builtin_gpu_set_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    return (ipo_uarg_t)(ipo_sarg_t)virtio_gpu_set_mode((uint32_t)argv[0]);
+}
+
+static ipo_uarg_t syscall_builtin_gpu_ctx_create(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    uint32_t *uout = (uint32_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(uout, sizeof(uint32_t))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const char *uname = (argc >= 2u && argv[1]) ? (const char *)(uintptr_t)argv[1] : NULL;
+    if (uname && !syscall_user_str_ok(uname)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    process_t *cur = process_get_current();
+    uint32_t cid = virtio_gpu_ctx_create(cur ? cur->pid : 0u, uname);
+    if (cid == 0u) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    *uout = cid;
+    return 0u;
+}
+
+static ipo_uarg_t syscall_builtin_gpu_ctx_destroy(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    process_t *cur = process_get_current();
+    return (ipo_uarg_t)(ipo_sarg_t)virtio_gpu_ctx_destroy((uint32_t)argv[0], cur ? cur->pid : 0u);
+}
+
+static ipo_uarg_t syscall_builtin_gpu_res_create(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv || !argv[1] || !argv[2]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const ipo_gpu_res_desc_t *udesc = (const ipo_gpu_res_desc_t *)(uintptr_t)argv[1];
+    uint32_t *uout = (uint32_t *)(uintptr_t)argv[2];
+    if (!syscall_user_buf_ok(udesc, sizeof(*udesc)) ||
+        !syscall_user_buf_ok(uout, sizeof(uint32_t))) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    ipo_gpu_res_desc_t kdesc = *udesc;
+    if (kdesc.struct_size < sizeof(kdesc)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    process_t *cur = process_get_current();
+    uint32_t rid = virtio_gpu_res_create((uint32_t)argv[0], cur ? cur->pid : 0u, &kdesc);
+    if (rid == 0u) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    *uout = rid;
+    return 0u;
+}
+
+static ipo_uarg_t syscall_builtin_gpu_res_upload(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const ipo_gpu_upload_desc_t *ud = (const ipo_gpu_upload_desc_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(ud, sizeof(*ud))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gpu_upload_desc_t kd = *ud;
+    if (kd.struct_size < sizeof(kd) || !kd.data || kd.byte_size == 0u) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    if (!syscall_user_buf_ok(kd.data, kd.byte_size)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    process_t *cur = process_get_current();
+    return (ipo_uarg_t)(ipo_sarg_t)virtio_gpu_res_upload(
+        kd.ctx_id, cur ? cur->pid : 0u, kd.res_id,
+        kd.offset_bytes, kd.x, kd.y, kd.w, kd.h,
+        kd.stride_bytes, kd.data, kd.byte_size);
+}
+
+static ipo_uarg_t syscall_builtin_gpu_res_destroy(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    process_t *cur = process_get_current();
+    return (ipo_uarg_t)(ipo_sarg_t)virtio_gpu_res_destroy((uint32_t)argv[0], cur ? cur->pid : 0u);
+}
+
+static ipo_uarg_t syscall_builtin_gpu_submit_batch(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    const ipo_gpu_batch_desc_t *ub = (const ipo_gpu_batch_desc_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(ub, sizeof(*ub))) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    ipo_gpu_batch_desc_t kb = *ub;
+    if (kb.struct_size < sizeof(kb) || !kb.cmds || kb.cmd_count == 0u ||
+        kb.cmd_count > (uint32_t)(IPO_SIZE_MAX / sizeof(ipo_gpu_cmd_t))) {
+        return (ipo_uarg_t)(ipo_sarg_t)-1;
+    }
+    size_t cmds_bytes = (size_t)kb.cmd_count * sizeof(ipo_gpu_cmd_t);
+    if (!syscall_user_buf_ok(kb.cmds, (ipo_size_t)cmds_bytes)) return (ipo_uarg_t)(ipo_sarg_t)-1;
+
+    ipo_gpu_cmd_t *kcmds = (ipo_gpu_cmd_t *)kmalloc(cmds_bytes);
+    if (!kcmds) return (ipo_uarg_t)(ipo_sarg_t)-1;
+    memcpy(kcmds, kb.cmds, cmds_bytes);
+
+    void *kblob = NULL;
+    if (kb.const_blob_bytes > 0u) {
+        if (!kb.const_blob ||
+            !syscall_user_buf_ok(kb.const_blob, kb.const_blob_bytes)) {
+            kfree(kcmds);
+            return (ipo_uarg_t)(ipo_sarg_t)-1;
+        }
+        kblob = kmalloc((size_t)kb.const_blob_bytes);
+        if (!kblob) {
+            kfree(kcmds);
+            return (ipo_uarg_t)(ipo_sarg_t)-1;
+        }
+        memcpy(kblob, kb.const_blob, kb.const_blob_bytes);
+    }
+
+    kb.cmds = kcmds;
+    kb.const_blob = kblob;
+    process_t *cur = process_get_current();
+    int rc = virtio_gpu_submit_batch(&kb, cur ? cur->pid : 0u);
+    if (kblob) kfree(kblob);
+    kfree(kcmds);
+    return (ipo_uarg_t)(ipo_sarg_t)rc;
+}
+
 static ipo_uarg_t syscall_builtin_audio_init(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
     return audio_init() ? 1u : 0u;
@@ -2562,7 +3384,7 @@ static ipo_uarg_t syscall_builtin_audio_tick(ipo_uarg_t num, ipo_uarg_t argc, ip
 
 static ipo_uarg_t syscall_builtin_audio_stop_all(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
-    if (process_is_batch_active()) {
+    if (process_in_process_context()) {
         process_t *cur = process_get_current();
         if (cur) {
             audio_cleanup_streams_for_owner(cur);
@@ -2570,92 +3392,267 @@ static ipo_uarg_t syscall_builtin_audio_stop_all(ipo_uarg_t num, ipo_uarg_t argc
         return 0;
     }
     audio_stop_all();
-    sb16_stop();
     return 0;
+}
+
+static audio_stream_t *syscall_valid_audio_stream(ipo_uarg_t raw) {
+    if (!raw) return NULL;
+    audio_stream_t *s = (audio_stream_t *)(uintptr_t)raw;
+    void *owner = process_in_process_context() ? (void *)process_get_current() : NULL;
+    return audio_stream_is_valid_for_owner(s, owner) ? s : NULL;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_create(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 5 && argv) {
-        return (ipo_uarg_t)(uintptr_t)audio_stream_create((int)argv[0], (int)argv[1], (uint32_t)argv[2], (const void *)(uintptr_t)argv[3], (size_t)argv[4]);
+    if (argc >= 5 && argv && argv[3] && argv[4]) {
+        const void *data = (const void *)(uintptr_t)argv[3];
+        size_t sz = (size_t)argv[4];
+        if (!syscall_user_buf_ok(data, sz)) return 0;
+        return (ipo_uarg_t)(uintptr_t)audio_stream_create((int)argv[0], (int)argv[1], (uint32_t)argv[2], data, sz);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_create_ring(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 6 && argv) {
-        return (ipo_uarg_t)(uintptr_t)audio_stream_create_ring((int)argv[0], (int)argv[1], (uint32_t)argv[2],
-                                                               (const void *)(uintptr_t)argv[3], (size_t)argv[4], (size_t)argv[5]);
+    if (argc >= 6 && argv && argv[3] && argv[4]) {
+        int fmt = (int)argv[0];
+        int ch = (int)argv[1];
+        size_t ring_samples = (size_t)argv[4];
+        if (ch <= 0 || ring_samples == 0u) return 0;
+        size_t bps = (fmt == AUDIO_FORMAT_U8) ? 1u : (fmt == AUDIO_FORMAT_S24) ? 3u :
+                     (fmt == AUDIO_FORMAT_S32 || fmt == AUDIO_FORMAT_F32) ? 4u :
+                     (fmt == AUDIO_FORMAT_F64) ? 8u : 2u;
+        if (ring_samples > SIZE_MAX / (bps * (size_t)ch)) return 0;
+        const void *ring = (const void *)(uintptr_t)argv[3];
+        if (!syscall_user_buf_ok(ring, ring_samples * bps * (size_t)ch)) return 0;
+        return (ipo_uarg_t)(uintptr_t)audio_stream_create_ring(fmt, ch, (uint32_t)argv[2],
+                                                               ring, ring_samples, (size_t)argv[5]);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_destroy(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 1 && argv && argv[0]) {
-        audio_stream_destroy((audio_stream_t *)(uintptr_t)argv[0]);
+    if (argc >= 1 && argv) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        if (s) audio_stream_destroy(s);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_play(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 1 && argv && argv[0]) {
-        audio_stream_play((audio_stream_t *)(uintptr_t)argv[0]);
+    if (argc >= 1 && argv) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        if (s) audio_stream_play(s);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_pause(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 1 && argv && argv[0]) {
-        audio_stream_pause((audio_stream_t *)(uintptr_t)argv[0]);
+    if (argc >= 1 && argv) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        if (s) audio_stream_pause(s);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_stop(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 1 && argv && argv[0]) {
-        audio_stream_stop((audio_stream_t *)(uintptr_t)argv[0]);
+    if (argc >= 1 && argv) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        if (s) audio_stream_stop(s);
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_seek(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 2 && argv && argv[0]) {
-        double frac = *(const double *)(uintptr_t)argv[1];
-        audio_stream_seek((audio_stream_t *)(uintptr_t)argv[0], frac);
+    if (argc >= 2 && argv && argv[1]) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        const double *pfrac = (const double *)(uintptr_t)argv[1];
+        if (s && syscall_user_buf_ok(pfrac, sizeof(*pfrac))) {
+            audio_stream_seek(s, *pfrac);
+        }
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_set_vol(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 2 && argv && argv[0]) {
-        float vol = *(const float *)(uintptr_t)argv[1];
-        audio_stream_set_volume((audio_stream_t *)(uintptr_t)argv[0], vol);
+    if (argc >= 2 && argv && argv[1]) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        const float *pvol = (const float *)(uintptr_t)argv[1];
+        if (s && syscall_user_buf_ok(pvol, sizeof(*pvol))) {
+            audio_stream_set_volume(s, *pvol);
+        }
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_progress(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 2 && argv && argv[0] && argv[1]) {
-        double prog = audio_stream_get_progress((audio_stream_t *)(uintptr_t)argv[0]);
-        *(double *)(uintptr_t)argv[1] = prog;
+    if (argc >= 2 && argv && argv[1]) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        double *pout = (double *)(uintptr_t)argv[1];
+        if (s && syscall_user_buf_ok(pout, sizeof(*pout))) {
+            *pout = audio_stream_get_progress(s);
+        }
     }
     return 0;
 }
 
 static ipo_uarg_t syscall_builtin_audio_stream_update(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
-    if (argc >= 3 && argv && argv[0]) {
-        audio_stream_update_buffered((audio_stream_t *)(uintptr_t)argv[0], (size_t)argv[1], (bool)(argv[2] != 0));
+    if (argc >= 3 && argv) {
+        audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+        if (s) audio_stream_update_buffered(s, (size_t)argv[1], (bool)(argv[2] != 0));
     }
     return 0;
+}
+
+static ipo_uarg_t syscall_builtin_audio_set_fp_config(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return 0;
+    const audio_fp_config_t *cfg = (const audio_fp_config_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(cfg, sizeof(*cfg))) return 0;
+    return audio_set_fp_config(cfg) ? 1u : 0u;
+}
+
+static ipo_uarg_t syscall_builtin_audio_get_fp_config(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return 0;
+    audio_fp_config_t *cfg = (audio_fp_config_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(cfg, sizeof(*cfg))) return 0;
+    audio_get_fp_config(cfg);
+    return 1u;
+}
+
+static ipo_uarg_t syscall_builtin_audio_get_stats(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv || !argv[0]) return 0;
+    audio_stats_t *st = (audio_stats_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(st, sizeof(*st))) return 0;
+    audio_get_stats(st);
+    return 1u;
+}
+
+static ipo_uarg_t syscall_builtin_audio_api_version(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num; (void)argc; (void)argv;
+    return (ipo_uarg_t)ipo_audio_api_version();
+}
+
+static ipo_uarg_t syscall_builtin_audio_get_dev_count(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num; (void)argc; (void)argv;
+    return (ipo_uarg_t)ipo_audio_get_device_count();
+}
+
+static ipo_uarg_t syscall_builtin_audio_get_dev_info(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    ipo_audio_device_info_t *info = (ipo_audio_device_info_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(info, sizeof(*info))) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    if (info->name && info->name_cap > 0u && !syscall_user_buf_ok(info->name, info->name_cap)) {
+        return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    }
+    bool had_user_name = (info->name != NULL && info->name_cap > 0u);
+    int rc = ipo_audio_get_device_info((uint32_t)argv[0], info);
+    if (rc == IPO_AUDIO_OK && !had_user_name) {
+        info->name = NULL;
+        info->name_cap = 0u;
+    }
+    return (ipo_uarg_t)rc;
+}
+
+static ipo_uarg_t syscall_builtin_audio_open(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[0] || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    const ipo_audio_open_params_t *p = (const ipo_audio_open_params_t *)(uintptr_t)argv[0];
+    ipo_audio_handle_t *out_h = (ipo_audio_handle_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(p, sizeof(*p)) || !syscall_user_buf_ok(out_h, sizeof(*out_h))) {
+        return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    }
+    return (ipo_uarg_t)ipo_audio_open(p, out_h);
+}
+
+static ipo_uarg_t syscall_builtin_audio_close(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 1u || !argv) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_close((ipo_audio_handle_t)argv[0]);
+}
+
+static ipo_uarg_t syscall_builtin_audio_write(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    const void *buf = (const void *)(uintptr_t)argv[1];
+    size_t len = (size_t)argv[2];
+    if (len > 0u && !syscall_user_buf_ok(buf, len)) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_write((ipo_audio_handle_t)argv[0], buf, len);
+}
+
+static ipo_uarg_t syscall_builtin_audio_read(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    void *buf = (void *)(uintptr_t)argv[1];
+    size_t len = (size_t)argv[2];
+    if (len > 0u && !syscall_user_buf_ok(buf, len)) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_read((ipo_audio_handle_t)argv[0], buf, len);
+}
+
+static ipo_uarg_t syscall_builtin_audio_handle_pause(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_pause((ipo_audio_handle_t)argv[0], argv[1] != 0u);
+}
+
+static ipo_uarg_t syscall_builtin_audio_handle_set_vol(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    const float *pv = (const float *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(pv, sizeof(*pv))) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_set_volume((ipo_audio_handle_t)argv[0], *pv);
+}
+
+static ipo_uarg_t syscall_builtin_audio_handle_clock(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    ipo_audio_clock_t *clk = (ipo_audio_clock_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(clk, sizeof(*clk))) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_get_clock((ipo_audio_handle_t)argv[0], clk);
+}
+
+static ipo_uarg_t syscall_builtin_audio_stream_clock(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv || !argv[1]) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    audio_stream_t *s = syscall_valid_audio_stream(argv[0]);
+    ipo_audio_clock_t *clk = (ipo_audio_clock_t *)(uintptr_t)argv[1];
+    if (!s || !syscall_user_buf_ok(clk, sizeof(*clk))) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_get_stream_clock(s, clk);
+}
+
+static ipo_uarg_t syscall_builtin_audio_set_master_vol(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 2u || !argv) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+    return (ipo_uarg_t)ipo_audio_set_master_volume((uint8_t)argv[0], (uint8_t)argv[1]);
+}
+
+static ipo_uarg_t syscall_builtin_audio_get_master_vol(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    uint8_t l = 255u, r = 255u;
+    ipo_audio_get_master_volume(&l, &r);
+    if (argc >= 1u && argv && argv[0]) {
+        uint8_t *pl = (uint8_t *)(uintptr_t)argv[0];
+        if (!syscall_user_buf_ok(pl, 1u)) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+        *pl = l;
+    }
+    if (argc >= 2u && argv && argv[1]) {
+        uint8_t *pr = (uint8_t *)(uintptr_t)argv[1];
+        if (!syscall_user_buf_ok(pr, 1u)) return (ipo_uarg_t)IPO_AUDIO_ERR_INVALID;
+        *pr = r;
+    }
+    return IPO_AUDIO_OK;
 }
 
 static uint32_t syscall_caller_pid(void) {
@@ -2689,7 +3686,16 @@ static ipo_uarg_t syscall_builtin_input_get_modifiers(ipo_uarg_t num, ipo_uarg_t
 static ipo_uarg_t syscall_builtin_shortcut_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 1u || !argv || !argv[0]) return 0u;
-    return ipo_shortcut_register((const ipo_shortcut_spec_t *)(uintptr_t)argv[0], syscall_caller_pid());
+    const ipo_shortcut_spec_t *spec = (const ipo_shortcut_spec_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(spec, sizeof(*spec))) return 0u;
+    if (spec->key_count > 0u) {
+        if (!spec->keys ||
+            spec->key_count > (uint32_t)(IPO_SIZE_MAX / sizeof(uint32_t)) ||
+            !syscall_user_buf_ok(spec->keys, (ipo_size_t)spec->key_count * sizeof(uint32_t))) {
+            return 0u;
+        }
+    }
+    return ipo_shortcut_register(spec, syscall_caller_pid());
 }
 
 static ipo_uarg_t syscall_builtin_shortcut_unregister(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2701,7 +3707,9 @@ static ipo_uarg_t syscall_builtin_shortcut_unregister(ipo_uarg_t num, ipo_uarg_t
 static ipo_uarg_t syscall_builtin_shortcut_poll(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 1u || !argv || !argv[0]) return (uint32_t)-1;
-    return ipo_shortcut_poll(syscall_caller_pid(), (ipo_shortcut_event_t *)(uintptr_t)argv[0]) ? 1u : 0u;
+    ipo_shortcut_event_t *ev = (ipo_shortcut_event_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(ev, sizeof(*ev))) return (uint32_t)-1;
+    return ipo_shortcut_poll(syscall_caller_pid(), ev) ? 1u : 0u;
 }
 
 static ipo_uarg_t syscall_builtin_input_dev_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2723,7 +3731,9 @@ static ipo_uarg_t syscall_builtin_input_dev_unregister(ipo_uarg_t num, ipo_uarg_
 static ipo_uarg_t syscall_builtin_input_dev_emit(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || !argv || !argv[1]) return (uint32_t)-1;
-    return (uint32_t)ipo_input_dev_emit(argv[0], (const ipo_input_event_t *)(uintptr_t)argv[1], syscall_caller_pid());
+    const ipo_input_event_t *ev = (const ipo_input_event_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(ev, sizeof(*ev))) return (uint32_t)-1;
+    return (uint32_t)ipo_input_dev_emit(argv[0], ev, syscall_caller_pid());
 }
 
 static ipo_uarg_t syscall_builtin_input_dev_list(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2749,13 +3759,17 @@ static ipo_uarg_t syscall_builtin_input_dev_list(ipo_uarg_t num, ipo_uarg_t argc
 static ipo_uarg_t syscall_builtin_input_dev_poll_event(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || !argv || !argv[1]) return (uint32_t)-1;
-    return ipo_input_dev_poll_event(syscall_caller_pid(), argv[0], (ipo_input_event_t *)(uintptr_t)argv[1]) ? 1u : 0u;
+    ipo_input_event_t *ev = (ipo_input_event_t *)(uintptr_t)argv[1];
+    if (!syscall_user_buf_ok(ev, sizeof(*ev))) return (uint32_t)-1;
+    return ipo_input_dev_poll_event(syscall_caller_pid(), argv[0], ev) ? 1u : 0u;
 }
 
 static ipo_uarg_t syscall_builtin_input_dev_get_state(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 4u || !argv || !argv[3]) return (uint32_t)-1;
-    return (uint32_t)ipo_input_dev_get_state(argv[0], (uint16_t)argv[1], argv[2], (int32_t *)(uintptr_t)argv[3]);
+    int32_t *out_val = (int32_t *)(uintptr_t)argv[3];
+    if (!syscall_user_buf_ok(out_val, sizeof(int32_t))) return (uint32_t)-1;
+    return (uint32_t)ipo_input_dev_get_state(argv[0], (uint16_t)argv[1], argv[2], out_val);
 }
 
 static ipo_uarg_t syscall_builtin_mouse_inject(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2763,6 +3777,21 @@ static ipo_uarg_t syscall_builtin_mouse_inject(ipo_uarg_t num, ipo_uarg_t argc, 
     if (argc < 5u || !argv) return (uint32_t)-1;
     mouse_inject_event((int32_t)argv[0], (int32_t)argv[1], (int32_t)argv[2], argv[3], argv[4] != 0u);
     return 0u;
+}
+
+static ipo_uarg_t syscall_builtin_input_set_hotkey_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    process_t *cur = process_get_current();
+    if (!cur) return (ipo_uarg_t)-1;
+    uint32_t mode = (argc >= 1u && argv) ? (uint32_t)argv[0] : IPO_HOTKEY_MODE_DEFAULT;
+    cur->hotkey_mode = mode;
+    return 0u;
+}
+
+static ipo_uarg_t syscall_builtin_input_get_hotkey_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num; (void)argc; (void)argv;
+    process_t *cur = process_get_current();
+    return cur ? (ipo_uarg_t)cur->hotkey_mode : (ipo_uarg_t)IPO_HOTKEY_MODE_DEFAULT;
 }
 
 static ipo_uarg_t syscall_builtin_ps2_hook_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2780,13 +3809,28 @@ static ipo_uarg_t syscall_builtin_ps2_hook_unregister(ipo_uarg_t num, ipo_uarg_t
 static ipo_uarg_t syscall_builtin_ps2_hook_poll(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 3u || !argv || !argv[1]) return 0u;
-    return ipo_ps2_hook_poll(argv[0], syscall_caller_pid(), (ipo_ps2_byte_event_t *)(uintptr_t)argv[1], argv[2]);
+    ipo_ps2_byte_event_t *out_ev = (ipo_ps2_byte_event_t *)(uintptr_t)argv[1];
+    uint32_t max_cnt = argv[2];
+    if (max_cnt == 0u ||
+        max_cnt > (uint32_t)(IPO_SIZE_MAX / sizeof(ipo_ps2_byte_event_t)) ||
+        !syscall_user_buf_ok(out_ev, (ipo_size_t)max_cnt * sizeof(ipo_ps2_byte_event_t))) {
+        return 0u;
+    }
+    return ipo_ps2_hook_poll(argv[0], syscall_caller_pid(), out_ev, max_cnt);
 }
 
 static ipo_uarg_t syscall_builtin_ps2_transact(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 1u || !argv || !argv[0]) return (uint32_t)-1;
-    return (uint32_t)ipo_ps2_transact((const ipo_ps2_transact_req_t *)(uintptr_t)argv[0]);
+    const ipo_ps2_transact_req_t *req = (const ipo_ps2_transact_req_t *)(uintptr_t)argv[0];
+    if (!syscall_user_buf_ok(req, sizeof(*req))) return (uint32_t)-1;
+    if (req->param_len > 0u && (!req->params || !syscall_user_buf_ok(req->params, req->param_len))) {
+        return (uint32_t)-1;
+    }
+    if (req->reply_len > 0u && (!req->reply || !syscall_user_buf_ok(req->reply, req->reply_len))) {
+        return (uint32_t)-1;
+    }
+    return (uint32_t)ipo_ps2_transact(req);
 }
 
 static ipo_uarg_t syscall_builtin_irq_subscribe(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2804,7 +3848,11 @@ static ipo_uarg_t syscall_builtin_irq_unsubscribe(ipo_uarg_t num, ipo_uarg_t arg
 static ipo_uarg_t syscall_builtin_irq_poll(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 3u || !argv) return 0u;
-    return irq_poll(argv[0], syscall_caller_pid(), (uint32_t *)(uintptr_t)argv[1], (uint64_t *)(uintptr_t)argv[2]);
+    uint32_t *out_total = (uint32_t *)(uintptr_t)argv[1];
+    uint64_t *out_last_ms = (uint64_t *)(uintptr_t)argv[2];
+    if (out_total && !syscall_user_buf_ok(out_total, sizeof(uint32_t))) return 0u;
+    if (out_last_ms && !syscall_user_buf_ok(out_last_ms, sizeof(uint64_t))) return 0u;
+    return irq_poll(argv[0], syscall_caller_pid(), out_total, out_last_ms);
 }
 
 static ipo_uarg_t syscall_builtin_irq_get_count(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -2975,6 +4023,27 @@ static ipo_uarg_t syscall_builtin_kmod_unload(ipo_uarg_t num, ipo_uarg_t argc, i
 static ipo_uarg_t syscall_builtin_kmod_count(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num; (void)argc; (void)argv;
     return kmod_count();
+}
+
+static ipo_uarg_t syscall_builtin_kmod_load_mem(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
+    (void)num;
+    if (argc < 3u || !argv || !argv[0] || !argv[1] || argv[2] == 0u) {
+        return (uint32_t)-1;
+    }
+    const char *name = (const char *)(uintptr_t)argv[0];
+    const void *buf  = (const void *)(uintptr_t)argv[1];
+    size_t size      = (size_t)argv[2];
+    if (!syscall_user_str_ok(name)) return (uint32_t)-2;
+    if (!syscall_user_buf_ok(buf, (ipo_size_t)size)) {
+        return (uint32_t)-2;
+    }
+    kmod_t *mod = NULL;
+    int rc = kmod_load_buffer_named(name, buf, size, &mod);
+    if (rc < 0) return (uint32_t)rc;
+    if (argc >= 4u && argv[3] && syscall_user_buf_ok((void *)(uintptr_t)argv[3], sizeof(uint32_t))) {
+        *(uint32_t *)(uintptr_t)argv[3] = mod ? mod->id : 0u;
+    }
+    return 0u;
 }
 
 static bool syscall_ext_desc_ok(const ipo_ext_desc_t *desc) {
@@ -3303,6 +4372,26 @@ void syscall_init(void) {
         syscall_builtin_fs_rename);
 
     ipo_register_syscall(
+        IPO_SYSCALL_FS_TRUNCATE,
+        syscall_builtin_fs_truncate);
+
+    ipo_register_syscall(
+        IPO_SYSCALL_FS_FTRUNCATE,
+        syscall_builtin_fs_ftruncate);
+
+    ipo_register_syscall(
+        IPO_SYSCALL_FS_MKDIR,
+        syscall_builtin_fs_mkdir);
+
+    ipo_register_syscall(
+        IPO_SYSCALL_FS_RMDIR,
+        syscall_builtin_fs_rmdir);
+
+    ipo_register_syscall(
+        IPO_SYSCALL_FS_LSEEK64,
+        syscall_builtin_fs_lseek64);
+
+    ipo_register_syscall(
         IPO_SYSCALL_EXEC,
         syscall_builtin_exec);
 
@@ -3410,6 +4499,7 @@ void syscall_init(void) {
     ipo_register_syscall(IPO_SYSCALL_IPC_PIPE_WRITE, ipc_syscall_handler);
     ipo_register_syscall(IPO_SYSCALL_IPC_NOTIFY_SEND, ipc_syscall_handler);
     ipo_register_syscall(IPO_SYSCALL_IPC_NOTIFY_WAIT, ipc_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_IPC_PIPE_POLL, ipc_syscall_handler);
     ipo_register_syscall(IPO_SYSCALL_SHM_CREATE,
                          ipc_shared_memory_syscall_handler);
     ipo_register_syscall(IPO_SYSCALL_SHM_OPEN,
@@ -3438,6 +4528,24 @@ void syscall_init(void) {
                          process_thread_syscall_handler);
     ipo_register_syscall(IPO_SYSCALL_THREAD_SYNC,
                          process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_THREAD_DETACH,
+                         process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_THREAD_SET_TLS,
+                         process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_THREAD_GET_TLS,
+                         process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_CLOCK_GETTIME,
+                         syscall_builtin_clock_gettime);
+    ipo_register_syscall(IPO_SYSCALL_NANOSLEEP,
+                         process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_FUTEX,
+                         process_thread_syscall_handler);
+    ipo_register_syscall(IPO_SYSCALL_MMAP,
+                         syscall_builtin_mmap);
+    ipo_register_syscall(IPO_SYSCALL_MUNMAP,
+                         syscall_builtin_munmap);
+    ipo_register_syscall(IPO_SYSCALL_MPROTECT,
+                         syscall_builtin_mprotect);
 
     ipo_register_syscall(
         IPO_SYSCALL_FREE,
@@ -3625,6 +4733,9 @@ void syscall_init(void) {
     ipo_register_syscall(IPO_SYSCALL_WM_FOCUS_PID, syscall_builtin_wm_focus_window_for_pid);
     ipo_register_syscall(IPO_SYSCALL_WM_SET_CURSOR_VISIBLE, syscall_builtin_wm_set_cursor_visible);
     ipo_register_syscall(IPO_SYSCALL_WM_GET_CURSOR_VISIBLE, syscall_builtin_wm_get_cursor_visible);
+    ipo_register_syscall(IPO_SYSCALL_WM_GET_SCREEN_BOUNDS, syscall_builtin_wm_get_screen_bounds);
+    ipo_register_syscall(IPO_SYSCALL_WM_SET_CURSOR_SCALE, syscall_builtin_wm_set_cursor_scale);
+    ipo_register_syscall(IPO_SYSCALL_WM_GET_CURSOR_SCALE, syscall_builtin_wm_get_cursor_scale);
 
     ipo_register_syscall(
         IPO_SYSCALL_GETPID,
@@ -3663,6 +4774,43 @@ void syscall_init(void) {
     ipo_register_syscall(IPO_SYSCALL_AUDIO_STREAM_SET_VOL, syscall_builtin_audio_stream_set_vol);
     ipo_register_syscall(IPO_SYSCALL_AUDIO_STREAM_PROGRESS, syscall_builtin_audio_stream_progress);
     ipo_register_syscall(IPO_SYSCALL_AUDIO_STREAM_UPDATE, syscall_builtin_audio_stream_update);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_SET_FP_CONFIG, syscall_builtin_audio_set_fp_config);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_GET_FP_CONFIG, syscall_builtin_audio_get_fp_config);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_GET_STATS, syscall_builtin_audio_get_stats);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_API_VERSION, syscall_builtin_audio_api_version);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_GET_DEV_COUNT, syscall_builtin_audio_get_dev_count);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_GET_DEV_INFO, syscall_builtin_audio_get_dev_info);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_OPEN, syscall_builtin_audio_open);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_CLOSE, syscall_builtin_audio_close);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_WRITE, syscall_builtin_audio_write);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_READ, syscall_builtin_audio_read);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_HANDLE_PAUSE, syscall_builtin_audio_handle_pause);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_HANDLE_SET_VOL, syscall_builtin_audio_handle_set_vol);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_HANDLE_CLOCK, syscall_builtin_audio_handle_clock);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_STREAM_CLOCK, syscall_builtin_audio_stream_clock);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_SET_MASTER_VOL, syscall_builtin_audio_set_master_vol);
+    ipo_register_syscall(IPO_SYSCALL_AUDIO_GET_MASTER_VOL, syscall_builtin_audio_get_master_vol);
+
+    ipo_register_syscall(IPO_SYSCALL_GFX_API_VERSION, syscall_builtin_gfx_api_version);
+    ipo_register_syscall(IPO_SYSCALL_GFX_GET_CAPS, syscall_builtin_gfx_get_caps);
+    ipo_register_syscall(IPO_SYSCALL_GFX_ENUM_MODES, syscall_builtin_gfx_enum_modes);
+    ipo_register_syscall(IPO_SYSCALL_GFX_SET_MODE, syscall_builtin_gfx_set_mode);
+    ipo_register_syscall(IPO_SYSCALL_GFX_GET_MODE, syscall_builtin_gfx_get_mode);
+    ipo_register_syscall(IPO_SYSCALL_GFX_SELECT_FORMAT, syscall_builtin_gfx_select_format);
+    ipo_register_syscall(IPO_SYSCALL_GFX_PRESENT_WINDOW, syscall_builtin_gfx_present_window);
+    ipo_register_syscall(IPO_SYSCALL_GFX_PRESENT_SCREEN, syscall_builtin_gfx_present_screen);
+    ipo_register_syscall(IPO_SYSCALL_GFX_GET_STATS, syscall_builtin_gfx_get_stats);
+    ipo_register_syscall(IPO_SYSCALL_GFX_GET_PALETTE32, syscall_builtin_gfx_get_palette32);
+    ipo_register_syscall(IPO_SYSCALL_GFX_BGA_OP, syscall_builtin_gfx_bga_op);
+
+    ipo_register_syscall(IPO_SYSCALL_GPU_GET_INFO, syscall_builtin_gpu_get_info);
+    ipo_register_syscall(IPO_SYSCALL_GPU_SET_MODE, syscall_builtin_gpu_set_mode);
+    ipo_register_syscall(IPO_SYSCALL_GPU_CTX_CREATE, syscall_builtin_gpu_ctx_create);
+    ipo_register_syscall(IPO_SYSCALL_GPU_CTX_DESTROY, syscall_builtin_gpu_ctx_destroy);
+    ipo_register_syscall(IPO_SYSCALL_GPU_RES_CREATE, syscall_builtin_gpu_res_create);
+    ipo_register_syscall(IPO_SYSCALL_GPU_RES_UPLOAD, syscall_builtin_gpu_res_upload);
+    ipo_register_syscall(IPO_SYSCALL_GPU_RES_DESTROY, syscall_builtin_gpu_res_destroy);
+    ipo_register_syscall(IPO_SYSCALL_GPU_SUBMIT_BATCH, syscall_builtin_gpu_submit_batch);
 
     ipo_register_syscall(IPO_SYSCALL_BINFMT_REGISTER, syscall_builtin_binfmt_register);
     ipo_register_syscall(IPO_SYSCALL_BINFMT_UNREGISTER, syscall_builtin_binfmt_unregister);
@@ -3681,6 +4829,8 @@ void syscall_init(void) {
     ipo_register_syscall(IPO_SYSCALL_INPUT_DEV_POLL_EVENT, syscall_builtin_input_dev_poll_event);
     ipo_register_syscall(IPO_SYSCALL_INPUT_DEV_GET_STATE, syscall_builtin_input_dev_get_state);
     ipo_register_syscall(IPO_SYSCALL_MOUSE_INJECT, syscall_builtin_mouse_inject);
+    ipo_register_syscall(IPO_SYSCALL_INPUT_SET_HOTKEY_MODE, syscall_builtin_input_set_hotkey_mode);
+    ipo_register_syscall(IPO_SYSCALL_INPUT_GET_HOTKEY_MODE, syscall_builtin_input_get_hotkey_mode);
 
     ipo_register_syscall(IPO_SYSCALL_PS2_HOOK_REGISTER, syscall_builtin_ps2_hook_register);
     ipo_register_syscall(IPO_SYSCALL_PS2_HOOK_UNREGISTER, syscall_builtin_ps2_hook_unregister);
@@ -3714,6 +4864,7 @@ void syscall_init(void) {
     ipo_register_syscall(IPO_SYSCALL_KMOD_LOAD, syscall_builtin_kmod_load);
     ipo_register_syscall(IPO_SYSCALL_KMOD_UNLOAD, syscall_builtin_kmod_unload);
     ipo_register_syscall(IPO_SYSCALL_KMOD_COUNT, syscall_builtin_kmod_count);
+    ipo_register_syscall(IPO_SYSCALL_KMOD_LOAD_MEM, syscall_builtin_kmod_load_mem);
 
     ipo_register_syscall(IPO_SYSCALL_EXT_REGISTER, syscall_builtin_ext_register);
     ipo_register_syscall(IPO_SYSCALL_EXT_UNREGISTER, syscall_builtin_ext_unregister);
@@ -3755,6 +4906,39 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
     if (curr && curr->demand_loading) {
         process_demand_load_step(curr);
     }
+    if ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u) {
+        keyboard_capture_ps2_hw();
+    }
+    if (curr && !curr->is_wm_app && !curr->wants_graphics &&
+        !(curr->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C) &&
+        (keyboard_consume_ctrl_c_preempt() || system_is_interrupted()) &&
+        process_in_process_context()) {
+        process_yield_kernel();
+    }
+    process_thread_t *cur_th = process_get_current_thread();
+    if (curr && cur_th) {
+        ipo_vaddr_t cur_sp = (ipo_vaddr_t)(uintptr_t)&curr;
+        if (cur_th->stack_virtual_bottom >= 0x00110000u &&
+            cur_sp >= cur_th->stack_virtual_bottom &&
+            cur_sp < cur_th->stack_virtual_top &&
+            (cur_sp - cur_th->stack_virtual_bottom) < 16384u) {
+            (void)process_thread_handle_stack_fault(curr, cur_th, cur_sp - 16384u, 0u, cur_sp);
+        }
+    }
+    bool fs_locked = false;
+    if ((num >= IPO_SYSCALL_FS_CREATE && num <= IPO_SYSCALL_FS_LSEEK64) ||
+        num == IPO_SYSCALL_FS_STATVFS) {
+        ipo_fs_lock();
+        fs_locked = true;
+    }
+    if (argc > 0u && process_in_process_context()) {
+        if (argc > (ipo_uarg_t)(IPO_SIZE_MAX / sizeof(ipo_uarg_t)) ||
+            argv == NULL ||
+            !ipc_user_range(argv, (ipo_size_t)argc * sizeof(ipo_uarg_t))) {
+            if (fs_locked) ipo_fs_unlock();
+            return IPO_SYSCALL_ENOSYS;
+        }
+    }
     uint64_t result;
     if (num == IPO_SYSCALL_FS_CREATE) {
         if (argc < 2u || argv == NULL ||
@@ -3762,8 +4946,7 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
             result = (uint64_t)(int64_t)-1;
         } else {
             const char *path = (const char *)(uintptr_t)argv[0];
-            if (path == NULL ||
-                (process_in_process_context() && !ipc_user_range(path, 1u))) {
+            if (!syscall_user_str_ok(path)) {
                 result = (uint64_t)(int64_t)-1;
             } else {
                 result = (uint64_t)ipo_fs_create(path, (uint8_t)argv[1]);
@@ -3774,10 +4957,12 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
                                        ? ipo_syscall_table[num]
                                        : NULL;
         if (fn == NULL) {
+            if (fs_locked) ipo_fs_unlock();
             return IPO_SYSCALL_ENOSYS;
         }
         result = (uint64_t)fn(num, argc, argv);
     }
+    if (fs_locked) ipo_fs_unlock();
     process_signal_deliver_pending();
     if (curr && !curr->is_running && process_in_process_context()) {
         process_yield_kernel();

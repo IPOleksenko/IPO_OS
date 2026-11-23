@@ -5,9 +5,6 @@
 #include <stdbool.h>
 #include <types.h>
 
-#define IRQ_MIN_LINE 1u
-#define IRQ_MAX_LINE 15u
-
 typedef void (*irq_handler_fn_t)(uint8_t irq, void *ctx);
 
 void irq_init(void);

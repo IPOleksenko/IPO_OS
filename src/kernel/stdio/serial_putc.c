@@ -2,7 +2,48 @@
 #include <ioport.h>
 #include <kernel/smp.h>
 
-static spinlock_t s_serial_lock = {0};
+static volatile uint32_t s_serial_owner_cpu = 0xFFFFFFFFu;
+static volatile int32_t  s_serial_depth = 0;
+static ipo_reg_t         s_serial_saved_flags = 0;
+
+ipo_reg_t serial_lock_acquire(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_serial_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        __atomic_add_fetch(&s_serial_depth, 1, __ATOMIC_RELAXED);
+        return flags;
+    }
+    for (;;) {
+        uint32_t expected = 0xFFFFFFFFu;
+        if (__atomic_compare_exchange_n(&s_serial_owner_cpu, &expected, cpu,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_serial_depth, 1, __ATOMIC_RELEASE);
+            s_serial_saved_flags = flags;
+            return flags;
+        }
+        irq_restore(flags);
+        arch_cpu_pause();
+        flags = irq_save();
+    }
+}
+
+void serial_lock_release(ipo_reg_t prev_flags) {
+    ipo_reg_t cur_flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_serial_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        int32_t depth = __atomic_sub_fetch(&s_serial_depth, 1, __ATOMIC_ACQ_REL);
+        if (depth <= 0) {
+            ipo_reg_t saved = s_serial_saved_flags;
+            __atomic_store_n(&s_serial_depth, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_serial_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            irq_restore(saved);
+            return;
+        }
+        irq_restore(prev_flags);
+        return;
+    }
+    irq_restore(cur_flags);
+}
 
 void serial_init(void) {
     outb(0x3F9, 0x00);    // IER: disable interrupts
@@ -25,9 +66,9 @@ void serial_putc_raw(char c) {
 }
 
 void serial_putc(char c) {
-    ipo_reg_t flags = spin_lock_irqsave(&s_serial_lock);
+    ipo_reg_t flags = serial_lock_acquire();
     serial_putc_raw(c);
-    spin_unlock_irqrestore(&s_serial_lock, flags);
+    serial_lock_release(flags);
 }
 
 int serial_getc(void) {

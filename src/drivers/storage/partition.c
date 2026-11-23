@@ -264,9 +264,15 @@ int partition_scan(block_device_t *bdev, partition_table_t *out_table) {
         return 0;
     }
 
-    mbr_entry_raw_t mbr_entries[4];
-    for (int i = 0; i < 4; i++) {
-        const uint8_t *raw = mbr_buf + 446 + (i * 16);
+    size_t mbr_entries_cap = 0u;
+    size_t mbr_entries_cnt = (510u - 446u) / 16u;
+    mbr_entry_raw_t *mbr_entries = NULL;
+    if (!kgrow_array((void **)&mbr_entries, &mbr_entries_cap, mbr_entries_cnt, sizeof(mbr_entry_raw_t), 4u)) {
+        kfree(mbr_buf);
+        return -2;
+    }
+    for (size_t i = 0u; i < mbr_entries_cnt; i++) {
+        const uint8_t *raw = mbr_buf + 446u + (i * 16u);
         mbr_entries[i].status = raw[0];
         mbr_entries[i].type = raw[4];
         mbr_entries[i].lba_start = (uint32_t)raw[8] | ((uint32_t)raw[9] << 8) |
@@ -278,6 +284,7 @@ int partition_scan(block_device_t *bdev, partition_table_t *out_table) {
 
     if (mbr_entries[0].type == 0xEE) {
         if (parse_gpt(bdev, out_table) == 0 && out_table->count > 0) {
+            kfree(mbr_entries);
             return (int)out_table->count;
         }
     }
@@ -285,7 +292,7 @@ int partition_scan(block_device_t *bdev, partition_table_t *out_table) {
     out_table->type = PARTITION_TABLE_MBR;
     out_table->count = 0;
 
-    for (uint32_t i = 0; i < 4; i++) {
+    for (uint32_t i = 0; i < (uint32_t)mbr_entries_cnt; i++) {
         mbr_entry_raw_t *e = &mbr_entries[i];
         if (e->type == 0 || e->sector_count == 0) continue;
 
@@ -340,6 +347,7 @@ int partition_scan(block_device_t *bdev, partition_table_t *out_table) {
         partition_info_free(&p);
     }
 
+    kfree(mbr_entries);
     return (int)out_table->count;
 }
 

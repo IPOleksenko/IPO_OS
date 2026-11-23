@@ -122,16 +122,27 @@ smp_ipi_isr:
     mov ds, ax
     mov es, ax
     mov fs, ax
+    mov ss, ax
     mov ax, 0x18
     mov gs, ax
 
     mov ebp, esp
     and esp, 0xFFFFFFF0
-    call smp_ipi_handler
-    mov esp, ebp
+    sub esp, 512
+    fxsave [esp]
+    mov esi, esp
 
     mov eax, [smp_lapic_base]
+    test eax, eax
+    jz .no_eoi32
     mov dword [eax + 0xB0], 0
+.no_eoi32:
+
+    call smp_ipi_handler
+
+    mov esp, esi
+    fxrstor [esp]
+    mov esp, ebp
 
     pop gs
     pop fs
@@ -143,6 +154,10 @@ smp_ipi_isr:
 bits 64
 lm64_smp_ipi_isr:
     cld
+    push rax
+    mov ax, 0x10
+    mov ss, ax
+    pop rax
     jmp far dword [rel .ipi_ptr32]
 align 4
 .ipi_ptr32:
@@ -160,16 +175,27 @@ bits 32
     mov ds, ax
     mov es, ax
     mov fs, ax
+    mov ss, ax
     mov ax, 0x18
     mov gs, ax
 
     mov ebp, esp
     and esp, 0xFFFFFFF0
-    call smp_ipi_handler
-    mov esp, ebp
+    sub esp, 512
+    fxsave [esp]
+    mov esi, esp
 
     mov eax, [smp_lapic_base]
+    test eax, eax
+    jz .no_eoi64
     mov dword [eax + 0xB0], 0
+.no_eoi64:
+
+    call smp_ipi_handler
+
+    mov esp, esi
+    fxrstor [esp]
+    mov esp, ebp
 
     pop gs
     pop fs

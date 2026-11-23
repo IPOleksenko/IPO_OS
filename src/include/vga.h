@@ -31,6 +31,7 @@ uint16_t vga_get_height(void);
 uint16_t vga_get_pixel_width(void);
 uint16_t vga_get_pixel_height(void);
 volatile uint16_t *vga_get_memory(void);
+uint8_t vga_get_char_width(void);
 uint8_t vga_get_char_height(void);
 void vga_get_text_mode_info(uint16_t *out_w, uint16_t *out_h, uint32_t *out_vram_addr);
 
@@ -77,16 +78,24 @@ void vga_cursor_reset(void);
 const uint8_t *vga_default_font_get_glyph(uint8_t char_code);
 void vga_default_font_copy_all(uint8_t *dst_4096);
 const uint8_t* vga_font_get_cached_glyph(uint8_t char_code);
+const uint8_t* vga_font_get_cached_glyph_ex(uint32_t char_code, size_t *out_w, size_t *out_h, size_t *out_len);
 void vga_init_font_cache(void);
+
+size_t vga_font_get_glyph_width(void);
+size_t vga_font_get_glyph_height(void);
+size_t vga_font_get_glyph_row_bytes(void);
+size_t vga_font_get_glyph_bytes(void);
+bool vga_font_set_glyph_dimensions(size_t width, size_t height);
 
 typedef struct {
     uint32_t codepoint;
-    uint8_t  width;
-    uint8_t  height;
+    uint32_t width;
+    uint32_t height;
     const uint8_t *bitmap; /* 1-bit packed bitmap */
 } dynamic_glyph_def_t;
 
 void vga_load_font(uint8_t start_code, uint32_t count, const uint8_t *glyphs);
+void vga_load_font_sized(uint32_t start_code, uint32_t count, size_t glyph_w, size_t glyph_h, const uint8_t *glyphs);
 #include <types.h>
 
 ipo_reg_t vga_plane2_font_enter(void);
@@ -96,6 +105,7 @@ int vga_load_cyrillic_font(const char *path);
 int vga_font_load_database(const char *path);
 void vga_font_clear_registry(void);
 int vga_font_register_glyph(uint32_t codepoint, const uint8_t *bitmap);
+int vga_font_register_glyph_sized(uint32_t codepoint, size_t glyph_w, size_t glyph_h, const uint8_t *bitmap);
 void vga_font_apply_glyphs(const dynamic_glyph_def_t *glyphs, uint32_t count);
 void vga_font_set_app_mode(bool is_app);
 void vga_font_reapply_active(void);

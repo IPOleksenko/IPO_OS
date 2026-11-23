@@ -49,6 +49,7 @@ void ipo_fs_reset_superblock(void) {
     ipo_fs_last_error = IPO_FS_OK;
     cached_chunk_valid = false;
     memset(&cached_chunk, 0, sizeof(cached_chunk));
+    ipo_fs_block_cache_invalidate();
 }
 
 void ipo_fs_fds_reset(void) {
@@ -66,6 +67,7 @@ void ipo_fs_fds_reset(void) {
         fds[i].inode = 0;
         fds[i].offset = 0;
         fds[i].flags = 0;
+        fds[i].owner_pid = 0;
     }
 }
 

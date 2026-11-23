@@ -31,7 +31,8 @@ int block_dev_register(block_device_t *bdev) {
 
     block_device_t *curr = s_block_dev_head;
     while (curr) {
-        if (curr->name && strcmp(curr->name, bdev->name) == 0) {
+        if (curr->name && strcmp(curr->name, bdev->name) == 0 &&
+            curr->ops == bdev->ops && curr->priv_data == bdev->priv_data) {
             curr->total_sectors = bdev->total_sectors;
             curr->sector_size = (bdev->sector_size > 0) ? bdev->sector_size : 512;
             curr->flags = bdev->flags;
@@ -46,21 +47,48 @@ int block_dev_register(block_device_t *bdev) {
         curr = curr->next;
     }
 
+    char *unique_name = NULL;
+    size_t base_len = strlen(bdev->name);
+    for (uint32_t suffix = 0u; suffix < 64u; suffix++) {
+        size_t need = base_len + 16u;
+        char *cand = (char *)kmalloc(need);
+        if (!cand) break;
+        if (suffix == 0u) {
+            memcpy(cand, bdev->name, base_len + 1u);
+        } else {
+            snprintf(cand, need, "%s#%u", bdev->name, suffix);
+        }
+        bool clash = false;
+        for (block_device_t *c = s_block_dev_head; c; c = c->next) {
+            if (c->name && strcmp(c->name, cand) == 0) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) {
+            unique_name = cand;
+            break;
+        }
+        kfree(cand);
+    }
+
     block_device_t *node = (block_device_t *)kmalloc(sizeof(block_device_t));
     if (!node) {
+        if (unique_name) kfree(unique_name);
         spin_unlock(&s_block_dev_lock);
         return -2;
     }
 
     memcpy(node, bdev, sizeof(block_device_t));
-    size_t name_len = strlen(bdev->name);
-    node->name = (char *)kmalloc(name_len + 1u);
+    node->name = unique_name ? unique_name : (char *)kmalloc(base_len + 1u);
     if (!node->name) {
         kfree(node);
         spin_unlock(&s_block_dev_lock);
         return -2;
     }
-    memcpy(node->name, bdev->name, name_len + 1u);
+    if (!unique_name) {
+        memcpy(node->name, bdev->name, base_len + 1u);
+    }
     node->id = (bdev->id != 0) ? bdev->id : s_next_bdev_id++;
     if (bdev->id >= s_next_bdev_id) {
         s_next_bdev_id = bdev->id + 1u;

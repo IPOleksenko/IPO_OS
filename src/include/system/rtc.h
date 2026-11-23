@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define RTC_FORMAT_MAX_LEN   256u
-
 #define RTC_SET_AUTO         0u
 #define RTC_SET_MS           1u
 #define RTC_SET_SEC          2u

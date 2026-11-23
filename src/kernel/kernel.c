@@ -5,12 +5,16 @@
 #include <driver/sound.h>
 #include <driver/audio_core.h>
 #include <driver/ata/ata.h>
+#include <driver/storage/ahci.h>
+#include <driver/storage/virtio_blk.h>
 #include <file_system/ipo_fs.h>
 #include <kernel/process.h>
 #include <syscall.h>
 #include <system/timer.h>
 #include <system/rtc.h>
 #include <driver/input/mouse.h>
+#include <driver/input/keyboard.h>
+#include <driver/input/virtio_input.h>
 #include <memory/memory_map.h>
 #include <memory/address_space.h>
 #include <kernel/smp.h>
@@ -26,6 +30,7 @@
 #include <kernel/utf.h>
 #include <kernel/cpu_info.h>
 #include <vga_gfx.h>
+#include <driver/virtio_gpu.h>
 #include <stdio.h>
 
 #define FS_START_LBA (uint32_t)2048
@@ -95,6 +100,8 @@ void kmain(ipo_paddr_t handover_paddr) {
     block_dev_init();
 
     ata_init();
+    ahci_init();
+    virtio_blk_init();
 
     storage_pool_init();
 
@@ -103,6 +110,7 @@ void kmain(ipo_paddr_t handover_paddr) {
     dynmod_init();
     
     mouse_init();
+    keyboard_init();
 
     device_init();
     input_ext_init();
@@ -117,6 +125,9 @@ void kmain(ipo_paddr_t handover_paddr) {
     ensure_fs_mounted();
 
     __asm__ volatile("sti" ::: "memory");
+    virtio_gpu_init();
+    vga_gfx_refresh_virtio_display();
+    virtio_input_init();
 
     play_startup_sound();
     terminal_clear_buffer();
@@ -129,10 +140,12 @@ void kmain(ipo_paddr_t handover_paddr) {
     
     for (;;) {
         timer_tick();
+        audio_service_pending();
         rtc_poll();
         async_scheduler_tick();
         driver_dispatch_tick();
         ipo_chan_poll_all();
+        virtio_input_poll();
         smp_poll_local_tasks();
         terminal_console();
     }

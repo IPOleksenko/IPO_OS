@@ -24,8 +24,15 @@ typedef enum {
 #define WM_EVENT_CLOSE      0x00000100u
 #define WM_EVENT_RESIZE     0x00000200u
 #define WM_EVENT_MOVE       0x00000400u
-#define WM_EVENT_CLICK      0x00001000u  /* non-drag left click inside window */
-#define WM_EVENT_SHORTCUT   0x00002000u  /* registered shortcut fired (data = tag) */
+#define WM_EVENT_CLICK            0x00001000u  /* non-drag left click inside window */
+#define WM_EVENT_SHORTCUT         0x00002000u  /* registered shortcut fired (data = tag) */
+#define WM_EVENT_MOUSE_MOVE       0x00004000u  /* high 16 bits = x, low 16 bits = y (matches WM_EVENT_CLICK) */
+#define WM_EVENT_MOUSE_UP         0x00008000u  /* left mouse button up inside window */
+#define WM_EVENT_MOUSE_RIGHT_DOWN 0x00010000u
+#define WM_EVENT_MOUSE_RIGHT_UP   0x00020000u
+#define WM_EVENT_MOUSE_MIDDLE_DOWN 0x00040000u
+#define WM_EVENT_MOUSE_MIDDLE_UP  0x00080000u
+#define WM_EVENT_MOUSE_WHEEL      0x00100000u  /* data = (uint32_t)(int32_t)dz */
 
 typedef struct wm_window wm_window_t;
 
@@ -110,11 +117,35 @@ struct wm_window {
 
     /* Kernel-only tail; fields above form the user-space ABI. */
     wm_event_t *event_queue;
-    uint16_t    event_cap;
-    uint16_t    event_head;
-    uint16_t    event_tail;
+    size_t      event_cap;
+    size_t      event_head;
+    size_t      event_tail;
     uint32_t   close_requested_ms;
     bool       cursor_hidden;      /* hide WM cursor inside focused client area */
+
+    /* High-precision color surface state (kernel-only tail) */
+    bool       surf_active;
+    bool       surf_dirty_only;
+    uint32_t   surf_w;
+    uint32_t   surf_h;
+    uint32_t   surf_fmt_id;
+    uint32_t   surf_tonemap;
+    double     surf_exposure;
+    uint32_t  *surf_xrgb;
+    size_t     surf_xrgb_cap;
+    void      *surf_hdr;
+    size_t     surf_hdr_cap;
+    bool       surf_has_alpha;
+    bool       client8_dirty;
+    int32_t    surf_dirty_x0;
+    int32_t    surf_dirty_y0;
+    int32_t    surf_dirty_x1;
+    int32_t    surf_dirty_y1;
+    size_t     framebuf_cap;
+    void      *retired_fbs;
+    bool       has_custom_palette;
+    uint32_t  *palette_xrgb;
+    size_t     palette_xrgb_cap;
 };
 
 /* wm_session_start() switches mode and returns immediately; wm_create_window()
@@ -134,6 +165,7 @@ bool         wm_is_window_valid(wm_window_t *win);
 int          wm_get_window_count(void);
 int          wm_get_window_count_for_pid(uint32_t pid);
 bool         wm_has_windows_for_pid(uint32_t pid);
+wm_window_t *wm_find_window_for_proc(uint32_t pid, int window_id);
 wm_window_t *wm_get_window_list(void);
 wm_window_t *wm_get_focused(void);
 void         wm_set_focus(wm_window_t *win);
@@ -158,12 +190,44 @@ void wm_set_shape(wm_window_t *win, const uint8_t *mask, uint16_t mw, uint16_t m
 /* Show/hide WM software cursor while win is focused and pointer is in client area */
 void wm_set_cursor_visible(wm_window_t *win, bool visible);
 bool wm_get_cursor_visible(const wm_window_t *win);
+bool wm_set_cursor_scale(int width, int height);
+bool wm_set_cursor_scale_str(const char *w_str, const char *h_str);
+void wm_get_cursor_scale(int *out_width, int *out_height);
+bool wm_get_cursor_scale_str(const char **out_w_str, const char **out_h_str);
 
 /* Driven from terminal_console loop: reads input, composites, and flips */
 void wm_compositor_tick(void);
+/* Independent taskbar Close button loop + cursor update decoupled from app loops */
+bool wm_close_button_service_loop(void);
+void wm_cursor_service_tick(void);
+void wm_independent_service_tick_from_ap(void);
+bool wm_consume_async_close_request(void);
+bool wm_is_locked(void);
+void wm_force_unlock_self(void);
+bool wm_pid_has_pointer_focus(uint32_t pid);
+bool wm_pid_has_keyboard_focus(uint32_t pid);
 void wm_terminal_putc(char c, uint8_t fg, uint8_t bg);
 
 void wm_get_screen_bounds(int *out_w, int *out_h);
+void wm_set_logical_size(int lw, int lh);
+void wm_set_pid_palette_entry(uint32_t pid, uint8_t idx, uint32_t xrgb);
 void wm_on_resolution_changed(void);
+void wm_on_direct_hw_present(const uint8_t *buf,
+                             bool scale_to_display,
+                             int source_width,
+                             int source_height);
+bool wm_present_direct_hw_1to1(volatile uint8_t *hw_fb,
+                               int hw_w,
+                               int hw_h,
+                               const uint8_t *buf);
+bool wm_allows_direct_hw_present(uint32_t pid, int window_id, bool is_wm_app);
+bool wm_present_app_window_8bpp(uint32_t pid,
+                                int window_id,
+                                const uint8_t *buf,
+                                int src_w,
+                                int src_h);
+bool wm_present_window_surface(wm_window_t *win, const void *surf_desc);
+void wm_get_perf_stats(uint64_t *out_composites, uint64_t *out_dirty_updates,
+                       uint64_t *out_pixels_converted);
 
 #endif /* LIB_WM_H */

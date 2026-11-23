@@ -1,25 +1,58 @@
 #include <vga.h>
 #include <vga_gfx.h>
 #include <driver/vbe_bga.h>
+#include <driver/virtio_gpu.h>
 #include <ioport.h>
 #include <system/timer.h>
+#include <system/state.h>
 #include <memory/kmalloc.h>
 #include <string.h>
 
-static uint16_t s_vga_hw_width = 80;
-static uint16_t s_vga_hw_height = 25;
-static uint32_t s_vga_hw_vram_addr = 0xB8000u;
-static uint8_t  s_vga_hw_char_height = 16;
+static uint16_t s_vga_hw_width = 0;
+static uint16_t s_vga_hw_height = 0;
+static uint32_t s_vga_hw_vram_addr = 0;
+static uint8_t  s_vga_hw_char_width = 0;
+static uint8_t  s_vga_hw_char_height = 0;
 static uint16_t s_vga_hw_pixel_width = 0;
 static uint16_t s_vga_hw_pixel_height = 0;
 static bool     s_vga_hw_probed = false;
+static bool     s_hw_cursor_disabled = false;
+static bool     s_cursor_hw_synced = false;
+
+static uint8_t *s_cursor_glyph_buf = NULL;
+static size_t   s_cursor_glyph_cap = 0;
+
+static uint8_t *vga_ensure_cursor_glyph_buf(size_t need_bytes) {
+    if (need_bytes == 0u) need_bytes = 1u;
+    if (!s_cursor_glyph_buf || need_bytes > s_cursor_glyph_cap) {
+        size_t new_cap = (s_cursor_glyph_cap == 0u) ? need_bytes : s_cursor_glyph_cap;
+        while (new_cap < need_bytes) {
+            if (new_cap > SIZE_MAX / 2u) {
+                new_cap = need_bytes;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)krealloc(s_cursor_glyph_buf, new_cap);
+        if (!nb) return NULL;
+        s_cursor_glyph_buf = nb;
+        s_cursor_glyph_cap = new_cap;
+    }
+    return s_cursor_glyph_buf;
+}
 
 static void vga_load_cursor_bar_glyph(void) {
-    uint8_t *glyph = (uint8_t *)kmalloc(16u);
+    size_t gw = vga_font_get_glyph_width();
+    size_t gh = vga_font_get_glyph_height();
+    size_t row_bytes = vga_font_get_glyph_row_bytes();
+    size_t total_bytes = vga_font_get_glyph_bytes();
+    uint8_t *glyph = vga_ensure_cursor_glyph_buf(total_bytes);
     if (!glyph) return;
-    memset(glyph, 0x80, 16u);
-    vga_load_font(VGA_CURSOR_GLYPH_SLOT, 1, glyph);
-    kfree(glyph);
+    memset(glyph, 0, total_bytes);
+    for (size_t row = 0; row < gh; row++) {
+        glyph[row * row_bytes] = 0x80u;
+    }
+    vga_load_font_sized(VGA_CURSOR_GLYPH_SLOT, 1u, gw, gh, glyph);
 }
 
 static uint16_t vga_get_crtc_port(void) {
@@ -27,11 +60,13 @@ static uint16_t vga_get_crtc_port(void) {
 }
 
 static void vga_disable_hw_cursor(void) {
+    if (s_hw_cursor_disabled) return;
     uint16_t crtc_idx = vga_get_crtc_port();
     uint16_t crtc_dat = (uint16_t)(crtc_idx + 1u);
     outb(crtc_idx, 0x0Au);
     uint8_t crtc_val = inb(crtc_dat);
     outb(crtc_dat, crtc_val | 0x20u);
+    s_hw_cursor_disabled = true;
 }
 
 void vga_probe_text_hardware(void) {
@@ -44,7 +79,8 @@ void vga_probe_text_hardware(void) {
     uint8_t gc6 = inb(0x3CF);
 
     /* Only sample text-mode geometry while hardware is in alphanumeric mode */
-    if ((gc6 & 0x01u) != 0u || vbe_bga_is_enabled()) {
+    if (gc6 == 0xFFu || (gc6 & 0x01u) != 0u || vbe_bga_is_enabled() ||
+        (!vbe_bga_is_available() && virtio_gpu_scanout_has_display())) {
         return;
     }
 
@@ -93,14 +129,16 @@ void vga_probe_text_hardware(void) {
     uint32_t char_h = (uint32_t)(msl & 0x1Fu) + 1u;
     uint16_t rows = (char_h > 0u) ? (uint16_t)(total_scanlines / char_h) : 0u;
     uint32_t pixel_w = (uint32_t)cols * char_w;
+    uint32_t pixel_h = (uint32_t)rows * char_h;
 
     if (cols > 0u && rows > 0u && aperture != 0u) {
         s_vga_hw_width = cols;
         s_vga_hw_height = rows;
         s_vga_hw_vram_addr = aperture + (uint32_t)start_cell * 2u;
+        s_vga_hw_char_width = (uint8_t)char_w;
         s_vga_hw_char_height = (uint8_t)char_h;
         s_vga_hw_pixel_width = (uint16_t)pixel_w;
-        s_vga_hw_pixel_height = (uint16_t)total_scanlines;
+        s_vga_hw_pixel_height = (uint16_t)pixel_h;
         s_vga_hw_probed = true;
     }
 }
@@ -126,7 +164,7 @@ uint16_t vga_get_pixel_width(void) {
     if (s_vga_hw_pixel_width > 0u) {
         return s_vga_hw_pixel_width;
     }
-    return (uint16_t)(vga_get_width() * 9u);
+    return (uint16_t)(vga_get_width() * (uint16_t)vga_get_char_width());
 }
 
 uint16_t vga_get_pixel_height(void) {
@@ -144,6 +182,13 @@ volatile uint16_t *vga_get_memory(void) {
         vga_probe_text_hardware();
     }
     return (volatile uint16_t *)(uintptr_t)s_vga_hw_vram_addr;
+}
+
+uint8_t vga_get_char_width(void) {
+    if (!s_vga_hw_probed) {
+        vga_probe_text_hardware();
+    }
+    return s_vga_hw_char_width;
 }
 
 uint8_t vga_get_char_height(void) {
@@ -176,20 +221,36 @@ static void vga_update_cursor_glyph(uint8_t src_char) {
     }
     last_cursor_glyph_char = (int16_t)src_char;
 
-    const uint8_t *src = (src_char == 0x00 || src_char == ' ' || src_char == VGA_CURSOR_GLYPH_SLOT) ? NULL : vga_font_get_cached_glyph(src_char);
+    size_t src_w = 0u, src_h = 0u, src_len = 0u;
+    const uint8_t *src = (src_char == 0x00 || src_char == ' ' || src_char == VGA_CURSOR_GLYPH_SLOT)
+        ? NULL
+        : vga_font_get_cached_glyph_ex(src_char, &src_w, &src_h, &src_len);
 
-    uint8_t *cursor_glyph = (uint8_t *)kmalloc(16u);
-    if (cursor_glyph) {
-        for (int row = 0; row < 16; row++) {
-            uint8_t base = src ? src[row] : 0x00;
-            /* Leftmost pixel (bit 7) forms the vertical bar cursor */
-            cursor_glyph[row] = base | 0x80;
+    size_t gw = (src && src_w > 0u) ? src_w : vga_font_get_glyph_width();
+    size_t gh = (src && src_h > 0u) ? src_h : vga_font_get_glyph_height();
+    size_t row_bytes = (gw + 7u) / 8u;
+    if (row_bytes == 0u) row_bytes = 1u;
+    size_t total_bytes = 0u;
+    if (!ipo_size_mul_ok(row_bytes, gh, &total_bytes) || total_bytes == 0u) return;
+
+    uint8_t *cursor_glyph = vga_ensure_cursor_glyph_buf(total_bytes);
+    if (!cursor_glyph) return;
+
+    if (src && src_len > 0u) {
+        size_t copy_len = (src_len < total_bytes) ? src_len : total_bytes;
+        memcpy(cursor_glyph, src, copy_len);
+        if (copy_len < total_bytes) {
+            memset(cursor_glyph + copy_len, 0, total_bytes - copy_len);
         }
-        vga_load_font(VGA_CURSOR_GLYPH_SLOT, 1, cursor_glyph);
-        kfree(cursor_glyph);
     } else {
-        vga_load_cursor_bar_glyph();
+        memset(cursor_glyph, 0, total_bytes);
     }
+
+    for (size_t row = 0; row < gh; row++) {
+        /* Leftmost pixel (bit 7 of first byte in row) forms the vertical bar cursor */
+        cursor_glyph[row * row_bytes] |= 0x80u;
+    }
+    vga_load_font_sized(VGA_CURSOR_GLYPH_SLOT, 1u, gw, gh, cursor_glyph);
 }
 
 void vga_cursor_erase(void) {
@@ -207,6 +268,7 @@ void vga_cursor_erase(void) {
 static void vga_cursor_draw(void) {
     if (vga_is_graphics_mode()) return;
     if (!cursor_is_visible) return;
+    if (system_get_state() == SYSTEM_STATE_BOOT) return;
     if (cursor_hw_offset >= VGA_WIDTH * VGA_HEIGHT) return;
 
     volatile uint16_t *vga = VGA_MEMORY;
@@ -242,17 +304,26 @@ void vga_set_cursor(uint16_t offset) {
         offset = max_cells - 1u;
     }
 
+    s_cursor_hw_synced = true;
     if (vga_is_graphics_mode()) {
         cursor_hw_offset = offset;
         return;
     }
 
-    uint16_t crtc_idx = vga_get_crtc_port();
-    uint16_t crtc_dat = (uint16_t)(crtc_idx + 1u);
-    outb(crtc_idx, 0x0E);
-    outb(crtc_dat, (offset >> 8) & 0xFF);
-    outb(crtc_idx, 0x0F);
-    outb(crtc_dat, offset & 0xFF);
+    if (system_get_state() == SYSTEM_STATE_BOOT) {
+        cursor_hw_offset = offset;
+        vga_disable_hw_cursor();
+        return;
+    }
+
+    if (offset != cursor_hw_offset || !cursor_is_rendered) {
+        uint16_t crtc_idx = vga_get_crtc_port();
+        uint16_t crtc_dat = (uint16_t)(crtc_idx + 1u);
+        outb(crtc_idx, 0x0E);
+        outb(crtc_dat, (offset >> 8) & 0xFF);
+        outb(crtc_idx, 0x0F);
+        outb(crtc_dat, offset & 0xFF);
+    }
 
     vga_disable_hw_cursor();
 
@@ -271,6 +342,7 @@ void vga_set_cursor(uint16_t offset) {
 
 void vga_show_cursor(void) {
     if (vga_is_graphics_mode()) { cursor_is_visible = true; return; }
+    s_hw_cursor_disabled = false;
     vga_disable_hw_cursor();
 
     cursor_is_visible = true;
@@ -290,6 +362,8 @@ void vga_hide_cursor(void) {
 
 void vga_cursor_reset(void) {
     if (vga_is_graphics_mode()) return;
+    s_hw_cursor_disabled = false;
+    s_cursor_hw_synced = false;
     vga_cursor_erase();
 
     volatile uint16_t *vga = VGA_MEMORY;
@@ -361,7 +435,7 @@ void vga_clear(enum vga_color fg, enum vga_color bg, bool show_cursor, int curso
 }
 
 uint16_t vga_get_cursor_position(void) {
-    if (vga_is_graphics_mode()) {
+    if (vga_is_graphics_mode() || s_cursor_hw_synced) {
         return cursor_hw_offset;
     }
     uint16_t crtc_idx = vga_get_crtc_port();
@@ -373,6 +447,7 @@ uint16_t vga_get_cursor_position(void) {
     if (pos < VGA_WIDTH * VGA_HEIGHT) {
         cursor_hw_offset = pos;
     }
+    s_cursor_hw_synced = true;
     return cursor_hw_offset;
 }
 

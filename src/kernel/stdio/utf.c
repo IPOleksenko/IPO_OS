@@ -69,7 +69,7 @@ static utf_decode_status_t decode_utf8(const uint8_t *buf, size_t len,
             return UTF_DECODE_INVALID;
         }
         uint8_t part = (uint8_t)(lb & 0x3Fu);
-        if ((size_t)part > SIZE_MAX - payload_bytes || payload_bytes + (size_t)part > 16u) {
+        if ((size_t)part > SIZE_MAX - payload_bytes) {
             if (out_consumed) *out_consumed = idx;
             return UTF_DECODE_INVALID;
         }

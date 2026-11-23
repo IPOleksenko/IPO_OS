@@ -244,12 +244,12 @@ void cpu_discovery_probe_platform(cpu_hw_facts_t *facts,
 
     uint32_t a = 0u, b = 0u, c = 0u, d = 0u;
     x86_cpuid(0u, 0u, &a, &b, &c, &d);
-    uint32_t max_basic = (a > 31u) ? 31u : a;
+    uint32_t max_basic = (a <= 0x0000FFFFu) ? a : 0u;
     for (uint32_t leaf = 0u; leaf <= max_basic; leaf++) {
         x86_cpuid(leaf, 0u, &a, &b, &c, &d);
         cpu_facts_add_leaf(facts, 0u, leaf, 0u, a, b, c, d, mem);
-        if (leaf == 7u && a > 0u) {
-            uint32_t max_sub = (a > 8u) ? 8u : a;
+        if (leaf == 7u && a > 0u && a <= 0x0000FFFFu) {
+            uint32_t max_sub = a;
             for (uint32_t sub = 1u; sub <= max_sub; sub++) {
                 x86_cpuid(leaf, sub, &a, &b, &c, &d);
                 cpu_facts_add_leaf(facts, 0u, leaf, sub, a, b, c, d, mem);
@@ -259,8 +259,8 @@ void cpu_discovery_probe_platform(cpu_hw_facts_t *facts,
 
     x86_cpuid(0x80000000u, 0u, &a, &b, &c, &d);
     cpu_facts_add_leaf(facts, 0u, 0x80000000u, 0u, a, b, c, d, mem);
-    if (a >= 0x80000000u) {
-        uint32_t max_ext = (a > 0x80000024u) ? 0x80000024u : a;
+    if (a >= 0x80000000u && a <= 0x8000FFFFu) {
+        uint32_t max_ext = a;
         for (uint32_t leaf = 0x80000001u; leaf <= max_ext; leaf++) {
             x86_cpuid(leaf, 0u, &a, &b, &c, &d);
             cpu_facts_add_leaf(facts, 0u, leaf, 0u, a, b, c, d, mem);

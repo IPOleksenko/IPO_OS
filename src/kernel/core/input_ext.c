@@ -17,7 +17,9 @@
 #include <string.h>
 #include <stddef.h>
 
+#ifndef KBD_CMD_PORT
 #define KBD_CMD_PORT     0x64u
+#endif
 #define KBD_STATUS_OBF   0x01u
 #define KBD_STATUS_IBF   0x02u
 
@@ -154,33 +156,36 @@ static uint32_t s_user_dev_cap = 0u;
 
 static void shortcut_reconcile_chord_states(void);
 
-static bool key_decoder_ensure_cap(ipo_key_decoder_t *dec, uint8_t need) {
+static bool key_decoder_ensure_cap(ipo_key_decoder_t *dec, uint32_t need) {
     if (!dec) return false;
     if (dec->raw_buf && need <= dec->cap) return true;
-    uint16_t ncap = dec->cap ? (uint16_t)dec->cap : 4u;
-    while (ncap < need && ncap < 255u) {
-        ncap = (ncap <= 127u) ? (uint16_t)(ncap * 2u) : 255u;
+    uint32_t ncap = dec->cap ? dec->cap : 4u;
+    while (ncap < need) {
+        if (ncap > UINT32_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
     }
-    if (ncap < need) return false;
     uint8_t *nb = (uint8_t *)krealloc(dec->raw_buf, (size_t)ncap);
     if (!nb) return false;
     if (ncap > dec->cap) {
         memset(nb + dec->cap, 0, (size_t)(ncap - dec->cap));
     }
     dec->raw_buf = nb;
-    dec->cap = (uint8_t)ncap;
+    dec->cap = ncap;
     return true;
 }
 
 void ipo_key_decoder_reset(ipo_key_decoder_t *dec) {
     if (!dec) return;
     uint8_t *buf = dec->raw_buf;
-    uint8_t cap = dec->cap;
+    uint32_t cap = dec->cap;
     memset(dec, 0, sizeof(*dec));
     dec->raw_buf = buf;
     dec->cap = cap;
     if (buf && cap > 0u) {
-        memset(buf, 0, cap);
+        memset(buf, 0, (size_t)cap);
     }
 }
 
@@ -794,24 +799,37 @@ bool ipo_input_process_key_event(const ipo_key_event_t *in_ev,
     bool is_break = (in_ev->flags & IPO_KEY_FLAG_BREAK) != 0u;
     bool is_repeat = false;
 
+    /* Check if the focused target process disabled/overrode OS hotkeys */
+    bool suppress_os_shortcuts = false;
+    if (target_pid != 0u) {
+        process_t *tp = process_find_by_pid(target_pid);
+        if (tp && (tp->hotkey_mode & (IPO_HOTKEY_MODE_DISABLE_OS | IPO_HOTKEY_MODE_OVERRIDE_APP)) != 0u) {
+            suppress_os_shortcuts = true;
+        }
+    } else if (process_hotkey_os_suppressed(IPO_HOTKEY_MODE_DISABLE_OS | IPO_HOTKEY_MODE_OVERRIDE_APP)) {
+        suppress_os_shortcuts = true;
+    }
+
     if (is_break) {
         /* Check ON_RELEASE chords before dropping the key from pressed set */
         uint32_t mods = ipo_input_get_modifiers();
         bool consumed = false;
-        for (uint32_t i = 0; i < s_shortcut_cap; i++) {
-            shortcut_entry_t *sc = &s_shortcuts[i];
-            if (!sc->active) continue;
-            if ((sc->flags & IPO_SHORTCUT_FLAG_ON_RELEASE) &&
-                sc->armed &&
-                shortcut_key_in_chord(sc, in_ev->keycode) &&
-                shortcut_matches_scope(sc, wm_window_handle, target_pid, in_wm) &&
-                shortcut_mods_match(sc, mods)) {
-                sc->armed = false;
-                dispatch_matched_shortcut(sc, in_ev->keycode, mods,
-                                          in_ev->timestamp_ms, wm_window_handle, in_wm);
-                if ((sc->flags & IPO_SHORTCUT_FLAG_CONSUME) &&
-                    !(sc->flags & IPO_SHORTCUT_FLAG_PASSIVE)) {
-                    consumed = true;
+        if (!suppress_os_shortcuts) {
+            for (uint32_t i = 0; i < s_shortcut_cap; i++) {
+                shortcut_entry_t *sc = &s_shortcuts[i];
+                if (!sc->active) continue;
+                if ((sc->flags & IPO_SHORTCUT_FLAG_ON_RELEASE) &&
+                    sc->armed &&
+                    shortcut_key_in_chord(sc, in_ev->keycode) &&
+                    shortcut_matches_scope(sc, wm_window_handle, target_pid, in_wm) &&
+                    shortcut_mods_match(sc, mods)) {
+                    sc->armed = false;
+                    dispatch_matched_shortcut(sc, in_ev->keycode, mods,
+                                              in_ev->timestamp_ms, wm_window_handle, in_wm);
+                    if ((sc->flags & IPO_SHORTCUT_FLAG_CONSUME) &&
+                        !(sc->flags & IPO_SHORTCUT_FLAG_PASSIVE)) {
+                        consumed = true;
+                    }
                 }
             }
         }
@@ -841,34 +859,36 @@ bool ipo_input_process_key_event(const ipo_key_event_t *in_ev,
 
     /* Pass 0: focused window/app, pass 1: global shortcuts */
     bool consumed = false;
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint32_t i = 0; i < s_shortcut_cap; i++) {
-            shortcut_entry_t *sc = &s_shortcuts[i];
-            if (!sc->active) continue;
-            bool is_global = (sc->flags & IPO_SHORTCUT_FLAG_GLOBAL) != 0u;
-            if ((pass == 0 && is_global) || (pass == 1 && !is_global)) continue;
+    if (!suppress_os_shortcuts) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint32_t i = 0; i < s_shortcut_cap; i++) {
+                shortcut_entry_t *sc = &s_shortcuts[i];
+                if (!sc->active) continue;
+                bool is_global = (sc->flags & IPO_SHORTCUT_FLAG_GLOBAL) != 0u;
+                if ((pass == 0 && is_global) || (pass == 1 && !is_global)) continue;
 
-            if (!shortcut_key_in_chord(sc, ev.keycode)) continue;
-            if (!shortcut_all_keys_down(sc)) continue;
-            if (!shortcut_mods_match(sc, mods)) continue;
-            if (!shortcut_matches_scope(sc, wm_window_handle, target_pid, in_wm)) continue;
+                if (!shortcut_key_in_chord(sc, ev.keycode)) continue;
+                if (!shortcut_all_keys_down(sc)) continue;
+                if (!shortcut_mods_match(sc, mods)) continue;
+                if (!shortcut_matches_scope(sc, wm_window_handle, target_pid, in_wm)) continue;
 
-            if (sc->flags & IPO_SHORTCUT_FLAG_ON_RELEASE) {
-                sc->armed = true;
-                continue;
-            }
+                if (sc->flags & IPO_SHORTCUT_FLAG_ON_RELEASE) {
+                    sc->armed = true;
+                    continue;
+                }
 
-            bool allow_repeat = (sc->flags & IPO_SHORTCUT_FLAG_ALLOW_REPEAT) != 0u;
-            if (sc->triggered && (!allow_repeat || !is_repeat)) {
-                continue;
-            }
+                bool allow_repeat = (sc->flags & IPO_SHORTCUT_FLAG_ALLOW_REPEAT) != 0u;
+                if (sc->triggered && (!allow_repeat || !is_repeat)) {
+                    continue;
+                }
 
-            sc->triggered = true;
-            dispatch_matched_shortcut(sc, ev.keycode, mods,
-                                      ev.timestamp_ms, wm_window_handle, in_wm);
-            if ((sc->flags & IPO_SHORTCUT_FLAG_CONSUME) &&
-                !(sc->flags & IPO_SHORTCUT_FLAG_PASSIVE)) {
-                consumed = true;
+                sc->triggered = true;
+                dispatch_matched_shortcut(sc, ev.keycode, mods,
+                                          ev.timestamp_ms, wm_window_handle, in_wm);
+                if ((sc->flags & IPO_SHORTCUT_FLAG_CONSUME) &&
+                    !(sc->flags & IPO_SHORTCUT_FLAG_PASSIVE)) {
+                    consumed = true;
+                }
             }
         }
     }
@@ -1148,6 +1168,14 @@ uint32_t ipo_ps2_hook_register(uint32_t chan_mask, uint32_t flags, uint32_t owne
     s_ps2_hooks[slot].owner_pid = owner_pid;
     s_ps2_hooks[slot].chan_mask = chan_mask;
     s_ps2_hooks[slot].flags = flags;
+    if (!s_ps2_hooks[slot].ring) {
+        s_ps2_hooks[slot].ring = (ipo_ps2_byte_event_t *)kmalloc(128u * sizeof(ipo_ps2_byte_event_t));
+        if (s_ps2_hooks[slot].ring) {
+            s_ps2_hooks[slot].cap = 128u;
+            s_ps2_hooks[slot].head = 0u;
+            s_ps2_hooks[slot].tail = 0u;
+        }
+    }
     return h;
 }
 
@@ -1246,23 +1274,30 @@ int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
     if (!req) return -1;
 
     if (req->port_id == IPO_PS2_PORT_CTRL) {
-        if (!ps2_wait_ibf_clear()) return -2;
+        ipo_reg_t flags = irq_save();
+        int rc = 0;
+        if (!ps2_wait_ibf_clear()) { rc = -2; goto out_ctrl; }
         outb(KBD_CMD_PORT, req->cmd);
         for (uint32_t i = 0; i < req->param_len; i++) {
-            if (!ps2_wait_ibf_clear()) return -2;
+            if (!ps2_wait_ibf_clear()) { rc = -2; goto out_ctrl; }
             outb(KBD_DATA_PORT, req->params[i]);
         }
         for (uint32_t i = 0; i < req->reply_len; i++) {
             uint8_t b = 0u;
-            if (!ps2_wait_obf_full(&b)) return -3;
+            if (!ps2_wait_obf_full(&b)) { rc = -3; goto out_ctrl; }
             if (req->reply) req->reply[i] = b;
         }
-        return 0;
+    out_ctrl:
+        irq_restore(flags);
+        return rc;
     }
 
     if (req->port_id != IPO_PS2_PORT_KBD && req->port_id != IPO_PS2_PORT_AUX) {
         return -1;
     }
+
+    ipo_reg_t flags = irq_save();
+    int rc = 0;
 
     /* Drain stale bytes first */
     for (int i = 0; i < 16; i++) {
@@ -1271,25 +1306,28 @@ int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
         io_wait();
     }
 
-    if (!ps2_send_port_byte(req->port_id, req->cmd)) return -2;
+    if (!ps2_send_port_byte(req->port_id, req->cmd)) { rc = -2; goto out_dev; }
     uint8_t ack = 0u;
-    if (!ps2_wait_obf_full(&ack)) return -3;
+    if (!ps2_wait_obf_full(&ack)) { rc = -3; goto out_dev; }
     if (ack != 0xFAu && ack != 0xAAu && ack != 0xEEu) {
-        return -(int)ack;
+        rc = -(int)ack;
+        goto out_dev;
     }
 
     for (uint32_t i = 0; i < req->param_len; i++) {
-        if (!ps2_send_port_byte(req->port_id, req->params[i])) return -2;
-        if (!ps2_wait_obf_full(&ack)) return -3;
-        if (ack != 0xFAu) return -(int)ack;
+        if (!ps2_send_port_byte(req->port_id, req->params[i])) { rc = -2; goto out_dev; }
+        if (!ps2_wait_obf_full(&ack)) { rc = -3; goto out_dev; }
+        if (ack != 0xFAu) { rc = -(int)ack; goto out_dev; }
     }
 
     for (uint32_t i = 0; i < req->reply_len; i++) {
         uint8_t b = 0u;
-        if (!ps2_wait_obf_full(&b)) return -3;
+        if (!ps2_wait_obf_full(&b)) { rc = -3; goto out_dev; }
         if (req->reply) req->reply[i] = b;
     }
-    return 0;
+out_dev:
+    irq_restore(flags);
+    return rc;
 }
 
 static void hw_free_phys_pages(ipo_paddr_t phys_base, ipo_size_t aligned_size) {
@@ -1362,6 +1400,20 @@ void *ipo_hw_map_mmio(ipo_paddr_t phys_addr, ipo_size_t size, uint32_t flags, ip
 
     process_t *proc = owner_pid ? process_find_by_pid(owner_pid) : NULL;
     if (!proc || !proc->address_space) {
+        if (phys_addr >= 0x100000000ULL) {
+            void *kmap = pci_map_bar(phys_addr, size);
+            if (!kmap) return NULL;
+            hw_map_entry_t *kslot = alloc_hw_map_slot();
+            if (kslot) {
+                kslot->active = true;
+                kslot->is_dma = false;
+                kslot->owner_pid = 0u;
+                kslot->virt_base = (ipo_vaddr_t)(uintptr_t)kmap & ~(ipo_vaddr_t)(HW_PAGE_SIZE - 1u);
+                kslot->phys_base = phys_base;
+                kslot->aligned_size = aligned_size;
+            }
+            return kmap;
+        }
         return (void *)(ipo_vaddr_t)phys_addr;
     }
 
@@ -1439,6 +1491,17 @@ void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_p
     ipo_paddr_t phys_base = (ipo_paddr_t)(ipo_vaddr_t)phys_ptr;
     process_t *proc = owner_pid ? process_find_by_pid(owner_pid) : NULL;
     if (!proc || !proc->address_space) {
+        hw_map_entry_t *kslot = alloc_hw_map_slot();
+        if (!kslot) {
+            hw_free_phys_pages(phys_base, aligned_size);
+            return NULL;
+        }
+        kslot->active = true;
+        kslot->is_dma = true;
+        kslot->owner_pid = 0u;
+        kslot->virt_base = (ipo_vaddr_t)(uintptr_t)phys_ptr;
+        kslot->phys_base = phys_base;
+        kslot->aligned_size = aligned_size;
         if (out_phys) *out_phys = phys_base;
         return phys_ptr;
     }

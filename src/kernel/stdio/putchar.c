@@ -111,18 +111,8 @@ static uint16_t putchar_render_glyph(process_t *curr, bool has_virtual, bool is_
     return cursor;
 }
 
-static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, uint8_t bg,
-                                   bool to_serial, bool capture_buf) {
-    if (!str || len == 0u) {
-        return;
-    }
-
-    if (to_serial) {
-        for (ipo_size_t i = 0u; i < len; i++) {
-            serial_putc(str[i]);
-        }
-    }
-
+static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg, uint8_t bg,
+                                    bool capture_buf) {
     process_t *curr = process_get_current();
     bool has_virtual = (process_get_separate_windows() && curr != NULL && curr->text_vram_backup != NULL);
     process_t *active_disp = process_get_separate_windows() ? process_get_displayed_foreground() : process_get_foreground();
@@ -146,9 +136,6 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
             using_saved_gfx_text = true;
         } else {
             release_output_lock(irq_flags);
-            for (ipo_size_t i = 0u; i < len; i++) {
-                driver_dispatch_char_output(str[i]);
-            }
             return;
         }
     }
@@ -180,7 +167,7 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
     utf_stream_t *ustream = curr ? &curr->utf_stream : &k_utf_stream;
 
     for (ipo_size_t i = 0u; i < len; i++) {
-        char c = driver_dispatch_char_output(str[i]);
+        char c = str[i];
         uint64_t codepoint = 0;
         if (!utf_stream_push_byte(ustream, (uint8_t)c, &codepoint)) {
             continue;
@@ -210,6 +197,42 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
         vga_set_cursor(cursor);
     }
     release_output_lock(irq_flags);
+}
+
+static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, uint8_t bg,
+                                   bool to_serial, bool capture_buf) {
+    if (!str || len == 0u) {
+        return;
+    }
+
+    if (to_serial) {
+        ipo_reg_t sflags = serial_lock_acquire();
+        for (ipo_size_t i = 0u; i < len; i++) {
+            serial_putc_raw(str[i]);
+        }
+        serial_lock_release(sflags);
+    }
+
+    if (!driver_has_char_output()) {
+        putchar_write_color_raw(str, len, fg, bg, capture_buf);
+        return;
+    }
+
+    /* Run driver_dispatch_char_output outside IRQ-disabled output_lock. */
+    char *heap_xlate = (char *)kmalloc(len);
+    if (heap_xlate) {
+        for (ipo_size_t i = 0u; i < len; i++) {
+            heap_xlate[i] = driver_dispatch_char_output(str[i]);
+        }
+        putchar_write_color_raw(heap_xlate, len, fg, bg, capture_buf);
+        kfree(heap_xlate);
+        return;
+    }
+
+    for (ipo_size_t i = 0u; i < len; i++) {
+        char ch = driver_dispatch_char_output(str[i]);
+        putchar_write_color_raw(&ch, 1u, fg, bg, capture_buf);
+    }
 }
 
 void putchar_color(char c, uint8_t fg, uint8_t bg) {

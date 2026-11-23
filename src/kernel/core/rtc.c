@@ -257,14 +257,12 @@ static bool bu_set_u64(rtc_biguint_t *b, uint64_t val) {
         b->len = 0u;
         return true;
     }
-    uint32_t parts[3];
     size_t count = 0u;
-    while (val > 0u && count < 3u) {
-        parts[count++] = (uint32_t)(val % RTC_BIG_BASE);
+    while (val > 0u) {
+        if (!bu_ensure_cap(b, count + 1u)) return false;
+        b->limbs[count++] = (uint32_t)(val % RTC_BIG_BASE);
         val /= RTC_BIG_BASE;
     }
-    if (!bu_ensure_cap(b, count)) return false;
-    for (size_t i = 0u; i < count; i++) b->limbs[i] = parts[i];
     b->len = count;
     return true;
 }
@@ -662,21 +660,19 @@ static void sb_append_str(rtc_strbuf_t *sb, const char *s) {
 }
 
 static void sb_append_uint(rtc_strbuf_t *sb, uint32_t val, size_t width, bool zero_pad) {
-    char tmp[16];
-    size_t pos = 0u;
-    if (val == 0u) {
-        tmp[pos++] = '0';
-    } else {
-        while (val > 0u && pos < sizeof(tmp)) {
-            tmp[pos++] = (char)('0' + (val % 10u));
-            val /= 10u;
-        }
+    uint32_t div = 1u;
+    size_t len = 1u;
+    while (val / div >= 10u) {
+        div *= 10u;
+        len++;
     }
-    while (pos < width && pos < sizeof(tmp)) {
-        tmp[pos++] = zero_pad ? '0' : ' ';
+    char pad = zero_pad ? '0' : ' ';
+    for (size_t i = len; i < width; i++) {
+        sb_append_ch(sb, pad);
     }
-    while (pos > 0u) {
-        sb_append_ch(sb, tmp[--pos]);
+    while (div > 0u) {
+        sb_append_ch(sb, (char)('0' + ((val / div) % 10u)));
+        div /= 10u;
     }
 }
 
@@ -1540,7 +1536,7 @@ static size_t fmt_match_token(const char *p) {
 static rtc_status_t fmt_validate_syntax(const char *fmt) {
     if (!fmt) return RTC_ERR_INVALID_FORMAT;
     size_t len = strlen(fmt);
-    if (len == 0u || len > RTC_FORMAT_MAX_LEN) return RTC_ERR_INVALID_FORMAT;
+    if (len == 0u) return RTC_ERR_INVALID_FORMAT;
 
     bool has_nonspace = false;
     bool in_quote = false;
@@ -1838,35 +1834,44 @@ static bool parse_time_token(const char *s, size_t len, uint32_t *out_h,
     }
 
     /* Extract optional .ms or final :ms field. */
-    uint32_t parts[4] = {0u, 0u, 0u, 0u};
+    size_t parts_cap = 4u;
+    uint32_t *parts = (uint32_t *)kmalloc(parts_cap * sizeof(uint32_t));
+    if (!parts) return false;
+    memset(parts, 0, parts_cap * sizeof(uint32_t));
     size_t nparts = 0u;
     const char *p = s;
     const char *dot = (const char *)rtc_memchr(s, '.', (size_t)(end - s));
     const char *colon_end = dot ? dot : end;
+    bool ok = false;
 
-    while (p < colon_end && nparts < 4u) {
+    while (p < colon_end) {
         const char *c = (const char *)rtc_memchr(p, ':', (size_t)(colon_end - p));
         const char *seg_end = c ? c : colon_end;
         uint32_t val = 0u;
         uint32_t lim = (nparts == 0u) ? 23u : ((nparts < 3u) ? 59u : 999u);
-        if (!parse_u32_range(p, (size_t)(seg_end - p), 0u, lim, &val)) return false;
+        if (!parse_u32_range(p, (size_t)(seg_end - p), 0u, lim, &val)) goto cleanup;
+        if (nparts >= parts_cap) {
+            size_t old_cap = parts_cap;
+            if (!kgrow_array((void **)&parts, &parts_cap, nparts + 1u, sizeof(uint32_t), 4u)) goto cleanup;
+            memset(parts + old_cap, 0, (parts_cap - old_cap) * sizeof(uint32_t));
+        }
         parts[nparts++] = val;
         if (!c) break;
         p = c + 1u;
-        if (p == colon_end) return false;
+        if (p == colon_end) goto cleanup;
     }
 
-    if (nparts < 2u || nparts > (dot ? 3u : 4u)) return false;
+    if (nparts < 2u || nparts > (dot ? 3u : 4u)) goto cleanup;
     if (dot) {
-        if (dot + 1u >= end) return false;
+        if (dot + 1u >= end) goto cleanup;
         if (!parse_u32_range(dot + 1u, (size_t)(end - (dot + 1u)), 0u, 999u, &parts[3])) {
-            return false;
+            goto cleanup;
         }
     }
 
     uint32_t h = parts[0];
     if (has_ampm) {
-        if (h < 1u || h > 12u) return false;
+        if (h < 1u || h > 12u) goto cleanup;
         if (h == 12u) h = is_pm ? 12u : 0u;
         else if (is_pm) h += 12u;
     }
@@ -1875,7 +1880,11 @@ static bool parse_time_token(const char *s, size_t len, uint32_t *out_h,
     *out_m = parts[1];
     *out_s = (nparts >= 3u) ? parts[2] : 0u;
     *out_ms = (dot || nparts == 4u) ? parts[3] : 0u;
-    return true;
+    ok = true;
+
+cleanup:
+    kfree(parts);
+    return ok;
 }
 
 static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,

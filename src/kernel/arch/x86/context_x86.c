@@ -214,9 +214,10 @@ int arch_context_prepare(arch_context_t *ctx,
     ctx->flags.hw_flags = 0x02u;
     ctx->flags.irq_enabled = false;
 
-    ipo_vaddr_t top = (ipo_vaddr_t)(uintptr_t)mapped_top_kva;
-    ipo_reg_t *sp = (ipo_reg_t *)(uintptr_t)(top & ~(ipo_vaddr_t)15u);
-    ipo_size_t frame_bytes = 0u;
+    ipo_vaddr_t top = ((ipo_vaddr_t)(uintptr_t)mapped_top_kva) & ~(ipo_vaddr_t)15u;
+    ipo_vaddr_t vtop = stack->virtual_top ? (stack->virtual_top & ~(ipo_vaddr_t)15u) : top;
+    ipo_reg_t *sp = (ipo_reg_t *)(uintptr_t)top;
+    ipo_vaddr_t ecx_init = 0u;
 
     /* Initial stack frame matching arch_context_switch_raw pop order */
 #if defined(__x86_64__)
@@ -229,18 +230,30 @@ int arch_context_prepare(arch_context_t *ctx,
     sp[-7] = 0u;                 /* R14 */
     sp[-8] = 0u;                 /* R15 */
     sp[-9] = 0x02u;              /* RFLAGS */
-    frame_bytes = (ipo_size_t)(top - (ipo_vaddr_t)(uintptr_t)&sp[-9]);
+    ecx_init = (ipo_vaddr_t)(uintptr_t)&sp[-9];
 #else
-    sp[-1] = (ipo_reg_t)entry_ip;
-    sp[-2] = 0u;                 /* EBP */
-    sp[-3] = 0u;                 /* EBX */
-    sp[-4] = 0u;                 /* ESI */
-    sp[-5] = 0u;                 /* EDI */
-    sp[-6] = 0x02u;              /* EFLAGS */
-    frame_bytes = (ipo_size_t)(top - (ipo_vaddr_t)(uintptr_t)&sp[-6]);
+    sp[-1] = 0u;                 /* SysV i386 ABI pre-call 16 B align (%esp+4 == 16n at entry) */
+    sp[-2] = (ipo_reg_t)entry_ip;
+    sp[-3] = 0u;                 /* EBP */
+    sp[-4] = 0u;                 /* EBX */
+    sp[-5] = 0u;                 /* ESI */
+    sp[-6] = 0u;                 /* EDI */
+    sp[-7] = 0x02u;              /* EFLAGS */
+    ecx_init = (ipo_vaddr_t)(uintptr_t)&sp[-7];
 #endif
 
-    ipo_vaddr_t vtop = stack->virtual_top ? stack->virtual_top : top;
+    /* Reserve a 16-byte-aligned 512-byte FXSAVE area below the GP/flags frame
+     * and store the virtual pre-FXSAVE stack pointer at offset +512. */
+    ipo_vaddr_t fx_end = ecx_init - (ipo_vaddr_t)sizeof(ipo_reg_t);
+    ipo_vaddr_t fx_base = (fx_end - 512u) & ~(ipo_vaddr_t)15u;
+    uint8_t *fx = (uint8_t *)(uintptr_t)fx_base;
+    memset(fx, 0, 512u);
+    *(uint16_t *)(fx + 0u) = 0x037Fu;      /* Default x87 FCW */
+    *(uint32_t *)(fx + 24u) = 0x00001F80u; /* Default SSE MXCSR */
+    ipo_vaddr_t v_ecx = vtop - (top - ecx_init);
+    *(ipo_reg_t *)(fx + 512u) = (ipo_reg_t)v_ecx;
+
+    ipo_size_t frame_bytes = (ipo_size_t)(top - fx_base);
     ipo_vaddr_t final_sp = vtop - (ipo_vaddr_t)frame_bytes;
     ctx->stack.sp = final_sp;
     ctx->meta.valid = true;
@@ -270,8 +283,15 @@ __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vad
         "pushq %r14\n\t"
         "pushq %r15\n\t"
         "pushfq\n\t"
+        "movq %rsp, %rcx\n\t"
+        "subq $544, %rsp\n\t"
+        "andq $-16, %rsp\n\t"
+        "fxsave (%rsp)\n\t"
+        "movq %rcx, 512(%rsp)\n\t"
         "movq %rsp, (%rdi)\n\t"
         "movq %rsi, %rsp\n\t"
+        "fxrstor (%rsp)\n\t"
+        "movq 512(%rsp), %rsp\n\t"
         "popfq\n\t"
         "popq %r15\n\t"
         "popq %r14\n\t"
@@ -288,10 +308,17 @@ __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vad
         "pushl %esi\n\t"
         "pushl %edi\n\t"
         "pushfl\n\t"
-        "movl 24(%esp), %eax\n\t"
-        "movl 28(%esp), %edx\n\t"
+        "movl %esp, %ecx\n\t"
+        "subl $544, %esp\n\t"
+        "andl $-16, %esp\n\t"
+        "fxsave (%esp)\n\t"
+        "movl %ecx, 512(%esp)\n\t"
+        "movl 24(%ecx), %eax\n\t"
+        "movl 28(%ecx), %edx\n\t"
         "movl %esp, (%eax)\n\t"
         "movl %edx, %esp\n\t"
+        "fxrstor (%esp)\n\t"
+        "movl 512(%esp), %esp\n\t"
         "popfl\n\t"
         "popl %edi\n\t"
         "popl %esi\n\t"

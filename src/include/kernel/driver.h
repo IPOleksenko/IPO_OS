@@ -48,6 +48,7 @@ void driver_clear_key_state(void);
 void driver_dispatch_tick(void);
 bool driver_dispatch_key(uint8_t scancode, bool is_break);
 int  driver_dispatch_command(const char *cmd, int argc, char **argv);
+bool driver_has_char_output(void);
 char driver_dispatch_char_output(char c);
 
 #endif /* IPO_DRIVER_H */

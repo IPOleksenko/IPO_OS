@@ -9,7 +9,6 @@
 #define IPC_INITIAL_PIPE_CAPACITY 8u
 #define IPC_INITIAL_PIPE_CLIENT_CAPACITY 4u
 #define IPC_INITIAL_PIPE_BUFFER_CAPACITY 4096u
-#define IPC_PIPE_GENERATION_MAX 0x000FFFFFu
 
 #define IPC_INITIAL_NOTIFICATION_RECIPIENT_CAPACITY 8u
 #define IPC_INITIAL_NOTIFICATION_QUEUE_CAPACITY 8u
@@ -53,6 +52,7 @@ typedef struct {
 static spinlock_t ipc_stream_lock;
 static ipc_pipe_t *ipc_pipes;
 static uint32_t ipc_pipe_capacity;
+static uint32_t s_next_pipe_id;
 static ipc_notification_queue_t *ipc_notifications;
 static uint32_t ipc_notification_capacity;
 static bool ipc_stream_ready;
@@ -67,6 +67,16 @@ static ipc_pipe_t *ipc_pipe_find_locked(uint32_t id) {
             return &ipc_pipes[i];
     }
     return NULL;
+}
+
+static uint32_t ipc_pipe_alloc_id_locked(void) {
+    for (uint32_t tries = 0u; tries < 0x7FFFFFFFu; tries++) {
+        s_next_pipe_id = (s_next_pipe_id >= 0x7FFFFFFFu) ? 1u : (s_next_pipe_id + 1u);
+        if (!ipc_pipe_find_locked(s_next_pipe_id)) {
+            return s_next_pipe_id;
+        }
+    }
+    return 0u;
 }
 
 static uint32_t ipc_pipe_rights_locked(const ipc_pipe_t *pipe, uint32_t pid) {
@@ -113,13 +123,11 @@ static bool ipc_pipe_has_clients_locked(const ipc_pipe_t *pipe) {
 
 static void ipc_pipe_clear_locked(ipc_pipe_t *pipe) {
     uint32_t generation = pipe->generation;
-    bool retired = pipe->retired || generation >= IPC_PIPE_GENERATION_MAX;
     if (pipe->name) kfree(pipe->name);
     if (pipe->clients) kfree(pipe->clients);
     if (pipe->bytes) kfree(pipe->bytes);
     memset(pipe, 0, sizeof(*pipe));
     pipe->generation = generation;
-    pipe->retired = retired;
 }
 
 static void ipc_notification_clear_locked(ipc_notification_queue_t *queue) {
@@ -140,11 +148,11 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
         return IPO_IPC_ERR_INVALID;
     }
 
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     for (uint32_t i = 0u; i < ipc_pipe_capacity; i++) {
         if (ipc_pipes[i].active && !ipc_pipes[i].destroyed &&
             ipc_pipes[i].name && strcmp(ipc_pipes[i].name, name) == 0) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             kfree(name);
             return IPO_IPC_ERR_EXISTS;
         }
@@ -162,14 +170,14 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
                                              : IPC_INITIAL_PIPE_CAPACITY;
         if (new_cap <= ipc_pipe_capacity ||
             !ipo_size_mul_ok((ipo_size_t)new_cap, sizeof(*ipc_pipes), NULL)) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             kfree(name);
             return IPO_IPC_ERR_NO_SPACE;
         }
         ipc_pipe_t *grown = (ipc_pipe_t *)krealloc(
             ipc_pipes, new_cap * sizeof(*ipc_pipes));
         if (!grown) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             kfree(name);
             return IPO_IPC_ERR_NO_SPACE;
         }
@@ -181,16 +189,16 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
     }
 
     uint32_t generation = ipc_pipes[slot].generation + 1u;
-    if (generation == 0u || generation > IPC_PIPE_GENERATION_MAX) {
-        ipc_pipes[slot].retired = true;
-        spin_unlock(&ipc_stream_lock);
+    uint32_t id = ipc_pipe_alloc_id_locked();
+    if (id == 0u) {
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         kfree(name);
         return IPO_IPC_ERR_NO_SPACE;
     }
 
     uint8_t *ring_bytes = (uint8_t *)kmalloc(IPC_INITIAL_PIPE_BUFFER_CAPACITY);
     if (!ring_bytes) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         kfree(name);
         return IPO_IPC_ERR_NO_SPACE;
     }
@@ -199,7 +207,7 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
     ipc_pipe_client_t *clients = (ipc_pipe_client_t *)kmalloc(
         IPC_INITIAL_PIPE_CLIENT_CAPACITY * sizeof(ipc_pipe_client_t));
     if (!clients) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         kfree(ring_bytes);
         kfree(name);
         return IPO_IPC_ERR_NO_SPACE;
@@ -207,7 +215,6 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
     memset(clients, 0,
            IPC_INITIAL_PIPE_CLIENT_CAPACITY * sizeof(ipc_pipe_client_t));
 
-    uint32_t id = ((generation - 1u) << 11) + slot + 1u;
     ipc_pipe_t *pipe = &ipc_pipes[slot];
     memset(pipe, 0, sizeof(*pipe));
     pipe->active = true;
@@ -221,7 +228,7 @@ static int ipc_pipe_create(const char *user_name, uint32_t public_rights,
     pipe->clients = clients;
     pipe->client_capacity = IPC_INITIAL_PIPE_CLIENT_CAPACITY;
     pipe->name = name;
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
     *user_handle = id;
     return IPO_IPC_OK;
 }
@@ -238,7 +245,7 @@ static int ipc_pipe_open(const char *user_name, uint32_t rights) {
         return IPO_IPC_ERR_INVALID;
     }
 
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     ipc_pipe_t *pipe = NULL;
     for (uint32_t i = 0u; i < ipc_pipe_capacity; i++) {
         if (ipc_pipes[i].active && !ipc_pipes[i].destroyed &&
@@ -249,17 +256,17 @@ static int ipc_pipe_open(const char *user_name, uint32_t rights) {
     }
     kfree(name);
     if (!pipe) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     if (pipe->owner_pid == proc->pid) {
         pipe->owner_rights |= rights;
         uint32_t id = pipe->id;
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return (int)id;
     }
     if ((rights & pipe->public_rights) != rights) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
 
@@ -269,7 +276,7 @@ static int ipc_pipe_open(const char *user_name, uint32_t rights) {
         if (client->pid == proc->pid) {
             client->rights |= rights;
             uint32_t id = pipe->id;
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return (int)id;
         }
         if (client->pid == 0u && !free_client) free_client = client;
@@ -279,13 +286,13 @@ static int ipc_pipe_open(const char *user_name, uint32_t rights) {
                                                 : IPC_INITIAL_PIPE_CLIENT_CAPACITY;
         if (new_cap <= pipe->client_capacity ||
             !ipo_size_mul_ok((ipo_size_t)new_cap, sizeof(*pipe->clients), NULL)) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_NO_SPACE;
         }
         ipc_pipe_client_t *grown = (ipc_pipe_client_t *)krealloc(
             pipe->clients, new_cap * sizeof(ipc_pipe_client_t));
         if (!grown) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_NO_SPACE;
         }
         memset(grown + pipe->client_capacity, 0,
@@ -298,7 +305,7 @@ static int ipc_pipe_open(const char *user_name, uint32_t rights) {
     free_client->pid = proc->pid;
     free_client->rights = rights;
     uint32_t id = pipe->id;
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
     return (int)id;
 }
 
@@ -309,15 +316,15 @@ static int ipc_pipe_close(uint32_t id, uint32_t rights) {
     process_t *proc = process_get_current();
     if (!proc) return IPO_IPC_ERR_INVALID;
 
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     ipc_pipe_t *pipe = ipc_pipe_find_locked(id);
     if (!pipe) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     if (pipe->owner_pid == proc->pid) {
         if ((pipe->owner_rights & rights) != rights) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_PERMISSION;
         }
         pipe->owner_rights &= ~rights;
@@ -327,7 +334,7 @@ static int ipc_pipe_close(uint32_t id, uint32_t rights) {
             ipc_pipe_client_t *client = &pipe->clients[i];
             if (client->pid != proc->pid) continue;
             if ((client->rights & rights) != rights) {
-                spin_unlock(&ipc_stream_lock);
+                spin_unlock_irqrestore(&ipc_stream_lock, sflags);
                 return IPO_IPC_ERR_PERMISSION;
             }
             client->rights &= ~rights;
@@ -336,7 +343,7 @@ static int ipc_pipe_close(uint32_t id, uint32_t rights) {
             break;
         }
         if (!found) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_PERMISSION;
         }
     }
@@ -349,21 +356,21 @@ static int ipc_pipe_close(uint32_t id, uint32_t rights) {
         ipc_pipe_clear_locked(pipe);
     }
 
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
     return IPO_IPC_OK;
 }
 
 static int ipc_pipe_destroy(uint32_t id) {
     process_t *proc = process_get_current();
     if (!proc) return IPO_IPC_ERR_INVALID;
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     ipc_pipe_t *pipe = ipc_pipe_find_locked(id);
     if (!pipe || pipe->destroyed) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     if (pipe->owner_pid != proc->pid) {
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
     pipe->destroyed = true;
@@ -384,7 +391,7 @@ static int ipc_pipe_destroy(uint32_t id) {
         ipc_pipe_clear_locked(pipe);
     }
 
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
     return IPO_IPC_OK;
 }
 
@@ -397,46 +404,53 @@ static int ipc_pipe_read(uint32_t id, uint8_t *buffer, uint32_t capacity,
     if (!proc) return IPO_IPC_ERR_INVALID;
 
     for (;;) {
-        spin_lock(&ipc_stream_lock);
+        ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
         ipc_pipe_t *pipe = ipc_pipe_find_locked(id);
         if (!pipe) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_NOT_FOUND;
         }
         if ((ipc_pipe_rights_locked(pipe, proc->pid) &
              IPO_IPC_PIPE_RIGHT_READ) == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_PERMISSION;
         }
         if (capacity == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return 0;
         }
         if (pipe->count != 0u) {
             uint32_t length = capacity < pipe->count ? capacity : pipe->count;
+            uint8_t *tmp = (uint8_t *)kmalloc(length);
+            if (!tmp) {
+                spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+                return IPO_IPC_ERR_NO_SPACE;
+            }
             uint32_t first = length;
             uint32_t until_end = pipe->capacity - pipe->head;
             if (first > until_end) first = until_end;
-            memcpy(buffer, pipe->bytes + pipe->head, first);
+            memcpy(tmp, pipe->bytes + pipe->head, first);
             if (length > first)
-                memcpy(buffer + first, pipe->bytes, length - first);
+                memcpy(tmp + first, pipe->bytes, length - first);
             pipe->head = (pipe->head + length) % pipe->capacity;
             pipe->count -= length;
             process_ipc_wake_waiters(id, IPC_WAIT_PIPE_WRITE);
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            memcpy(buffer, tmp, length);
+            kfree(tmp);
             return (int)length;
         }
         if (ipc_pipe_writer_count_locked(pipe) == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return 0;
         }
         if ((flags & IPO_IPC_NONBLOCK) || !process_is_batch_active() ||
             !process_in_process_context()) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_WOULD_BLOCK;
         }
         process_ipc_set_waiting(proc, id, IPC_WAIT_PIPE_READ);
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         process_yield_kernel();
         if (process_ipc_consume_wait_cancelled())
             return IPO_IPC_ERR_WOULD_BLOCK;
@@ -451,47 +465,61 @@ static int ipc_pipe_write(uint32_t id, const uint8_t *buffer, uint32_t length,
     process_t *proc = process_get_current();
     if (!proc) return IPO_IPC_ERR_INVALID;
 
+    uint8_t *tmp = NULL;
+    if (length > 0u) {
+        tmp = (uint8_t *)kmalloc(length);
+        if (!tmp) return IPO_IPC_ERR_NO_SPACE;
+        memcpy(tmp, buffer, length);
+    }
+
     for (;;) {
-        spin_lock(&ipc_stream_lock);
+        ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
         ipc_pipe_t *pipe = ipc_pipe_find_locked(id);
         if (!pipe || pipe->destroyed) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return IPO_IPC_ERR_NOT_FOUND;
         }
         if ((ipc_pipe_rights_locked(pipe, proc->pid) &
              IPO_IPC_PIPE_RIGHT_WRITE) == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return IPO_IPC_ERR_PERMISSION;
         }
         if (length == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return 0;
         }
         if (ipc_pipe_reader_count_locked(pipe) == 0u) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return IPO_IPC_ERR_CLOSED;
         }
 
-        if (pipe->count + length > pipe->capacity) {
-            uint32_t needed = pipe->count + length;
-            uint32_t new_cap = (needed + 4095u) & ~4095u;
-            if (new_cap > pipe->capacity && new_cap <= 0x10000000u) {
-                uint8_t *new_buf = (uint8_t *)kmalloc(new_cap);
-                if (new_buf) {
-                    if (pipe->count > 0u) {
-                        uint32_t first = pipe->count;
-                        uint32_t until_end = pipe->capacity - pipe->head;
-                        if (first > until_end) first = until_end;
-                        memcpy(new_buf, pipe->bytes + pipe->head, first);
-                        if (pipe->count > first) {
-                            memcpy(new_buf + first, pipe->bytes,
-                                   pipe->count - first);
+        if (length > UINT32_MAX - pipe->count ||
+            pipe->count + length > pipe->capacity) {
+            if (length <= UINT32_MAX - pipe->count - 4095u) {
+                uint32_t needed = pipe->count + length;
+                uint32_t new_cap = (needed + 4095u) & ~4095u;
+                if (new_cap > pipe->capacity) {
+                    uint8_t *new_buf = (uint8_t *)kmalloc(new_cap);
+                    if (new_buf) {
+                        if (pipe->count > 0u) {
+                            uint32_t first = pipe->count;
+                            uint32_t until_end = pipe->capacity - pipe->head;
+                            if (first > until_end) first = until_end;
+                            memcpy(new_buf, pipe->bytes + pipe->head, first);
+                            if (pipe->count > first) {
+                                memcpy(new_buf + first, pipe->bytes,
+                                       pipe->count - first);
+                            }
                         }
+                        kfree(pipe->bytes);
+                        pipe->bytes = new_buf;
+                        pipe->head = 0u;
+                        pipe->capacity = new_cap;
                     }
-                    kfree(pipe->bytes);
-                    pipe->bytes = new_buf;
-                    pipe->head = 0u;
-                    pipe->capacity = new_cap;
                 }
             }
         }
@@ -503,25 +531,29 @@ static int ipc_pipe_write(uint32_t id, const uint8_t *buffer, uint32_t length,
             uint32_t first = amount;
             uint32_t until_end = pipe->capacity - tail;
             if (first > until_end) first = until_end;
-            memcpy(pipe->bytes + tail, buffer, first);
+            memcpy(pipe->bytes + tail, tmp, first);
             if (amount > first)
-                memcpy(pipe->bytes, buffer + first, amount - first);
+                memcpy(pipe->bytes, tmp + first, amount - first);
             pipe->count += amount;
             process_ipc_wake_waiters(id, IPC_WAIT_PIPE_READ);
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return (int)amount;
         }
 
         if ((flags & IPO_IPC_NONBLOCK) || !process_is_batch_active() ||
             !process_in_process_context()) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            if (tmp) kfree(tmp);
             return IPO_IPC_ERR_WOULD_BLOCK;
         }
         process_ipc_set_waiting(proc, id, IPC_WAIT_PIPE_WRITE);
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         process_yield_kernel();
-        if (process_ipc_consume_wait_cancelled())
+        if (process_ipc_consume_wait_cancelled()) {
+            if (tmp) kfree(tmp);
             return IPO_IPC_ERR_WOULD_BLOCK;
+        }
     }
 }
 
@@ -600,12 +632,20 @@ static int ipc_notify_enqueue_locked(uint32_t recipient_pid,
     return IPO_IPC_OK;
 }
 
+bool ipc_stream_is_locked(void) {
+    return spin_is_locked(&ipc_stream_lock);
+}
+
+void ipc_stream_force_unlock(void) {
+    spin_unlock(&ipc_stream_lock);
+}
+
 void ipc_stream_kernel_notify(uint32_t recipient_pid, uint32_t event,
                               uint32_t value) {
     if (!ipc_stream_ready || recipient_pid == 0u) return;
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     (void)ipc_notify_enqueue_locked(recipient_pid, 0u, event, value);
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
 }
 
 static int ipc_notify_send(uint32_t recipient_pid, uint32_t event,
@@ -613,10 +653,10 @@ static int ipc_notify_send(uint32_t recipient_pid, uint32_t event,
     process_t *sender = process_get_current();
     if (!sender || recipient_pid == 0u || !process_is_alive(recipient_pid))
         return IPO_IPC_ERR_NOT_FOUND;
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     int res = ipc_notify_enqueue_locked(recipient_pid, sender->pid, event,
                                         value);
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
     return res;
 }
 
@@ -629,26 +669,27 @@ static int ipc_notify_wait(ipo_ipc_notification_t *notification,
     if (!proc) return IPO_IPC_ERR_INVALID;
 
     for (;;) {
-        spin_lock(&ipc_stream_lock);
+        ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
         ipc_notification_queue_t *queue =
             ipc_notification_find_locked(proc->pid, false);
         if (queue && queue->count != 0u) {
-            *notification = queue->events[queue->head];
+            ipo_ipc_notification_t ev = queue->events[queue->head];
             queue->head = (queue->head + 1u) % queue->capacity;
             queue->count--;
             if (queue->count == 0u) {
                 ipc_notification_clear_locked(queue);
             }
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+            *notification = ev;
             return IPO_IPC_OK;
         }
         if ((flags & IPO_IPC_NONBLOCK) || !process_is_batch_active() ||
             !process_in_process_context()) {
-            spin_unlock(&ipc_stream_lock);
+            spin_unlock_irqrestore(&ipc_stream_lock, sflags);
             return IPO_IPC_ERR_WOULD_BLOCK;
         }
         process_ipc_set_waiting(proc, proc->pid, IPC_WAIT_NOTIFICATION);
-        spin_unlock(&ipc_stream_lock);
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
         process_yield_kernel();
         if (process_ipc_consume_wait_cancelled())
             return IPO_IPC_ERR_WOULD_BLOCK;
@@ -667,7 +708,7 @@ bool ipc_stream_init(void) {
 
 void ipc_stream_process_terminated(uint32_t pid) {
     if (!ipc_stream_ready || pid == 0u) return;
-    spin_lock(&ipc_stream_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
     for (uint32_t i = 0u; i < ipc_pipe_capacity; i++) {
         ipc_pipe_t *pipe = &ipc_pipes[i];
         if (!pipe->active) continue;
@@ -714,14 +755,49 @@ void ipc_stream_process_terminated(uint32_t pid) {
             ipc_notification_clear_locked(&ipc_notifications[i]);
     }
     process_ipc_wake_waiters(pid, IPC_WAIT_NOTIFICATION);
-    spin_unlock(&ipc_stream_lock);
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
 }
 
-ipo_uarg_t ipc_stream_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
-                                      ipo_uarg_t *argv) {
-    if (!ipc_stream_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    ipo_uarg_t args[4] = {0};
+static int ipc_pipe_poll(uint32_t id) {
+    process_t *proc = process_get_current();
+    if (!proc) return IPO_IPC_ERR_INVALID;
+
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_stream_lock);
+    ipc_pipe_t *pipe = ipc_pipe_find_locked(id);
+    if (!pipe) {
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+        return IPO_IPC_ERR_NOT_FOUND;
+    }
+
+    uint32_t rights = ipc_pipe_rights_locked(pipe, proc->pid);
+    if ((rights & (IPO_IPC_PIPE_RIGHT_READ | IPO_IPC_PIPE_RIGHT_WRITE)) == 0u) {
+        spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+        return IPO_IPC_ERR_PERMISSION;
+    }
+
+    int revents = 0;
+    if ((rights & IPO_IPC_PIPE_RIGHT_READ) != 0u) {
+        if (pipe->count > 0u) revents |= (int)IPO_IPC_POLL_IN;
+        if (ipc_pipe_writer_count_locked(pipe) == 0u) revents |= (int)IPO_IPC_POLL_HUP;
+    }
+    if ((rights & IPO_IPC_PIPE_RIGHT_WRITE) != 0u) {
+        if (pipe->destroyed || ipc_pipe_reader_count_locked(pipe) == 0u) {
+            revents |= (int)IPO_IPC_POLL_HUP;
+        } else if (pipe->count < pipe->capacity) {
+            revents |= (int)IPO_IPC_POLL_OUT;
+        }
+    }
+    spin_unlock_irqrestore(&ipc_stream_lock, sflags);
+    return revents;
+}
+
+static ipo_uarg_t ipc_stream_syscall_dispatch(ipo_uarg_t num, ipo_uarg_t argc,
+                                              ipo_uarg_t *argv, ipo_uarg_t *args) {
     switch (num) {
+        case IPO_SYSCALL_IPC_PIPE_POLL:
+            if (!ipc_copy_syscall_args(argc, argv, 1u, args))
+                return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_INVALID;
+            return (ipo_uarg_t)(ipo_sarg_t)ipc_pipe_poll((uint32_t)args[0]);
         case IPO_SYSCALL_IPC_PIPE_CREATE:
             if (!ipc_copy_syscall_args(argc, argv, 3u, args))
                 return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_INVALID;
@@ -763,4 +839,16 @@ ipo_uarg_t ipc_stream_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         default:
             return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_INVALID;
     }
+}
+
+ipo_uarg_t ipc_stream_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
+                                      ipo_uarg_t *argv) {
+    if (!ipc_stream_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
+    size_t args_cnt = (argc > 4u) ? (size_t)argc : 4u;
+    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
+    if (!args) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
+    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
+    ipo_uarg_t res = ipc_stream_syscall_dispatch(num, argc, argv, args);
+    kfree(args);
+    return res;
 }

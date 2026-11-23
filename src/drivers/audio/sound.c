@@ -80,10 +80,13 @@ void play_startup_sound(void) {
         total_ms += startup_sound[i].duration;
     }
 
+    int backend = audio_get_active_backend();
+    if (backend == AUDIO_BACKEND_NONE) return;
+
     audio_stream_t *sb16_stream = NULL;
     int16_t *pcm_buf = NULL;
 
-    if (audio_get_active_backend() == AUDIO_BACKEND_SB16) {
+    if (backend >= AUDIO_BACKEND_SB16) {
         uint32_t rate = 22050;
         uint32_t tail_ms = 200;
         size_t melody_samples = (rate * total_ms) / 1000;
@@ -149,7 +152,7 @@ void play_startup_sound(void) {
         uint32_t max_wait_ms = total_ms + 1200u;
         while ((sb16_stream->is_playing || audio_is_running()) &&
                (timer_millis() - wait_start < max_wait_ms)) {
-            timer_tick();
+            audio_service_pending();
             io_wait();
         }
         audio_stream_destroy(sb16_stream);
@@ -171,7 +174,7 @@ void play_startup_sound(void) {
 
             uint32_t start = timer_millis();
             while (timer_millis() - start < duration_ms) {
-                timer_tick();
+                audio_service_pending();
                 io_wait();
             }
         }

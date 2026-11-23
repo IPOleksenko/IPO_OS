@@ -1,9 +1,15 @@
 #include <system/timer.h>
+#include <driver/audio_core.h>
 #include <system/pit.h>
+#include <system/state.h>
 #include <kernel/terminal.h>
 #include <kernel/process.h>
+#include <kernel/ipc.h>
 #include <kernel/smp.h>
+#include <driver/input/keyboard.h>
 #include <driver/audio_core.h>
+#include <file_system/ipo_fs.h>
+#include <wm.h>
 #include <stdio.h>
 #include <ioport.h>
 
@@ -19,6 +25,7 @@ static volatile uint32_t timer_ticks = 0;
 static uint64_t tsc_per_ms = TSC_FALLBACK_PER_MS;
 static uint64_t last_tsc_value = 0ULL;
 static uint32_t last_slice_yield_ms = 0;
+static spinlock_t s_timer_lock = {0};
 
 uint64_t read_tsc(void) {
     uint32_t lo;
@@ -112,6 +119,7 @@ uint64_t timer_get_tsc_per_ms(void) {
 }
 
 void timer_init(void) {
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
     timer_ms = 0;
     timer_ms64 = 0ULL;
     timer_ticks = 0;
@@ -119,20 +127,18 @@ void timer_init(void) {
     last_tsc_value = read_tsc();
     last_slice_yield_ms = 0;
     pit_init(1000u);
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
     printf("[timer] PIT initialized at 1000 Hz, calibrated TSC: %u MHz (%u ticks/ms).\n",
            (uint32_t)(tsc_per_ms / 1000ULL), (uint32_t)tsc_per_ms);
 }
 
-void timer_update(void) {
-    ipo_reg_t irq_flags = irq_save();
+static void timer_update_locked(void) {
     uint64_t now_tsc = read_tsc();
     if (last_tsc_value == 0ULL) {
         last_tsc_value = now_tsc;
-        irq_restore(irq_flags);
         return;
     }
     if (now_tsc <= last_tsc_value) {
-        irq_restore(irq_flags);
         return;
     }
 
@@ -144,53 +150,96 @@ void timer_update(void) {
         timer_ticks += delta_ms;
         last_tsc_value += (uint64_t)delta_ms * tsc_per_ms;
     }
-    irq_restore(irq_flags);
 }
 
+void timer_update(void) {
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
+    timer_update_locked();
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
+}
+
+#define PROCESS_TIMESLICE_MS 4u
+
 static void timer_preempt_if_due(void) {
-    if (process_is_batch_active() && process_in_process_context() && !putchar_is_locked()) {
-        last_slice_yield_ms = timer_ms;
+    if (!process_is_batch_active()) {
+        return;
+    }
+    uint32_t now = timer_ms;
+    bool urgent = keyboard_consume_ctrl_c_preempt();
+    bool due = urgent || ((uint32_t)(now - last_slice_yield_ms) >= PROCESS_TIMESLICE_MS);
+    if (!due) {
+        return;
+    }
+
+    if (smp_get_active_cpu_count() > 1u && process_ap_has_pending_work()) {
+        smp_send_broadcast_ipi(0xE0u);
+    }
+
+    if (process_in_process_context() &&
+        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() && !ipc_is_locked() && !ipo_fs_is_locked()) {
+        last_slice_yield_ms = now;
         process_yield_kernel();
     }
 }
 
 void timer_tick(void) {
     timer_update();
-    audio_poll();
 }
 
 void timer_irq_handler(void) {
-    ipo_reg_t irq_flags = irq_save();
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
     uint64_t before_tsc = last_tsc_value;
     uint32_t prev_ms = timer_ms;
-    irq_restore(irq_flags);
-
-    timer_update();
-
-    irq_flags = irq_save();
+    timer_update_locked();
     if (timer_ms == prev_ms && read_tsc() == before_tsc) {
         /* Fallback only if hardware TSC is not advancing */
         timer_ms++;
         timer_ms64++;
         timer_ticks++;
     }
-    irq_restore(irq_flags);
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
 
-    audio_poll();
+    audio_timer_tick_irq();
     timer_preempt_if_due();
 }
 
 uint32_t timer_millis(void) {
-    timer_update();
-    return timer_ms;
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
+    timer_update_locked();
+    uint32_t v = timer_ms;
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
+    return v;
 }
 
 uint64_t timer_millis64(void) {
-    timer_update();
-    ipo_reg_t irq_flags = irq_save();
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
+    timer_update_locked();
     uint64_t v = timer_ms64;
-    irq_restore(irq_flags);
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
     return v;
+}
+
+uint64_t timer_nanos64(void) {
+    static volatile uint64_t s_last_ns = 0ULL;
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
+    timer_update_locked();
+    uint64_t base_ms = timer_ms64;
+    uint64_t sub_ns = 0ULL;
+    if (tsc_per_ms > 0ULL && last_tsc_value != 0ULL) {
+        uint64_t now_tsc = read_tsc();
+        if (now_tsc > last_tsc_value) {
+            uint64_t dt = now_tsc - last_tsc_value;
+            if (dt < tsc_per_ms) {
+                sub_ns = (dt * 1000000ULL) / tsc_per_ms;
+                if (sub_ns >= 1000000ULL) sub_ns = 999999ULL;
+            }
+        }
+    }
+    uint64_t ns = (base_ms * 1000000ULL) + sub_ns;
+    if (ns < s_last_ns) ns = s_last_ns;
+    else s_last_ns = ns;
+    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
+    return ns;
 }
 
 uint32_t timer_seconds(void) {

@@ -370,29 +370,37 @@ void arch_cpu_wp_restore(ipo_reg_t token) {
 
 void arch_cpu_atomic_patch_bytes(ipo_vaddr_t dst_vaddr, const void *src, ipo_size_t len) {
     if (!src || len == 0u) return;
+    ipo_reg_t irq_flags = x86_irq_save();
     ipo_reg_t saved_cr0 = arch_cpu_wp_disable();
     const uint8_t *s = (const uint8_t *)src;
-    if (len <= 8u) {
+    /* Only issue an 8-byte cmpxchg8b when all 8 bytes stay within one 4 KiB page. */
+    if (len <= 8u && (dst_vaddr & 0xFFFu) <= 0xFF8u) {
         volatile uint64_t *ptr64 = (volatile uint64_t *)(uintptr_t)dst_vaddr;
-        uint64_t old_val = *ptr64;
-        uint64_t new_val = old_val;
-        uint8_t *nv_bytes = (uint8_t *)&new_val;
-        for (ipo_size_t i = 0u; i < len; i++) nv_bytes[i] = s[i];
-        uint32_t lo = (uint32_t)(new_val & 0xFFFFFFFFULL);
-        uint32_t hi = (uint32_t)(new_val >> 32);
-        uint32_t exp_lo = (uint32_t)(old_val & 0xFFFFFFFFULL);
-        uint32_t exp_hi = (uint32_t)(old_val >> 32);
-        __asm__ volatile(
-            "lock cmpxchg8b (%0)"
-            :
-            : "S"(ptr64), "a"(exp_lo), "d"(exp_hi), "b"(lo), "c"(hi)
-            : "memory", "cc"
-        );
+        for (;;) {
+            uint64_t old_val = *ptr64;
+            uint64_t new_val = old_val;
+            uint8_t *nv_bytes = (uint8_t *)&new_val;
+            for (ipo_size_t i = 0u; i < len; i++) nv_bytes[i] = s[i];
+            uint32_t lo = (uint32_t)(new_val & 0xFFFFFFFFULL);
+            uint32_t hi = (uint32_t)(new_val >> 32);
+            uint32_t exp_lo = (uint32_t)(old_val & 0xFFFFFFFFULL);
+            uint32_t exp_hi = (uint32_t)(old_val >> 32);
+            uint8_t ok = 0u;
+            __asm__ volatile(
+                "lock cmpxchg8b (%1)\n\t"
+                "sete %0"
+                : "=q"(ok), "+S"(ptr64), "+a"(exp_lo), "+d"(exp_hi)
+                : "b"(lo), "c"(hi)
+                : "memory", "cc"
+            );
+            if (ok) break;
+        }
     } else {
         uint8_t *d = (uint8_t *)(uintptr_t)dst_vaddr;
         for (ipo_size_t i = 0u; i < len; i++) d[i] = s[i];
     }
     arch_cpu_wp_restore(saved_cr0);
+    x86_irq_restore(irq_flags);
 }
 
 void arch_cpu_enable_fpu_simd(void) {

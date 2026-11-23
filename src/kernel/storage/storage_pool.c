@@ -9,19 +9,45 @@
 #include <string.h>
 #include <stdio.h>
 
-_Static_assert(sizeof(storage_pool_raw_member_t) == 48, "storage_pool_raw_member_t must be exactly 48 bytes");
-_Static_assert(sizeof(storage_pool_raw_sb_t) == 64, "storage_pool_raw_sb_t header must be exactly 64 bytes");
-_Static_assert(sizeof(storage_raw_disk_tx_entry_t) == 64, "storage_raw_disk_tx_entry_t must be exactly 64 bytes");
-
-#define STORAGE_ENTRIES_PER_SECTOR (512 / sizeof(storage_raw_disk_tx_entry_t))
+#define STORAGE_ENTRIES_PER_SECTOR (512u / STORAGE_POOL_RAW_TX_SIZE)
 #define STORAGE_DISK_WAL_SLOTS     (STORAGE_POOL_JOURNAL_SECTORS * STORAGE_ENTRIES_PER_SECTOR)
 
 static storage_pool_t s_storage_pool;
 static spinlock_t     s_pool_lock = {0};
 static uint32_t       s_next_tx_id = 1;
 
+static inline uint32_t sp_read_u32(const void *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint16_t sp_read_u16(const void *p) {
+    uint16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t sp_read_u64(const void *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void sp_write_u32(void *p, uint32_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void sp_write_u16(void *p, uint16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void sp_write_u64(void *p, uint64_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
 static inline uint32_t storage_pool_primary_member_capacity(void) {
-    return (512u - sizeof(storage_pool_raw_sb_t) - 60u) / sizeof(storage_pool_raw_member_t);
+    return (512u - STORAGE_POOL_RAW_SB_HDR_SIZE - 60u) / STORAGE_POOL_RAW_MEMBER_SIZE;
 }
 
 static int storage_pool_set_pool_uuid(const uint8_t *uuid, size_t len) {
@@ -98,14 +124,15 @@ static void in_memory_journal_record(tx_op_type_t op, uint64_t lba, uint16_t cou
         for (size_t i = 0; i < init_cap; i++) storage_tx_entry_init(&new_entries[i]);
         j->entries = new_entries;
         j->entries_cap = init_cap;
-    } else if (j->entries_count >= j->entries_cap && j->entries_cap < 1024u) {
-        size_t new_cap = j->entries_cap * 2u;
-        if (new_cap > 1024u) new_cap = 1024u;
-        storage_tx_entry_t *new_entries = (storage_tx_entry_t *)krealloc(j->entries, new_cap * sizeof(storage_tx_entry_t));
-        if (new_entries) {
-            for (size_t i = j->entries_cap; i < new_cap; i++) storage_tx_entry_init(&new_entries[i]);
-            j->entries = new_entries;
-            j->entries_cap = new_cap;
+    } else if (j->entries_count >= j->entries_cap) {
+        if (j->entries_cap <= SIZE_MAX / (2u * sizeof(storage_tx_entry_t))) {
+            size_t new_cap = j->entries_cap * 2u;
+            storage_tx_entry_t *new_entries = (storage_tx_entry_t *)krealloc(j->entries, new_cap * sizeof(storage_tx_entry_t));
+            if (new_entries) {
+                for (size_t i = j->entries_cap; i < new_cap; i++) storage_tx_entry_init(&new_entries[i]);
+                j->entries = new_entries;
+                j->entries_cap = new_cap;
+            }
         }
     }
     uint32_t idx = j->head % j->entries_cap;
@@ -147,9 +174,12 @@ static void in_memory_journal_update_last(tx_state_t state) {
 
 /* CRC covers the packed on-disk entry up to entry_crc */
 static uint32_t wal_entry_crc(const storage_disk_tx_entry_t *e) {
-    storage_raw_disk_tx_entry_t raw;
-    storage_disk_tx_entry_to_raw(e, &raw);
-    return partition_crc32(&raw, offsetof(storage_raw_disk_tx_entry_t, entry_crc));
+    uint8_t *raw = (uint8_t *)kmalloc(STORAGE_POOL_RAW_TX_SIZE);
+    if (!raw) return 0;
+    storage_disk_tx_entry_to_raw(e, raw);
+    uint32_t crc = partition_crc32(raw, STORAGE_POOL_RAW_TX_CRC_OFFSET);
+    kfree(raw);
+    return crc;
 }
 
 static bool disk_journal_write_entry(uint32_t slot, const storage_disk_tx_entry_t *entry) {
@@ -170,8 +200,7 @@ static bool disk_journal_write_entry(uint32_t slot, const storage_disk_tx_entry_
         memset(sector_buf, 0, 512);
     }
 
-    storage_raw_disk_tx_entry_t *entries = (storage_raw_disk_tx_entry_t *)sector_buf;
-    storage_disk_tx_entry_to_raw(entry, &entries[entry_in_sector]);
+    storage_disk_tx_entry_to_raw(entry, sector_buf + ((size_t)entry_in_sector * STORAGE_POOL_RAW_TX_SIZE));
 
     if (!block_dev_write(s_storage_pool.members[0].bdev, target_lba, 1, sector_buf)) {
         serial_printf("[storage_pool] WAL journal write failed at LBA %llu\n", target_lba);
@@ -196,20 +225,30 @@ static int storage_pool_save_metadata_unlocked(void) {
     uint32_t inline_cap = storage_pool_primary_member_capacity();
     uint32_t ext_sectors = 0;
     storage_pool_ext_header_t ext_hdr;
-    memset(&ext_hdr, 0, sizeof(ext_hdr));
+    storage_pool_ext_header_init(&ext_hdr);
 
     if (total_members > inline_cap) {
         uint32_t ext_members_count = total_members - inline_cap;
         ext_sectors = (ext_members_count + STORAGE_POOL_MEMBERS_PER_EXT_SEC - 1) / STORAGE_POOL_MEMBERS_PER_EXT_SEC;
+        uint32_t max_ext_span = (uint32_t)(STORAGE_POOL_BACKUP_EXT_LBA - STORAGE_POOL_EXT_MEMBERS_LBA + 1u);
+        if (ext_sectors > max_ext_span) ext_sectors = max_ext_span;
         ext_hdr.ext_magic = STORAGE_POOL_EXT_MAGIC;
         ext_hdr.total_members = total_members;
         ext_hdr.ext_lba = STORAGE_POOL_EXT_MEMBERS_LBA;
         ext_hdr.ext_sectors = ext_sectors;
-        ext_hdr.backup_ext_lba = STORAGE_POOL_BACKUP_EXT_LBA;
+        ext_hdr.backup_ext_lba = (ext_sectors <= max_ext_span / 2u) ? STORAGE_POOL_BACKUP_EXT_LBA : 0u;
     }
 
-    uint8_t *raw_sb_buf = (uint8_t *)kmalloc(512);
-    if (!raw_sb_buf) return -1;
+    uint8_t *raw_sb_buf = (uint8_t *)kmalloc(512u + 512u + STORAGE_POOL_EXT_HEADER_WIRE_SIZE);
+    if (!raw_sb_buf) {
+        storage_pool_ext_header_free(&ext_hdr);
+        return -1;
+    }
+    uint8_t *raw_ext_sec_buf = raw_sb_buf + 512u;
+    uint8_t *raw_ext_hdr_buf = raw_sb_buf + 1024u;
+    if (ext_sectors > 0) {
+        storage_pool_ext_header_to_raw(&ext_hdr, raw_ext_hdr_buf, STORAGE_POOL_EXT_HEADER_WIRE_SIZE);
+    }
 
     for (uint32_t m = 0; m < total_members; m++) {
         pool_member_t *mem = &s_storage_pool.members[m];
@@ -233,7 +272,7 @@ static int storage_pool_save_metadata_unlocked(void) {
         sb.recovery_count = s_storage_pool.recovery_count;
 
         if (ext_sectors > 0) {
-            storage_pool_disk_sb_set_reserved(&sb, (const uint8_t *)&ext_hdr, sizeof(ext_hdr));
+            storage_pool_disk_sb_set_reserved(&sb, raw_ext_hdr_buf, STORAGE_POOL_EXT_HEADER_WIRE_SIZE);
         }
 
         /* Pack inline member descriptors into the primary superblock sector */
@@ -258,15 +297,14 @@ static int storage_pool_save_metadata_unlocked(void) {
         }
 
         uint8_t *raw_sb = (uint8_t *)raw_sb_buf;
-        storage_pool_raw_sb_t *raw = (storage_pool_raw_sb_t *)raw_sb_buf;
-        storage_pool_disk_sb_to_raw(&sb, raw);
+        storage_pool_disk_sb_to_raw(&sb, raw_sb);
         storage_pool_disk_sb_free(&sb);
 
         /* Keep total count; to_raw sets member_count to the inline slice */
-        raw->member_count = total_members;
+        sp_write_u32(raw_sb + 40u, total_members);
 
         uint32_t crc = partition_crc32(raw_sb, 508);
-        *(uint32_t *)(raw_sb + 508) = crc;
+        sp_write_u32(raw_sb + 508u, crc);
 
         if (!block_dev_write(mem->bdev, sb_lba, 1, raw_sb)) {
             serial_printf("[storage_pool] Failed to write Primary SB to '%s' LBA %llu\n",
@@ -282,7 +320,7 @@ static int storage_pool_save_metadata_unlocked(void) {
         if (ext_sectors > 0) {
             for (uint32_t s = 0; s < ext_sectors; s++) {
                 storage_pool_ext_sector_t ext_sec;
-                memset(&ext_sec, 0, sizeof(ext_sec));
+                storage_pool_ext_sector_init(&ext_sec);
                 ext_sec.magic = STORAGE_POOL_EXT_MAGIC;
                 ext_sec.sector_index = s;
                 ext_sec.start_member_index = inline_cap + s * STORAGE_POOL_MEMBERS_PER_EXT_SEC;
@@ -306,15 +344,23 @@ static int storage_pool_save_metadata_unlocked(void) {
                     }
                     dm.start_pool_lba = pmi->start_pool_lba;
                     dm.capacity_sectors = pmi->capacity_sectors;
-                    storage_pool_disk_member_to_raw(&dm, &ext_sec.members[j]);
+                    storage_pool_ext_sector_add_member(&ext_sec, &dm);
                     storage_pool_disk_member_free(&dm);
                 }
 
-                uint32_t sec_crc = partition_crc32(&ext_sec, 508);
-                ext_sec.crc32 = sec_crc;
+                storage_pool_ext_sector_to_raw(&ext_sec, raw_ext_sec_buf);
+                uint32_t sec_crc = partition_crc32(raw_ext_sec_buf, 508);
+                sp_write_u32(raw_ext_sec_buf + 508u, sec_crc);
+                storage_pool_ext_sector_free(&ext_sec);
 
-                block_dev_write(mem->bdev, STORAGE_POOL_EXT_MEMBERS_LBA + s, 1, &ext_sec);
-                block_dev_write(mem->bdev, STORAGE_POOL_BACKUP_EXT_LBA - s, 1, &ext_sec);
+                uint64_t prim_lba = (uint64_t)STORAGE_POOL_EXT_MEMBERS_LBA + s;
+                block_dev_write(mem->bdev, prim_lba, 1, raw_ext_sec_buf);
+                if (ext_hdr.backup_ext_lba != 0u) {
+                    uint64_t bak_lba = (uint64_t)ext_hdr.backup_ext_lba - s;
+                    if (bak_lba >= (uint64_t)STORAGE_POOL_EXT_MEMBERS_LBA + ext_sectors) {
+                        block_dev_write(mem->bdev, bak_lba, 1, raw_ext_sec_buf);
+                    }
+                }
             }
         }
 
@@ -322,6 +368,7 @@ static int storage_pool_save_metadata_unlocked(void) {
     }
 
     kfree(raw_sb_buf);
+    storage_pool_ext_header_free(&ext_hdr);
     return 0;
 }
 
@@ -361,7 +408,6 @@ static int storage_pool_load_metadata_unlocked(void) {
             continue;
         }
 
-        storage_pool_raw_sb_t *raw = (storage_pool_raw_sb_t *)raw_buf;
         bool sb_ok = false;
         bool from_backup = false;
         uint64_t curr_sb_lba = STORAGE_POOL_PRIMARY_SB_LBA;
@@ -370,9 +416,9 @@ static int storage_pool_load_metadata_unlocked(void) {
 
         if (curr->total_sectors > curr_backup_lba) {
             if (block_dev_read(curr, curr_sb_lba, 1, raw_buf)) {
-                if (raw->magic == STORAGE_POOL_MAGIC) {
+                if (sp_read_u32(raw_buf) == STORAGE_POOL_MAGIC) {
                     uint32_t calc_crc = partition_crc32(raw_buf, 508);
-                    uint32_t stored_crc = *(uint32_t *)(raw_buf + 508);
+                    uint32_t stored_crc = sp_read_u32(raw_buf + 508u);
                     if (calc_crc == stored_crc) {
                         sb_ok = true;
                     } else {
@@ -384,11 +430,10 @@ static int storage_pool_load_metadata_unlocked(void) {
 
             /* Fall back to backup superblock on magic/CRC failure */
             if (!sb_ok) {
-                storage_pool_raw_sb_t *backup_raw = (storage_pool_raw_sb_t *)backup_buf;
                 if (block_dev_read(curr, curr_backup_lba, 1, backup_buf)) {
-                    if (backup_raw->magic == STORAGE_POOL_MAGIC) {
+                    if (sp_read_u32(backup_buf) == STORAGE_POOL_MAGIC) {
                         uint32_t b_crc = partition_crc32(backup_buf, 508);
-                        uint32_t stored_b_crc = *(uint32_t *)(backup_buf + 508);
+                        uint32_t stored_b_crc = sp_read_u32(backup_buf + 508u);
                         if (b_crc == stored_b_crc) {
                             serial_printf("[storage_pool] '%s': Primary SB corrupted. Recovered from Backup SB (LBA %llu)!\n",
                                           curr->name, curr_backup_lba);
@@ -406,12 +451,13 @@ static int storage_pool_load_metadata_unlocked(void) {
         }
 
         if (sb_ok) {
-            if (!found_sb || raw->generation > max_generation) {
+            uint32_t gen = sp_read_u32(raw_buf + 56u);
+            if (!found_sb || gen > max_generation) {
                 storage_pool_disk_sb_free(&best_sb);
                 storage_pool_disk_sb_init(&best_sb);
-                storage_pool_disk_sb_from_raw(&best_sb, raw);
+                storage_pool_disk_sb_from_raw(&best_sb, raw_buf);
                 if (from_backup) best_sb.recovery_count++;
-                max_generation = raw->generation;
+                max_generation = gen;
                 found_sb_lba = curr_sb_lba;
                 found_backup_sb_lba = curr_backup_lba;
                 found_journal_lba = curr_journal_lba;
@@ -433,46 +479,52 @@ static int storage_pool_load_metadata_unlocked(void) {
     /* Load spilled member descriptors from extended sectors */
     uint32_t inline_cap = storage_pool_primary_member_capacity();
     if (best_sb.member_count > inline_cap && best_sb.reserved &&
-        best_sb.reserved_len >= sizeof(storage_pool_ext_header_t)) {
-        const storage_pool_ext_header_t *ext_hdr = (const storage_pool_ext_header_t *)best_sb.reserved;
-        if (ext_hdr->ext_magic == STORAGE_POOL_EXT_MAGIC) {
-            uint32_t ext_sec_count = ext_hdr->ext_sectors;
-            for (uint32_t s = 0; s < ext_sec_count; s++) {
+        best_sb.reserved_len >= STORAGE_POOL_EXT_HEADER_WIRE_SIZE) {
+        storage_pool_ext_header_t ext_hdr;
+        storage_pool_ext_header_init(&ext_hdr);
+        storage_pool_ext_header_from_raw(&ext_hdr, best_sb.reserved, best_sb.reserved_len);
+        if (ext_hdr.ext_magic == STORAGE_POOL_EXT_MAGIC) {
+            uint32_t ext_sec_count = ext_hdr.ext_sectors;
+            uint8_t *ext_raw_buf = (uint8_t *)kmalloc(STORAGE_POOL_EXT_SECTOR_WIRE_SIZE);
+            for (uint32_t s = 0; s < ext_sec_count && ext_raw_buf; s++) {
                 storage_pool_ext_sector_t ext_sec;
+                storage_pool_ext_sector_init(&ext_sec);
                 bool ext_ok = false;
-                uint64_t prim_lba = ext_hdr->ext_lba ? (ext_hdr->ext_lba + s) : (STORAGE_POOL_EXT_MEMBERS_LBA + s);
-                if (sb_host_dev && block_dev_read(sb_host_dev, prim_lba, 1, &ext_sec)) {
-                    if (ext_sec.magic == STORAGE_POOL_EXT_MAGIC &&
-                        partition_crc32(&ext_sec, 508) == ext_sec.crc32) {
+                uint64_t prim_lba = ext_hdr.ext_lba ? (ext_hdr.ext_lba + s) : (STORAGE_POOL_EXT_MEMBERS_LBA + s);
+                if (sb_host_dev && block_dev_read(sb_host_dev, prim_lba, 1, ext_raw_buf)) {
+                    if (sp_read_u32(ext_raw_buf) == STORAGE_POOL_EXT_MAGIC &&
+                        partition_crc32(ext_raw_buf, 508) == sp_read_u32(ext_raw_buf + 508u)) {
+                        storage_pool_ext_sector_from_raw(&ext_sec, ext_raw_buf);
                         ext_ok = true;
                     }
                 }
-                if (!ext_ok && sb_host_dev) {
-                    uint64_t bak_lba = ext_hdr->backup_ext_lba ? (ext_hdr->backup_ext_lba - s) : (STORAGE_POOL_BACKUP_EXT_LBA - s);
-                    if (block_dev_read(sb_host_dev, bak_lba, 1, &ext_sec)) {
-                        if (ext_sec.magic == STORAGE_POOL_EXT_MAGIC &&
-                            partition_crc32(&ext_sec, 508) == ext_sec.crc32) {
+                if (!ext_ok && sb_host_dev && ext_hdr.backup_ext_lba != 0u) {
+                    uint64_t bak_lba = ext_hdr.backup_ext_lba - s;
+                    if (bak_lba >= prim_lba + (ext_sec_count - s) &&
+                        block_dev_read(sb_host_dev, bak_lba, 1, ext_raw_buf)) {
+                        if (sp_read_u32(ext_raw_buf) == STORAGE_POOL_EXT_MAGIC &&
+                            partition_crc32(ext_raw_buf, 508) == sp_read_u32(ext_raw_buf + 508u)) {
+                            storage_pool_ext_sector_from_raw(&ext_sec, ext_raw_buf);
                             ext_ok = true;
                             /* Heal primary extended sector from backup */
-                            block_dev_write(sb_host_dev, prim_lba, 1, &ext_sec);
+                            block_dev_write(sb_host_dev, prim_lba, 1, ext_raw_buf);
                             block_dev_flush(sb_host_dev);
                         }
                     }
                 }
                 if (ext_ok) {
-                    for (uint32_t j = 0; j < ext_sec.member_count; j++) {
-                        storage_pool_disk_member_t dm;
-                        storage_pool_disk_member_init(&dm);
-                        storage_pool_disk_member_from_raw(&dm, &ext_sec.members[j]);
-                        storage_pool_disk_sb_add_member(&best_sb, &dm);
-                        storage_pool_disk_member_free(&dm);
+                    for (size_t j = 0; j < ext_sec.members_count; j++) {
+                        storage_pool_disk_sb_add_member(&best_sb, &ext_sec.members[j]);
                     }
                 } else {
                     serial_printf("[storage_pool] WARNING: Failed to read extended member sector %u (LBA %llu)\n",
                                   s, prim_lba);
                 }
+                storage_pool_ext_sector_free(&ext_sec);
             }
+            if (ext_raw_buf) kfree(ext_raw_buf);
         }
+        storage_pool_ext_header_free(&ext_hdr);
     }
 
     storage_pool_cleanup_unlocked();
@@ -576,53 +628,74 @@ static int storage_pool_recover_unlocked(void) {
             continue;
         }
 
-        storage_raw_disk_tx_entry_t *entries = (storage_raw_disk_tx_entry_t *)sector_buf;
         bool sector_modified = false;
 
         for (uint32_t e = 0; e < STORAGE_ENTRIES_PER_SECTOR; e++) {
-            storage_raw_disk_tx_entry_t *tx = &entries[e];
-            if (tx->magic != STORAGE_JOURNAL_ENTRY_MAGIC) continue;
+            uint8_t *tx_raw = sector_buf + ((size_t)e * STORAGE_POOL_RAW_TX_SIZE);
+            uint32_t magic = sp_read_u32(tx_raw + 0u);
+            if (magic != STORAGE_JOURNAL_ENTRY_MAGIC) continue;
 
-            uint32_t calc_crc = partition_crc32(tx, offsetof(storage_raw_disk_tx_entry_t, entry_crc));
-            if (calc_crc != tx->entry_crc) {
+            uint32_t calc_crc = partition_crc32(tx_raw, STORAGE_POOL_RAW_TX_CRC_OFFSET);
+            uint32_t stored_crc = sp_read_u32(tx_raw + STORAGE_POOL_RAW_TX_CRC_OFFSET);
+            if (calc_crc != stored_crc) {
                 serial_printf("[storage_pool] Corrupted journal entry detected at sector %llu slot %u\n",
                               sector_lba, e);
                 continue;
             }
 
-            if (tx->tx_id >= s_next_tx_id) {
-                s_next_tx_id = tx->tx_id + 1;
+            storage_disk_tx_entry_t tx;
+            storage_disk_tx_entry_init(&tx);
+            storage_disk_tx_entry_from_raw(&tx, tx_raw);
+
+            if (tx.tx_id >= s_next_tx_id) {
+                s_next_tx_id = tx.tx_id + 1;
             }
 
             disk_tx_count++;
 
-            if (tx->state == TX_STATE_PENDING) {
+            if (tx.state == TX_STATE_PENDING) {
                 serial_printf("[storage_pool] CRASH RECOVERY: Found uncommitted TX #%u (LBA=%llu, count=%u, state=PENDING)\n",
-                              tx->tx_id, tx->lba, tx->count);
+                              tx.tx_id, tx.lba, tx.count);
 
                 /* Commit if media contents match data_crc, otherwise mark failed */
                 bool data_intact = false;
-                if (tx->count == 1 && s_storage_pool.state != STORAGE_POOL_STATE_CORRUPT) {
-                    if (storage_pool_read_unlocked(tx->lba, 1, check_buf)) {
+                if (tx.count == 1 && s_storage_pool.state != STORAGE_POOL_STATE_CORRUPT) {
+                    if (storage_pool_read_unlocked(tx.lba, 1, check_buf)) {
                         uint32_t disk_crc = partition_crc32(check_buf, 512);
-                        if (disk_crc == tx->data_crc) {
+                        if (disk_crc == tx.data_crc) {
                             data_intact = true;
                         }
+                    }
+                } else if (tx.count > 1 &&
+                           s_storage_pool.state != STORAGE_POOL_STATE_CORRUPT &&
+                           tx.lba <= s_storage_pool.total_capacity_sectors &&
+                           (uint64_t)tx.count <= s_storage_pool.total_capacity_sectors - tx.lba) {
+                    uint8_t *multi_buf = (uint8_t *)kmalloc((size_t)tx.count * 512u);
+                    if (multi_buf) {
+                        if (storage_pool_read_unlocked(tx.lba, (uint16_t)tx.count, multi_buf)) {
+                            uint32_t disk_crc = partition_crc32(multi_buf, (size_t)tx.count * 512u);
+                            if (disk_crc == tx.data_crc) {
+                                data_intact = true;
+                            }
+                        }
+                        kfree(multi_buf);
                     }
                 }
 
                 if (data_intact) {
-                    tx->state = TX_STATE_COMMITTED;
-                    serial_printf("[storage_pool] CRASH RECOVERY: Data intact on disk. Committed TX #%u.\n", tx->tx_id);
+                    tx.state = TX_STATE_COMMITTED;
+                    serial_printf("[storage_pool] CRASH RECOVERY: Data intact on disk. Committed TX #%u.\n", tx.tx_id);
                 } else {
-                    tx->state = TX_STATE_FAILED;
-                    serial_printf("[storage_pool] CRASH RECOVERY: Write was incomplete. Rolled back TX #%u.\n", tx->tx_id);
+                    tx.state = TX_STATE_FAILED;
+                    serial_printf("[storage_pool] CRASH RECOVERY: Write was incomplete. Rolled back TX #%u.\n", tx.tx_id);
                 }
 
-                tx->entry_crc = partition_crc32(tx, offsetof(storage_raw_disk_tx_entry_t, entry_crc));
+                tx.entry_crc = wal_entry_crc(&tx);
+                storage_disk_tx_entry_to_raw(&tx, tx_raw);
                 sector_modified = true;
                 recovered_count++;
             }
+            storage_disk_tx_entry_free(&tx);
         }
 
         if (sector_modified) {
@@ -838,9 +911,16 @@ static void get_fs_stats(uint32_t *out_blk_used, uint32_t *out_blk_total,
     if (out_blk_used && total > 0) {
         *out_blk_used = bitmap_count_set(sb.block_bitmap_start, total);
     }
-    if (out_ino_total) *out_ino_total = (uint32_t)sb.inode_count;
-    if (out_ino_used && sb.inode_count > 0) {
-        *out_ino_used = bitmap_count_set(sb.inode_bitmap_start, sb.inode_count);
+    uint64_t ino_total = 0, ino_used = 0;
+    if (ipo_fs_get_inode_stats(&ino_total, &ino_used, NULL, NULL)) {
+        if (out_ino_total) *out_ino_total = (uint32_t)ino_total;
+        if (out_ino_used) *out_ino_used = (uint32_t)ino_used;
+    } else {
+        uint32_t primary = sb.primary_inodes ? sb.primary_inodes : (uint32_t)sb.inode_count;
+        if (out_ino_total) *out_ino_total = (uint32_t)sb.inode_count;
+        if (out_ino_used && primary > 0) {
+            *out_ino_used = bitmap_count_set(sb.inode_bitmap_start, primary) + (uint32_t)sb.dynamic_inodes_used;
+        }
     }
 }
 
@@ -1167,16 +1247,17 @@ int storage_pool_check(void) {
         uint64_t sb_lba = s_storage_pool.sb_lba ? s_storage_pool.sb_lba : STORAGE_POOL_PRIMARY_SB_LBA;
         uint64_t backup_sb_lba = s_storage_pool.backup_sb_lba ? s_storage_pool.backup_sb_lba : STORAGE_POOL_BACKUP_SB_LBA;
 
-        storage_pool_raw_sb_t *psb = (storage_pool_raw_sb_t *)sec_buf;
         if (block_dev_read(mem->bdev, sb_lba, 1, sec_buf)) {
+            uint32_t magic = sp_read_u32(sec_buf + 0u);
+            uint32_t gen = sp_read_u32(sec_buf + 56u);
             uint32_t c_crc = partition_crc32(sec_buf, 508);
-            uint32_t stored_crc = *(uint32_t *)(sec_buf + 508);
-            if (psb->magic == STORAGE_POOL_MAGIC && c_crc == stored_crc) {
+            uint32_t stored_crc = sp_read_u32(sec_buf + 508u);
+            if (magic == STORAGE_POOL_MAGIC && c_crc == stored_crc) {
                 printf("    Primary SB:    LBA %llu Verified (OK, Gen %u, CRC 0x%08X)\n",
-                       sb_lba, psb->generation, stored_crc);
+                       sb_lba, gen, stored_crc);
             } else {
                 printf("    Primary SB:    LBA %llu CORRUPT (FAIL, magic=0x%08X, crc=0x%08X, expected=0x%08X)\n",
-                       sb_lba, psb->magic, stored_crc, c_crc);
+                       sb_lba, magic, stored_crc, c_crc);
                 errors++;
             }
         } else {
@@ -1184,13 +1265,14 @@ int storage_pool_check(void) {
             errors++;
         }
 
-        storage_pool_raw_sb_t *bsb = (storage_pool_raw_sb_t *)sec_buf;
         if (block_dev_read(mem->bdev, backup_sb_lba, 1, sec_buf)) {
+            uint32_t magic = sp_read_u32(sec_buf + 0u);
+            uint32_t gen = sp_read_u32(sec_buf + 56u);
             uint32_t b_crc = partition_crc32(sec_buf, 508);
-            uint32_t stored_b_crc = *(uint32_t *)(sec_buf + 508);
-            if (bsb->magic == STORAGE_POOL_MAGIC && b_crc == stored_b_crc) {
+            uint32_t stored_b_crc = sp_read_u32(sec_buf + 508u);
+            if (magic == STORAGE_POOL_MAGIC && b_crc == stored_b_crc) {
                 printf("    Backup SB:     LBA %llu Verified (OK, Gen %u, CRC 0x%08X)\n",
-                       backup_sb_lba, bsb->generation, stored_b_crc);
+                       backup_sb_lba, gen, stored_b_crc);
             } else {
                 printf("    Backup SB:     LBA %llu CORRUPT (FAIL, crc=0x%08X, expected=0x%08X)\n",
                        backup_sb_lba, stored_b_crc, b_crc);
@@ -1225,15 +1307,17 @@ int storage_pool_check(void) {
         s_storage_pool.members[0].online && s_storage_pool.members[0].bdev) {
         for (uint32_t s = 0; s < STORAGE_POOL_JOURNAL_SECTORS; s++) {
             if (block_dev_read(s_storage_pool.members[0].bdev, journal_start + s, 1, sec_buf)) {
-                storage_raw_disk_tx_entry_t *entries = (storage_raw_disk_tx_entry_t *)sec_buf;
                 for (uint32_t e = 0; e < STORAGE_ENTRIES_PER_SECTOR; e++) {
-                    if (entries[e].magic == STORAGE_JOURNAL_ENTRY_MAGIC) {
-                        uint32_t c_crc = partition_crc32(&entries[e], offsetof(storage_raw_disk_tx_entry_t, entry_crc));
-                        if (c_crc == entries[e].entry_crc) {
+                    const uint8_t *tx_raw = sec_buf + ((size_t)e * STORAGE_POOL_RAW_TX_SIZE);
+                    if (sp_read_u32(tx_raw + 0u) == STORAGE_JOURNAL_ENTRY_MAGIC) {
+                        uint32_t c_crc = partition_crc32(tx_raw, STORAGE_POOL_RAW_TX_CRC_OFFSET);
+                        uint32_t stored_crc = sp_read_u32(tx_raw + STORAGE_POOL_RAW_TX_CRC_OFFSET);
+                        if (c_crc == stored_crc) {
+                            uint16_t state = sp_read_u16(tx_raw + 10u);
                             valid_entries++;
-                            if (entries[e].state == TX_STATE_PENDING) pending_entries++;
-                            else if (entries[e].state == TX_STATE_COMMITTED) committed_entries++;
-                            else if (entries[e].state == TX_STATE_FAILED) failed_entries++;
+                            if (state == TX_STATE_PENDING) pending_entries++;
+                            else if (state == TX_STATE_COMMITTED) committed_entries++;
+                            else if (state == TX_STATE_FAILED) failed_entries++;
                         } else {
                             printf("    Journal Slot %u: CRC Mismatch (FAIL)\n", s * STORAGE_ENTRIES_PER_SECTOR + e);
                             errors++;
@@ -1430,37 +1514,42 @@ int storage_pool_disk_member_copy(storage_pool_disk_member_t *dst, const storage
     return 0;
 }
 
-void storage_pool_disk_member_from_raw(storage_pool_disk_member_t *m, const storage_pool_raw_member_t *raw) {
-    if (!m || !raw) return;
+void storage_pool_disk_member_from_raw(storage_pool_disk_member_t *m, const void *raw_ptr) {
+    if (!m || !raw_ptr) return;
+    const uint8_t *raw = (const uint8_t *)raw_ptr;
     storage_pool_disk_member_free(m);
-    storage_pool_disk_member_set_uuid(m, raw->uuid, 16);
-    m->member_index = raw->member_index;
-    m->flags = raw->flags;
-    char *name_buf = (char *)kmalloc(sizeof(raw->bdev_name) + 1);
+    storage_pool_disk_member_set_uuid(m, raw + 0u, STORAGE_POOL_RAW_MEMBER_UUID_SIZE);
+    m->member_index = raw[16];
+    m->flags = raw[17];
+    char *name_buf = (char *)kmalloc(STORAGE_POOL_RAW_MEMBER_NAME_SIZE + 1u);
     if (name_buf) {
-        memcpy(name_buf, raw->bdev_name, sizeof(raw->bdev_name));
-        name_buf[sizeof(raw->bdev_name)] = '\0';
+        memcpy(name_buf, raw + 18u, STORAGE_POOL_RAW_MEMBER_NAME_SIZE);
+        name_buf[STORAGE_POOL_RAW_MEMBER_NAME_SIZE] = '\0';
         storage_pool_disk_member_set_bdev_name(m, name_buf);
         kfree(name_buf);
     }
-    m->start_pool_lba = raw->start_pool_lba;
-    m->capacity_sectors = raw->capacity_sectors;
+    m->start_pool_lba = sp_read_u64(raw + 32u);
+    m->capacity_sectors = sp_read_u64(raw + 40u);
 }
 
-void storage_pool_disk_member_to_raw(const storage_pool_disk_member_t *m, storage_pool_raw_member_t *raw) {
-    if (!raw) return;
-    memset(raw, 0, sizeof(*raw));
+void storage_pool_disk_member_to_raw(const storage_pool_disk_member_t *m, void *raw_ptr) {
+    if (!raw_ptr) return;
+    uint8_t *raw = (uint8_t *)raw_ptr;
+    memset(raw, 0, STORAGE_POOL_RAW_MEMBER_SIZE);
     if (!m) return;
     if (m->uuid && m->uuid_len > 0) {
-        memcpy(raw->uuid, m->uuid, m->uuid_len < 16 ? m->uuid_len : 16);
+        size_t n = m->uuid_len < STORAGE_POOL_RAW_MEMBER_UUID_SIZE ? m->uuid_len : STORAGE_POOL_RAW_MEMBER_UUID_SIZE;
+        memcpy(raw + 0u, m->uuid, n);
     }
-    raw->member_index = m->member_index;
-    raw->flags = m->flags;
+    raw[16] = m->member_index;
+    raw[17] = m->flags;
     if (m->bdev_name) {
-        strncpy(raw->bdev_name, m->bdev_name, sizeof(raw->bdev_name) - 1);
+        size_t n = strlen(m->bdev_name);
+        if (n >= STORAGE_POOL_RAW_MEMBER_NAME_SIZE) n = STORAGE_POOL_RAW_MEMBER_NAME_SIZE - 1u;
+        memcpy(raw + 18u, m->bdev_name, n);
     }
-    raw->start_pool_lba = m->start_pool_lba;
-    raw->capacity_sectors = m->capacity_sectors;
+    sp_write_u64(raw + 32u, m->start_pool_lba);
+    sp_write_u64(raw + 40u, m->capacity_sectors);
 }
 
 
@@ -1533,36 +1622,154 @@ int storage_disk_tx_entry_set_reserved(storage_disk_tx_entry_t *e, const uint8_t
     return sp_buf_set(&e->reserved, &e->reserved_len, &e->reserved_cap, data, len);
 }
 
-void storage_disk_tx_entry_from_raw(storage_disk_tx_entry_t *e, const storage_raw_disk_tx_entry_t *raw) {
-    if (!e || !raw) return;
-    e->magic = raw->magic;
-    e->tx_id = raw->tx_id;
-    e->op = raw->op;
-    e->state = raw->state;
-    e->lba = raw->lba;
-    e->count = raw->count;
-    e->timestamp = raw->timestamp;
-    e->data_crc = raw->data_crc;
-    e->entry_crc = raw->entry_crc;
-    storage_disk_tx_entry_set_reserved(e, raw->reserved, sizeof(raw->reserved));
+void storage_disk_tx_entry_from_raw(storage_disk_tx_entry_t *e, const void *raw_ptr) {
+    if (!e || !raw_ptr) return;
+    const uint8_t *raw = (const uint8_t *)raw_ptr;
+    e->magic = sp_read_u32(raw + 0u);
+    e->tx_id = sp_read_u32(raw + 4u);
+    e->op = sp_read_u16(raw + 8u);
+    e->state = sp_read_u16(raw + 10u);
+    e->lba = sp_read_u64(raw + 12u);
+    e->count = sp_read_u32(raw + 20u);
+    e->timestamp = sp_read_u32(raw + 24u);
+    e->data_crc = sp_read_u32(raw + 28u);
+    e->entry_crc = sp_read_u32(raw + 32u);
+    storage_disk_tx_entry_set_reserved(e, raw + 36u, STORAGE_POOL_RAW_TX_RESERVED_SIZE);
 }
 
-void storage_disk_tx_entry_to_raw(const storage_disk_tx_entry_t *e, storage_raw_disk_tx_entry_t *raw) {
-    if (!e || !raw) return;
-    memset(raw, 0, sizeof(*raw));
-    raw->magic = e->magic;
-    raw->tx_id = e->tx_id;
-    raw->op = e->op;
-    raw->state = e->state;
-    raw->lba = e->lba;
-    raw->count = e->count;
-    raw->timestamp = e->timestamp;
-    raw->data_crc = e->data_crc;
-    raw->entry_crc = e->entry_crc;
+void storage_disk_tx_entry_to_raw(const storage_disk_tx_entry_t *e, void *raw_ptr) {
+    if (!e || !raw_ptr) return;
+    uint8_t *raw = (uint8_t *)raw_ptr;
+    memset(raw, 0, STORAGE_POOL_RAW_TX_SIZE);
+    sp_write_u32(raw + 0u, e->magic);
+    sp_write_u32(raw + 4u, e->tx_id);
+    sp_write_u16(raw + 8u, e->op);
+    sp_write_u16(raw + 10u, e->state);
+    sp_write_u64(raw + 12u, e->lba);
+    sp_write_u32(raw + 20u, e->count);
+    sp_write_u32(raw + 24u, e->timestamp);
+    sp_write_u32(raw + 28u, e->data_crc);
+    sp_write_u32(raw + 32u, e->entry_crc);
     if (e->reserved && e->reserved_len) {
-        size_t n = e->reserved_len < sizeof(raw->reserved) ? e->reserved_len : sizeof(raw->reserved);
-        memcpy(raw->reserved, e->reserved, n);
+        size_t n = e->reserved_len < STORAGE_POOL_RAW_TX_RESERVED_SIZE ? e->reserved_len : STORAGE_POOL_RAW_TX_RESERVED_SIZE;
+        memcpy(raw + 36u, e->reserved, n);
     }
+}
+
+void storage_pool_ext_header_init(storage_pool_ext_header_t *hdr) {
+    if (hdr) memset(hdr, 0, sizeof(*hdr));
+}
+
+void storage_pool_ext_header_free(storage_pool_ext_header_t *hdr) {
+    if (!hdr) return;
+    if (hdr->reserved) kfree(hdr->reserved);
+    memset(hdr, 0, sizeof(*hdr));
+}
+
+void storage_pool_ext_header_from_raw(storage_pool_ext_header_t *hdr, const void *raw_ptr, size_t len) {
+    if (!hdr || !raw_ptr || len < 20u) return;
+    storage_pool_ext_header_free(hdr);
+    const uint8_t *raw = (const uint8_t *)raw_ptr;
+    hdr->ext_magic = sp_read_u32(raw + 0u);
+    hdr->total_members = sp_read_u32(raw + 4u);
+    hdr->ext_lba = sp_read_u32(raw + 8u);
+    hdr->ext_sectors = sp_read_u32(raw + 12u);
+    hdr->backup_ext_lba = sp_read_u32(raw + 16u);
+    size_t words = (len > 20u) ? ((len - 20u) / sizeof(uint32_t)) : 0u;
+    if (words > 0u) {
+        hdr->reserved = (uint32_t *)kmalloc(words * sizeof(uint32_t));
+        if (hdr->reserved) {
+            for (size_t i = 0; i < words; i++) {
+                hdr->reserved[i] = sp_read_u32(raw + 20u + i * sizeof(uint32_t));
+            }
+            hdr->reserved_count = words;
+            hdr->reserved_cap = words;
+        }
+    }
+}
+
+void storage_pool_ext_header_to_raw(const storage_pool_ext_header_t *hdr, void *raw_ptr, size_t cap) {
+    if (!hdr || !raw_ptr || cap < 20u) return;
+    uint8_t *raw = (uint8_t *)raw_ptr;
+    memset(raw, 0, cap);
+    sp_write_u32(raw + 0u, hdr->ext_magic);
+    sp_write_u32(raw + 4u, hdr->total_members);
+    sp_write_u32(raw + 8u, hdr->ext_lba);
+    sp_write_u32(raw + 12u, hdr->ext_sectors);
+    sp_write_u32(raw + 16u, hdr->backup_ext_lba);
+    size_t max_words = (cap - 20u) / sizeof(uint32_t);
+    size_t n = hdr->reserved_count < max_words ? hdr->reserved_count : max_words;
+    for (size_t i = 0; i < n && hdr->reserved; i++) {
+        sp_write_u32(raw + 20u + i * sizeof(uint32_t), hdr->reserved[i]);
+    }
+}
+
+void storage_pool_ext_sector_init(storage_pool_ext_sector_t *sec) {
+    if (sec) memset(sec, 0, sizeof(*sec));
+}
+
+void storage_pool_ext_sector_free(storage_pool_ext_sector_t *sec) {
+    if (!sec) return;
+    for (size_t i = 0; i < sec->members_count; i++) storage_pool_disk_member_free(&sec->members[i]);
+    if (sec->members) kfree(sec->members);
+    memset(sec, 0, sizeof(*sec));
+}
+
+int storage_pool_ext_sector_add_member(storage_pool_ext_sector_t *sec, const storage_pool_disk_member_t *m) {
+    if (!sec || !m) return -1;
+    if (sec->members_count >= sec->members_cap) {
+        size_t nc = sec->members_cap ? sec->members_cap * 2u : 4u;
+        storage_pool_disk_member_t *nm = (storage_pool_disk_member_t *)krealloc(sec->members, nc * sizeof(*nm));
+        if (!nm) return -1;
+        sec->members = nm;
+        sec->members_cap = nc;
+    }
+    storage_pool_disk_member_t *d = &sec->members[sec->members_count];
+    storage_pool_disk_member_init(d);
+    if (storage_pool_disk_member_copy(d, m) != 0) return -1;
+    sec->members_count++;
+    return 0;
+}
+
+void storage_pool_ext_sector_from_raw(storage_pool_ext_sector_t *sec, const void *raw_ptr) {
+    if (!sec || !raw_ptr) return;
+    storage_pool_ext_sector_free(sec);
+    const uint8_t *raw = (const uint8_t *)raw_ptr;
+    sec->magic = sp_read_u32(raw + 0u);
+    sec->sector_index = sp_read_u32(raw + 4u);
+    sec->start_member_index = sp_read_u32(raw + 8u);
+    sec->member_count = sp_read_u32(raw + 12u);
+    sec->next_lba = sp_read_u64(raw + 16u);
+    sec->reserved = sp_read_u32(raw + 24u);
+    uint32_t m_cnt = sec->member_count;
+    if (m_cnt > STORAGE_POOL_MEMBERS_PER_EXT_SEC) {
+        m_cnt = STORAGE_POOL_MEMBERS_PER_EXT_SEC;
+    }
+    for (uint32_t j = 0; j < m_cnt; j++) {
+        storage_pool_disk_member_t dm;
+        storage_pool_disk_member_init(&dm);
+        storage_pool_disk_member_from_raw(&dm, raw + 28u + (size_t)j * STORAGE_POOL_RAW_MEMBER_SIZE);
+        storage_pool_ext_sector_add_member(sec, &dm);
+        storage_pool_disk_member_free(&dm);
+    }
+    sec->crc32 = sp_read_u32(raw + 508u);
+}
+
+void storage_pool_ext_sector_to_raw(const storage_pool_ext_sector_t *sec, void *raw_ptr) {
+    if (!sec || !raw_ptr) return;
+    uint8_t *raw = (uint8_t *)raw_ptr;
+    memset(raw, 0, STORAGE_POOL_EXT_SECTOR_WIRE_SIZE);
+    sp_write_u32(raw + 0u, sec->magic);
+    sp_write_u32(raw + 4u, sec->sector_index);
+    sp_write_u32(raw + 8u, sec->start_member_index);
+    sp_write_u32(raw + 12u, sec->member_count);
+    sp_write_u64(raw + 16u, sec->next_lba);
+    sp_write_u32(raw + 24u, sec->reserved);
+    size_t n = sec->members_count < STORAGE_POOL_MEMBERS_PER_EXT_SEC ? sec->members_count : STORAGE_POOL_MEMBERS_PER_EXT_SEC;
+    for (size_t j = 0; j < n; j++) {
+        storage_pool_disk_member_to_raw(&sec->members[j], raw + 28u + j * STORAGE_POOL_RAW_MEMBER_SIZE);
+    }
+    sp_write_u32(raw + 508u, sec->crc32);
 }
 
 void storage_pool_disk_sb_init(storage_pool_disk_sb_t *sb) {
@@ -1610,62 +1817,63 @@ int storage_pool_disk_sb_add_member(storage_pool_disk_sb_t *sb, const storage_po
     return 0;
 }
 
-void storage_pool_disk_sb_from_raw(storage_pool_disk_sb_t *sb, const storage_pool_raw_sb_t *raw) {
-    if (!sb || !raw) return;
-    sb->magic = raw->magic;
-    storage_pool_disk_sb_set_pool_uuid(sb, raw->pool_uuid, sizeof(raw->pool_uuid));
-    storage_pool_disk_sb_set_local_member_uuid(sb, raw->local_member_uuid, sizeof(raw->local_member_uuid));
-    sb->member_index = raw->member_index;
-    sb->member_count = raw->member_count;
-    sb->total_capacity_sectors = raw->total_capacity_sectors;
-    sb->chunk_size_sectors = raw->chunk_size_sectors;
-    sb->generation = raw->generation;
-    sb->state = raw->state;
+void storage_pool_disk_sb_from_raw(storage_pool_disk_sb_t *sb, const void *raw_ptr) {
+    if (!sb || !raw_ptr) return;
+    const uint8_t *sec = (const uint8_t *)raw_ptr;
+    sb->magic = sp_read_u32(sec + 0u);
+    storage_pool_disk_sb_set_pool_uuid(sb, sec + 4u, 16u);
+    storage_pool_disk_sb_set_local_member_uuid(sb, sec + 20u, 16u);
+    sb->member_index = sp_read_u32(sec + 36u);
+    sb->member_count = sp_read_u32(sec + 40u);
+    sb->total_capacity_sectors = sp_read_u64(sec + 44u);
+    sb->chunk_size_sectors = sp_read_u32(sec + 52u);
+    sb->generation = sp_read_u32(sec + 56u);
+    sb->state = sp_read_u32(sec + 60u);
 
-    const uint8_t *sec = (const uint8_t *)raw;
-    sb->recovery_count = *(const uint32_t *)(sec + 452);
-    storage_pool_disk_sb_set_reserved(sb, sec + 456, 52);
-    sb->crc32 = *(const uint32_t *)(sec + 508);
+    sb->recovery_count = sp_read_u32(sec + 452u);
+    storage_pool_disk_sb_set_reserved(sb, sec + 456u, 52u);
+    sb->crc32 = sp_read_u32(sec + 508u);
 
     /* Inline descriptors that fit in the primary 512B sector */
     uint32_t inline_cap = storage_pool_primary_member_capacity();
-    uint32_t inline_count = raw->member_count > inline_cap ? inline_cap : raw->member_count;
+    uint32_t inline_count = sb->member_count > inline_cap ? inline_cap : sb->member_count;
     for (uint32_t i = 0; i < inline_count; i++) {
         storage_pool_disk_member_t dm;
         storage_pool_disk_member_init(&dm);
-        storage_pool_disk_member_from_raw(&dm, &raw->members[i]);
+        storage_pool_disk_member_from_raw(&dm, sec + STORAGE_POOL_RAW_SB_HDR_SIZE + (size_t)i * STORAGE_POOL_RAW_MEMBER_SIZE);
         storage_pool_disk_sb_add_member(sb, &dm);
         storage_pool_disk_member_free(&dm);
     }
 }
 
-void storage_pool_disk_sb_to_raw(const storage_pool_disk_sb_t *sb, storage_pool_raw_sb_t *raw) {
-    if (!sb || !raw) return;
-    uint8_t *sec = (uint8_t *)raw;
+void storage_pool_disk_sb_to_raw(const storage_pool_disk_sb_t *sb, void *raw_ptr) {
+    if (!sb || !raw_ptr) return;
+    uint8_t *sec = (uint8_t *)raw_ptr;
     memset(sec, 0, 512);
-    raw->magic = sb->magic;
-    if (sb->pool_uuid) memcpy(raw->pool_uuid, sb->pool_uuid, sb->pool_uuid_len < 16 ? sb->pool_uuid_len : 16);
+    sp_write_u32(sec + 0u, sb->magic);
+    if (sb->pool_uuid) memcpy(sec + 4u, sb->pool_uuid, sb->pool_uuid_len < 16u ? sb->pool_uuid_len : 16u);
     if (sb->local_member_uuid)
-        memcpy(raw->local_member_uuid, sb->local_member_uuid,
-               sb->local_member_uuid_len < 16 ? sb->local_member_uuid_len : 16);
-    raw->member_index = sb->member_index;
-    raw->member_count = (uint32_t)sb->members_count;
-    raw->total_capacity_sectors = sb->total_capacity_sectors;
-    raw->chunk_size_sectors = sb->chunk_size_sectors;
-    raw->generation = sb->generation;
-    raw->state = sb->state;
+        memcpy(sec + 20u, sb->local_member_uuid,
+               sb->local_member_uuid_len < 16u ? sb->local_member_uuid_len : 16u);
+    sp_write_u32(sec + 36u, sb->member_index);
+    sp_write_u32(sec + 40u, (uint32_t)sb->members_count);
+    sp_write_u64(sec + 44u, sb->total_capacity_sectors);
+    sp_write_u32(sec + 52u, sb->chunk_size_sectors);
+    sp_write_u32(sec + 56u, sb->generation);
+    sp_write_u32(sec + 60u, sb->state);
 
     /* Serialize inline descriptors; remaining members spill to extended sectors */
     uint32_t inline_cap = storage_pool_primary_member_capacity();
     size_t inline_count = sb->members_count > inline_cap ? inline_cap : sb->members_count;
     for (size_t i = 0; i < inline_count; i++) {
-        storage_pool_disk_member_to_raw(&sb->members[i], &raw->members[i]);
+        storage_pool_disk_member_to_raw(&sb->members[i],
+                                        sec + STORAGE_POOL_RAW_SB_HDR_SIZE + i * STORAGE_POOL_RAW_MEMBER_SIZE);
     }
 
-    *(uint32_t *)(sec + 452) = sb->recovery_count;
+    sp_write_u32(sec + 452u, sb->recovery_count);
     if (sb->reserved && sb->reserved_len) {
-        size_t r = sb->reserved_len < 52 ? sb->reserved_len : 52;
-        memcpy(sec + 456, sb->reserved, r);
+        size_t r = sb->reserved_len < 52u ? sb->reserved_len : 52u;
+        memcpy(sec + 456u, sb->reserved, r);
     }
-    *(uint32_t *)(sec + 508) = sb->crc32;
+    sp_write_u32(sec + 508u, sb->crc32);
 }

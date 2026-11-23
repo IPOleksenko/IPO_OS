@@ -20,25 +20,30 @@ static const char *skip_line(const char *line) {
 void autorun_init(void) {
     serial_printf("[autorun] Starting autorun system\n");
     
+    ipo_fs_lock();
     struct ipo_inode stat;
     if (!ipo_fs_stat(AUTORUN_PATH, &stat)) {
+        ipo_fs_unlock();
         serial_printf("[autorun] /autorun not found, skipping\n");
         return;
     }
     
     if ((stat.mode & IPO_INODE_TYPE_DIR) != 0) {
+        ipo_fs_unlock();
         serial_printf("[autorun] /autorun is a directory, skipping\n");
         return;
     }
     
     char *autorun_buf = kmalloc(stat.size + 1);
     if (!autorun_buf) {
+        ipo_fs_unlock();
         serial_printf("[autorun] Memory allocation failed\n");
         return;
     }
     
     int fd = ipo_fs_open(AUTORUN_PATH);
     if (fd < 0) {
+        ipo_fs_unlock();
         serial_printf("[autorun] Failed to open /autorun\n");
         kfree(autorun_buf);
         return;
@@ -46,6 +51,7 @@ void autorun_init(void) {
     
     int bytes_read = ipo_fs_read(fd, autorun_buf, stat.size, 0);
     ipo_fs_close(fd);
+    ipo_fs_unlock();
     if (bytes_read < (int)stat.size) {
         serial_printf("[autorun] Failed to read /autorun (read %d of %d bytes)\n", bytes_read, stat.size);
         kfree(autorun_buf);
