@@ -35,23 +35,32 @@ static void early_key_set(uint32_t key, bool val) {
 
 static void key_state_ensure_capacity(uint32_t needed) {
     if (key_state && needed < key_state_cap) return;
-    uint32_t new_cap = (key_state_cap == 0) ? 256u : (key_state_cap * 2u);
-    while (new_cap <= needed) {
-        new_cap *= 2u;
+    if (needed == UINT32_MAX) return;
+    size_t req = (size_t)needed + 1u;
+    size_t new_cap = (key_state_cap == 0u) ? 256u : (size_t)key_state_cap;
+    while (new_cap < req) {
+        size_t doubled = 0u;
+        if (!ipo_size_mul_ok(new_cap, 2u, &doubled) || doubled <= new_cap || doubled > (size_t)UINT32_MAX) {
+            new_cap = req;
+            break;
+        }
+        new_cap = doubled;
     }
-    bool *new_arr = (bool *)kmalloc(new_cap * sizeof(bool));
+    size_t alloc_bytes = 0u;
+    if (!ipo_size_mul_ok(new_cap, sizeof(bool), &alloc_bytes)) return;
+    bool *new_arr = (bool *)kmalloc(alloc_bytes);
     if (!new_arr) return;
-    memset(new_arr, 0, new_cap * sizeof(bool));
-    if (key_state && key_state_cap > 0) {
-        memcpy(new_arr, key_state, key_state_cap * sizeof(bool));
+    memset(new_arr, 0, alloc_bytes);
+    if (key_state && key_state_cap > 0u) {
+        memcpy(new_arr, key_state, (size_t)key_state_cap * sizeof(bool));
         kfree(key_state);
     } else {
-        for (uint32_t k = 0; k < 256u && k < new_cap; k++) {
+        for (uint32_t k = 0u; k < 256u && (size_t)k < new_cap; k++) {
             new_arr[k] = early_key_get(k);
         }
     }
     key_state = new_arr;
-    key_state_cap = new_cap;
+    key_state_cap = (uint32_t)new_cap;
 }
 
 bool keyboard_is_key_pressed(uint32_t key) {
@@ -238,7 +247,11 @@ void update_hot_key_state(uint8_t scancode) {
     shift_mode = keyboard_is_shift_pressed();
 
 check_layout_hotkey:
-    /* Hotkey: Ctrl+Shift or Alt+Shift cycles between enabled layouts */
+    /* Hotkey: Ctrl+Shift or Alt+Shift cycles between enabled layouts unless overridden by active app */
+    if (process_hotkey_os_suppressed(IPO_HOTKEY_MODE_DISABLE_OS | IPO_HOTKEY_MODE_OVERRIDE_APP)) {
+        layout_switch_triggered = false;
+        return;
+    }
     if ((keyboard_is_alt_pressed() && keyboard_is_shift_pressed()) ||
         (keyboard_is_ctrl_pressed() && keyboard_is_shift_pressed())) {
         if (!layout_switch_triggered) {

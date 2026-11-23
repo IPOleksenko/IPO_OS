@@ -28,6 +28,7 @@
 #include <memory/memory_map.h>
 #include <driver/pci.h>
 #include <driver/storage/block_dev.h>
+#include <storage/storage_pool.h>
 #include <driver/storage/partition.h>
 #include <storage/storage_pool.h>
 #include <kernel/kmod.h>
@@ -84,9 +85,6 @@ static char *pending_terminal_input = NULL;
 static bool pending_terminal_auto_exec = false;
 static char *current_input_snapshot = NULL;
 static size_t current_input_snapshot_cap = 0;
-static uint8_t last_terminal_scancode = 0;
-static uint32_t last_terminal_key_ms = 0;
-static uint32_t last_history_action_ms = 0;
 
 static char *terminal_cwd = NULL;
 
@@ -131,6 +129,7 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
     if (needed_lines <= 0 || (size_t)needed_lines > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
         return false;
     }
+    const size_t row_bytes = (size_t)VGA_WIDTH * sizeof(uint16_t);
     process_t *fg = active_separate_fg();
     if (fg) {
         uint16_t **bufp = top ? &fg->scroll_top_buffer : &fg->scroll_bottom_buffer;
@@ -152,7 +151,8 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
         if (new_cap > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
             new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
         }
-        size_t bytes = new_cap * (size_t)VGA_WIDTH * sizeof(uint16_t);
+        size_t bytes = 0u;
+        if (!ipo_size_mul_ok(new_cap, row_bytes, &bytes)) return false;
         uint16_t *new_buf = *bufp ? (uint16_t *)krealloc(*bufp, bytes)
                                   : (uint16_t *)kmalloc(bytes);
         if (!new_buf) return false;
@@ -177,7 +177,8 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
     if (new_cap > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
         new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
     }
-    size_t bytes = new_cap * (size_t)VGA_WIDTH * sizeof(uint16_t);
+    size_t bytes = 0u;
+    if (!ipo_size_mul_ok(new_cap, row_bytes, &bytes)) return false;
     uint16_t *new_buf = *bufp ? (uint16_t *)krealloc(*bufp, bytes)
                               : (uint16_t *)kmalloc(bytes);
     if (!new_buf) return false;
@@ -846,7 +847,11 @@ int terminal_set_cwd(const char *path) {
     if (!target) return -1;
     uint64_t ino;
     struct ipo_inode st;
-    if (path_resolve(target, &ino) < 0 || !ipo_fs_stat(target, &st) || (st.mode & IPO_INODE_TYPE_DIR) == 0) {
+    ipo_fs_lock();
+    bool ok = (path_resolve(target, &ino) >= 0 && ipo_fs_stat(target, &st) &&
+               (st.mode & IPO_INODE_TYPE_DIR) != 0);
+    ipo_fs_unlock();
+    if (!ok) {
         kfree(target);
         return -1;
     }
@@ -861,16 +866,20 @@ char* resolve_command_path(const char *cmd) {
     struct ipo_inode stat;
     bool explicit_path = cmd[0] == '/' || cmd[0] == '.' || fs_path_find_last_sep(cmd) != NULL;
     char *candidate = fs_make_absolute_path(cmd, NULL);
+    ipo_fs_lock();
     if (explicit_path) {
         if (candidate && ipo_fs_stat(candidate, &stat) &&
             (stat.mode & IPO_INODE_TYPE_DIR) == 0) {
+            ipo_fs_unlock();
             return candidate;
         }
+        ipo_fs_unlock();
         if (candidate) kfree(candidate);
         return NULL;
     }
     if (candidate && ipo_fs_stat(candidate, &stat) &&
         (stat.mode & IPO_INODE_TYPE_DIR) == 0) {
+        ipo_fs_unlock();
         return candidate;
     }
     if (candidate) kfree(candidate);
@@ -878,8 +887,18 @@ char* resolve_command_path(const char *cmd) {
     candidate = fs_make_absolute_path(cmd, "/applications");
     if (candidate && ipo_fs_stat(candidate, &stat) &&
         (stat.mode & IPO_INODE_TYPE_DIR) == 0) {
+        ipo_fs_unlock();
         return candidate;
     }
+    if (candidate) kfree(candidate);
+
+    candidate = fs_make_absolute_path(cmd, "/drivers");
+    if (candidate && ipo_fs_stat(candidate, &stat) &&
+        (stat.mode & IPO_INODE_TYPE_DIR) == 0) {
+        ipo_fs_unlock();
+        return candidate;
+    }
+    ipo_fs_unlock();
     if (candidate) kfree(candidate);
     return NULL;
 }
@@ -899,7 +918,6 @@ bool terminal_is_builtin(const char *name) {
         "cp",
         "mv",
         "stat",
-        "echo",
         "reboot",
         "shutdown",
         "reinstall_fs",
@@ -916,9 +934,11 @@ bool terminal_is_builtin(const char *name) {
         "return",
         "rtc",
         "hardware",
+        "cpuinfo",
         "startwm",
         "stopwm",
         "resolution",
+        "cursor",
         NULL
     };
     for (int i = 0; builtins[i] != NULL; i++) {
@@ -973,21 +993,23 @@ static void builtin_help(void) {
     printf("        Switch workspaces: Ctrl + Page Up / Ctrl + Page Down; exit: Ctrl + C.\n");
     printf("\n");
     printf("  [Graphics & Display]\n");
-    printf("    startwm [app [args...]]\n");
-    printf("      - Start the WM session and optionally launch an application inside it.\n");
-    printf("        The [Close] button closes the displayed workspace or stops the session.\n");
+    printf("    startwm\n");
+    printf("      - Start the WM session.\n");
     printf("    stopwm\n");
-    printf("      - Stop the WM compositor, destroy all windows, return to text mode.\n");
-    printf("    resolution <show | default | width height>\n");
-    printf("      - Use 'show' to display the selected graphics output size.\n");
-    printf("        Use 'default' for terminal size, or width and height in pixels to select a mode.\n");
-    printf("        width height - Horizontal and vertical resolution in pixels.\n");
-    printf("        The request is sent to the video device without checking its supported modes.\n");
-    printf("        BGA registers encode dimensions from 0 to 65535; rejected modes are not restored.\n");
-    printf("\n");
+    printf("      - Stop the WM session.\n");
+    printf("    resolution <show | default | set <width> <height>>\n");
+    printf("      - Use 'show' to display the current graphics output resolution.\n");
+    printf("        Use 'default' to restore the default resolution, or\n");
+    printf("        'set <width> <height>' to choose a resolution in pixels.\n");
+    printf("        width, height - Horizontal and vertical resolution in pixels (>= 1).\n");
+    printf("    cursor <show | default | set <width> <height>>\n");
+    printf("      - Use 'show' to display the current WM mouse cursor size.\n");
+    printf("        Use 'default' to restore the automatic size (11 x 16), or\n");
+    printf("        'set <width> <height>' to specify a size in pixels.\n");
+    printf("        width, height - Horizontal and vertical cursor size in pixels (>= 1).\n");
     printf("  [Drivers & Kernel Modules]\n");
-    printf("    drivers [list | info <id/name> | load <path> | unload <id/name> | status]\n");
-    printf("      - Manage kernel drivers and dynamic runtime modules (KMOD).\n");
+    printf("    drivers [list | info <id/name> | unload <id/name> | status]\n");
+    printf("      - Manage loaded kernel drivers (run a driver binary as an app to load/register it).\n");
     printf("    kernel_symbols [filter]\n");
     printf("      - Inspect generated kernel symbol names and addresses.\n");
     printf("\n");
@@ -1005,9 +1027,12 @@ static void builtin_help(void) {
     printf("          refresh            : Re-enumerate hardware buses (SMP, E820, PCI, ATA, ACPI) and rebuild registry.\n");
     printf("          info <id>          : Detailed hardware resource report for device <id> from 'hardware list'.\n");
     printf("          status             : System hardware health and device count breakdown by state and type.\n");
+    printf("    cpuinfo\n");
+    printf("      - Display detailed CPU vendor, brand, cache, and instruction feature flags.\n");
     printf("    storage [list | status | usage | check | create [uuid] [dev] | add <dev> | recover | save]\n");
     printf("      - Manage multi-disk storage pool, block devices, partitions, superblocks, and WAL journal:\n");
-    printf("          list (default)     : Show storage pool configuration, member disks, transaction journal statistics, physical block devices, and partition tables.\n");    printf("          status             : Show unified storage pool state, superblock LBAs, WAL journal, and members.\n");
+    printf("          list (default)     : Show storage pool configuration, member disks, transaction journal statistics, physical block devices, and partition tables.\n");
+    printf("          status             : Show unified storage pool state, superblock LBAs, WAL journal, and members.\n");
     printf("          usage              : Show volume space usage, active filesystem stats, and member drive breakdown.\n");
     printf("          check              : Verify sector 0, primary/backup superblock CRCs, partitions, and WAL journal.\n");
     printf("          create [uuid] [dev]: Create a persistent storage pool with optional UUID on target block device.\n");
@@ -1087,8 +1112,8 @@ static void builtin_help(void) {
     printf("   - Home / End             : Move cursor to beginning / end of line.\n");
     printf("\n");
     printf("5. WINDOW MANAGER SHORTCUTS & CONTROLS\n");
-    printf("   - Tab                    : Switch focus to next window.\n");
-    printf("   - Shift + Tab            : Switch focus to previous window.\n");
+    printf("   - Ctrl + Tab             : Switch focus to next window.\n");
+    printf("   - Ctrl + Shift + Tab     : Switch focus to previous window.\n");
     printf("   - F11                    : Toggle fullscreen on focused window.\n");
     printf("   - Ctrl + Arrow Keys      : Move focused window.\n");
     printf("   - Ctrl + Page Up         : Switch to previous multitasking workspace.\n");
@@ -1097,14 +1122,19 @@ static void builtin_help(void) {
     printf("   - Ctrl + Left/Right Shift: Cycle keyboard layout backwards / forwards.\n");
     printf("   - Alt + Left/Right Shift : Cycle keyboard layout backwards / forwards.\n");
     printf("   - Window Controls:\n");
-    printf("        [+]                 : Expands the window to fill the entire screen without borders or taskbar.\n");
-    printf("        [_]                 : Hides the window while keeping its icon on the taskbar.\n");
-    printf("        [^]                 : Expands the window to fill the entire desktop.\n");
-    printf("        [v]                 : Returns the window to its previous size and position before maximizing.\n");
-    printf("        [X]                 : Completely closes the window and removes its icon from the taskbar.\n");    printf("   - Window Titlebar Drag   : Move window.\n");
-    printf("   - Window Border Drag     : Resize window.\n");
-    printf("   - Taskbar [Close]        : Close focused window/workspace or exit WM.\n");
-    printf("   - Taskbar Tabs           : Click to select or restore a window; [x] or right-click to close.\n");    printf("   - Taskbar Language Box   : Left click: next layout; right click: previous layout.\n");
+    printf("        [+]                 : Toggle fullscreen mode without borders or taskbar.\n");
+    printf("        [_]                 : Minimize the window while keeping its tab on the taskbar.\n");
+    printf("        [^]                 : Maximize the window to fill the desktop work area.\n");
+    printf("        [v]                 : Restore a maximized window to its previous size and position.\n");
+    printf("        [X]                 : Close the window and remove its tab from the taskbar.\n");
+    printf("   - Titlebar Double-Click  : Maximize the window to fill the desktop work area, or restore its previous size.\n");
+    printf("   - Titlebar Drag          : Move window (automatically restores if maximized).\n");
+    printf("   - Window Border Drag     : Resize window using its outer edges or corners.\n");
+    printf("   - Window Click           : Focus and raise an unfocused window.\n");
+    printf("   - Taskbar Tabs           : Click to focus or restore a window; click [x] or right-click to close.\n");
+    printf("   - Taskbar < / >          : Scroll taskbar tabs left / right.\n");
+    printf("   - Taskbar [Close]        : Close focused workspace or exit window manager mode.\n");
+    printf("   - Taskbar Language Box   : Left-click: next layout; right-click: previous layout.\n");
     printf("\n");
     printf("6. SYSTEM STATUS & LANGUAGE BAR\n");
     printf("  [Top Language Bar Operation]\n");
@@ -1178,54 +1208,114 @@ static bool parse_resolution_dimension(const char *text, int *out_value,
     return true;
 }
 
+static const char *normalize_positive_decimal(const char *text, bool *out_zero) {
+    if (out_zero) *out_zero = false;
+    if (!text || !*text) return NULL;
+    for (const char *p = text; *p; p++) {
+        if (*p < '0' || *p > '9') return NULL;
+    }
+    while (*text == '0' && text[1] != '\0') text++;
+    if (*text == '0') {
+        if (out_zero) *out_zero = true;
+        return NULL;
+    }
+    return text;
+}
+
 static void builtin_resolution(int argc, char **argv) {
     int width;
     int height;
-    bool width_out_of_range = false;
-    bool height_out_of_range = false;
+    const char *vw_str = NULL;
+    const char *vh_str = NULL;
     if (argc == 1) {
-        printf("resolution: missing argument; use 'show', 'default', or 'width height'\n");
+        printf("resolution: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
         return;
     }
 
     if (argc == 2 && strcmp(argv[1], "show") == 0) {
-        vga_gfx_get_resolution(&width, &height);
-        printf("Selected graphics output: %d x %d\n", width, height);
+        vga_gfx_get_resolution_str(&vw_str, &vh_str);
+        printf("Selected graphics output: %s x %s\n", vw_str, vh_str);
         return;
     } else if (argc == 2 && strcmp(argv[1], "default") == 0) {
-        width = vga_gfx_get_init_width();
-        height = vga_gfx_get_init_height();
-    } else if (argc == 3) {
-        bool width_valid = parse_resolution_dimension(
-            argv[1], &width, &width_out_of_range);
-        bool height_valid = parse_resolution_dimension(
-            argv[2], &height, &height_out_of_range);
-        if (!width_valid || !height_valid) {
-            if (width_out_of_range || height_out_of_range) {
-                printf("resolution: dimension exceeds the supported numeric range (0..2147483647)\n");
+        vga_gfx_reset_default_resolution();
+        vga_gfx_get_resolution(&width, &height);
+        printf("Graphics output reset to terminal size: %d x %d\n", width, height);
+        return;
+    } else if (argc == 2 && strcmp(argv[1], "set") == 0) {
+        printf("resolution: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
+        return;
+    } else if (argc == 4 && strcmp(argv[1], "set") == 0) {
+        bool wz = false, hz = false;
+        vw_str = normalize_positive_decimal(argv[2], &wz);
+        vh_str = normalize_positive_decimal(argv[3], &hz);
+        if (!vw_str || !vh_str) {
+            if (wz || hz) {
+                printf("resolution: width and height must be positive integers (>= 1)\n");
             } else {
-                printf("Usage: resolution <show | default | width height>\n");
+                printf("Usage: resolution <show | default | set <width> <height>>\n");
             }
             return;
         }
     } else {
-        printf("Usage: resolution <show | default | width height>\n");
+        printf("Usage: resolution <show | default | set <width> <height>>\n");
         return;
     }
 
-    if (!vga_gfx_set_resolution(width, height)) {
+    if (!vga_gfx_set_resolution_str(vw_str, vh_str)) {
         int active_width;
         int active_height;
         vga_gfx_get_resolution(&active_width, &active_height);
-        printf("resolution: device did not apply %d x %d; active output is %d x %d\n",
-               width, height, active_width, active_height);
+        printf("resolution: device did not apply %s x %s; active output is %d x %d\n",
+               vw_str, vh_str, active_width, active_height);
         return;
     }
-    if (argc == 2) {
-        printf("Graphics output reset to terminal size: %d x %d\n", width, height);
-    } else {
-        printf("Selected graphics output: %d x %d\n", width, height);
+    vga_gfx_get_resolution_str(&vw_str, &vh_str);
+    printf("Selected graphics output: %s x %s\n", vw_str, vh_str);
+}
+
+static void builtin_cursor(int argc, char **argv) {
+    const char *w_str = NULL, *h_str = NULL;
+    if (argc == 1) {
+        printf("cursor: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
+        return;
     }
+    if (argc == 2 && strcmp(argv[1], "show") == 0) {
+        wm_get_cursor_scale_str(&w_str, &h_str);
+        printf("Selected cursor size: %s x %s\n", w_str, h_str);
+        return;
+    }
+    if (argc == 2 && strcmp(argv[1], "default") == 0) {
+        wm_set_cursor_scale(11, 16);
+        wm_get_cursor_scale_str(&w_str, &h_str);
+        printf("Cursor size reset to default: %s x %s\n", w_str, h_str);
+        return;
+    }
+    if (argc == 2 && strcmp(argv[1], "set") == 0) {
+        printf("cursor: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
+        return;
+    }
+    if (argc == 4 && strcmp(argv[1], "set") == 0) {
+        bool wz = false, hz = false;
+        const char *nw = normalize_positive_decimal(argv[2], &wz);
+        const char *nh = normalize_positive_decimal(argv[3], &hz);
+        if (!nw || !nh) {
+            if (wz || hz) {
+                printf("cursor: width and height must be positive integers (>= 1)\n");
+            } else {
+                printf("Usage: cursor <show | default | set <width> <height>>\n");
+            }
+            return;
+        }
+        if (!wm_set_cursor_scale_str(nw, nh)) {
+            wm_get_cursor_scale_str(&w_str, &h_str);
+            printf("cursor: failed to apply %s x %s (active: %s x %s)\n", nw, nh, w_str, h_str);
+            return;
+        }
+        wm_get_cursor_scale_str(&w_str, &h_str);
+        printf("Selected cursor size: %s x %s\n", w_str, h_str);
+        return;
+    }
+    printf("Usage: cursor <show | default | set <width> <height>>\n");
 }
 
 static void builtin_cd(int argc, char **argv) {
@@ -1257,7 +1347,10 @@ static void builtin_cd(int argc, char **argv) {
         return;
     }
     struct ipo_inode stat;
-    if (!ipo_fs_stat(target, &stat)) {
+    ipo_fs_lock();
+    bool ok = ipo_fs_stat(target, &stat);
+    ipo_fs_unlock();
+    if (!ok) {
         printf("cd: %s: No such directory\n", path_arg);
         if (combined_arg) kfree(combined_arg);
         kfree(target);
@@ -1283,20 +1376,24 @@ static void builtin_ls(int argc, char **argv) {
     }
     if (!target) { printf("ls: out of memory\n"); return; }
 
+    ipo_fs_lock();
     uint64_t ino;
     if (path_resolve(target, &ino) < 0) {
+        ipo_fs_unlock();
         printf("ls: cannot access '%s': No such file or directory\n", target);
         kfree(target);
         return;
     }
     struct ipo_inode din;
     if (!read_inode(ino, &din)) {
+        ipo_fs_unlock();
         printf("ls: cannot read inode for '%s'\n", target);
         kfree(target);
         return;
     }
     if ((din.mode & IPO_INODE_TYPE_DIR) == 0) {
-        printf("  [FILE] %s  (%u B)\n", target, din.size);
+        ipo_fs_unlock();
+        printf("  [FILE] %s  (%llu B)\n", target, (unsigned long long)din.size);
         kfree(target);
         return;
     }
@@ -1314,14 +1411,14 @@ static void builtin_ls(int argc, char **argv) {
                 if (inode_read_bytes(&din, name, hdr.name_len, offset + sizeof(hdr)) == (int)hdr.name_len) {
                     name[hdr.name_len] = '\0';
                     struct ipo_inode ein;
-                    uint32_t fsize = 0;
+                    uint64_t fsize = 0;
                     if (read_inode(entry_ino, &ein)) {
-                        fsize = (uint32_t)ein.size;
+                        fsize = ein.size;
                     }
                     if (hdr.type == IPO_INODE_TYPE_DIR) {
                         printf("  [DIR]  %s/\n", name);
                     } else {
-                        printf("  [FILE] %s  (%u B)\n", name, fsize);
+                        printf("  [FILE] %s  (%llu B)\n", name, (unsigned long long)fsize);
                     }
                 }
                 kfree(name);
@@ -1329,6 +1426,7 @@ static void builtin_ls(int argc, char **argv) {
         }
         offset += hdr.rec_len;
     }
+    ipo_fs_unlock();
 }
 
 static void builtin_cat(int argc, char **argv) {
@@ -1340,13 +1438,16 @@ static void builtin_cat(int argc, char **argv) {
         char *target = fs_make_absolute_path(argv[a], NULL);
         if (!target) continue;
 
+        ipo_fs_lock();
         struct ipo_inode stat;
         if (!ipo_fs_stat(target, &stat)) {
+            ipo_fs_unlock();
             printf("cat: %s: No such file or directory\n", argv[a]);
             kfree(target);
             continue;
         }
         if ((stat.mode & IPO_INODE_TYPE_DIR) != 0) {
+            ipo_fs_unlock();
             printf("cat: %s: Is a directory\n", argv[a]);
             kfree(target);
             continue;
@@ -1354,6 +1455,7 @@ static void builtin_cat(int argc, char **argv) {
 
         int fd = ipo_fs_open(target);
         if (fd < 0) {
+            ipo_fs_unlock();
             printf("cat: %s: Failed to open\n", argv[a]);
             kfree(target);
             continue;
@@ -1363,26 +1465,28 @@ static void builtin_cat(int argc, char **argv) {
         char *chunk = (char *)kmalloc(chunk_cap + 1);
         if (!chunk) {
             ipo_fs_close(fd);
+            ipo_fs_unlock();
             kfree(target);
             continue;
         }
 
-        uint32_t offset = 0;
+        uint64_t offset = 0;
         while (offset < stat.size) {
             uint32_t to_read = (uint32_t)chunk_cap;
-            if (offset + to_read > stat.size) {
-                to_read = stat.size - offset;
+            if ((uint64_t)to_read > stat.size - offset) {
+                to_read = (uint32_t)(stat.size - offset);
             }
-            int read_bytes = ipo_fs_read(fd, chunk, to_read, offset);
+            int read_bytes = ipo_fs_read64(fd, chunk, to_read, offset);
             if (read_bytes <= 0) break;
             chunk[read_bytes] = '\0';
             for (int i = 0; i < read_bytes; i++) {
                 putchar(chunk[i]);
             }
-            offset += (uint32_t)read_bytes;
+            offset += (uint64_t)read_bytes;
         }
         kfree(chunk);
         ipo_fs_close(fd);
+        ipo_fs_unlock();
         kfree(target);
     }
 }
@@ -1396,13 +1500,16 @@ static void builtin_touch(int argc, char **argv) {
         char *target = fs_make_absolute_path(argv[a], NULL);
         if (!target) continue;
 
+        ipo_fs_lock();
         struct ipo_inode stat;
         if (ipo_fs_stat(target, &stat)) {
+            ipo_fs_unlock();
             kfree(target);
             continue;
         }
 
-        int ino = ipo_fs_create(target, IPO_INODE_TYPE_FILE);
+        int64_t ino = ipo_fs_create(target, IPO_INODE_TYPE_FILE);
+        ipo_fs_unlock();
         if (ino < 0) {
             printf("touch: cannot create '%s'\n", argv[a]);
         }
@@ -1419,7 +1526,9 @@ static void builtin_mkdir(int argc, char **argv) {
         char *target = fs_make_absolute_path(argv[a], NULL);
         if (!target) continue;
 
-        int ino = ipo_fs_create(target, IPO_INODE_TYPE_DIR);
+        ipo_fs_lock();
+        int64_t ino = ipo_fs_create(target, IPO_INODE_TYPE_DIR);
+        ipo_fs_unlock();
         if (ino < 0) {
             printf("mkdir: cannot create directory '%s'\n", argv[a]);
         }
@@ -1436,14 +1545,18 @@ static void builtin_rm(int argc, char **argv) {
         char *target = fs_make_absolute_path(argv[a], NULL);
         if (!target) continue;
 
+        ipo_fs_lock();
         struct ipo_inode stat;
         if (!ipo_fs_stat(target, &stat)) {
+            ipo_fs_unlock();
             printf("rm: cannot remove '%s': No such file or directory\n", argv[a]);
             kfree(target);
             continue;
         }
 
-        if (!ipo_fs_delete(target)) {
+        bool deleted = ipo_fs_delete(target);
+        ipo_fs_unlock();
+        if (!deleted) {
             printf("rm: cannot remove '%s': Protected or non-empty directory\n", argv[a]);
         }
         kfree(target);
@@ -1463,14 +1576,17 @@ static void builtin_cp(int argc, char **argv) {
         return;
     }
 
+    ipo_fs_lock();
     struct ipo_inode src_stat;
     if (!ipo_fs_stat(src, &src_stat)) {
+        ipo_fs_unlock();
         printf("cp: cannot stat '%s': No such file\n", argv[1]);
         kfree(src);
         kfree(dst);
         return;
     }
     if ((src_stat.mode & IPO_INODE_TYPE_DIR) != 0) {
+        ipo_fs_unlock();
         printf("cp: copying directories is not supported\n");
         kfree(src);
         kfree(dst);
@@ -1490,6 +1606,7 @@ static void builtin_cp(int argc, char **argv) {
 
     int src_fd = ipo_fs_open(src);
     if (src_fd < 0) {
+        ipo_fs_unlock();
         printf("cp: cannot open source '%s'\n", argv[1]);
         kfree(src);
         kfree(dst);
@@ -1498,18 +1615,20 @@ static void builtin_cp(int argc, char **argv) {
 
     if (ipo_fs_stat(dst, &dst_stat)) {
         if (!ipo_fs_delete(dst)) {
-            printf("cp: cannot overwrite destination '%s'\n", argv[2]);
             ipo_fs_close(src_fd);
+            ipo_fs_unlock();
+            printf("cp: cannot overwrite destination '%s'\n", argv[2]);
             kfree(src);
             kfree(dst);
             return;
         }
     }
 
-    int dst_ino = ipo_fs_create(dst, IPO_INODE_TYPE_FILE);
+    int64_t dst_ino = ipo_fs_create(dst, IPO_INODE_TYPE_FILE);
     if (dst_ino < 0) {
-        printf("cp: cannot create destination '%s'\n", argv[2]);
         ipo_fs_close(src_fd);
+        ipo_fs_unlock();
+        printf("cp: cannot create destination '%s'\n", argv[2]);
         kfree(src);
         kfree(dst);
         return;
@@ -1517,8 +1636,9 @@ static void builtin_cp(int argc, char **argv) {
 
     int dst_fd = ipo_fs_open(dst);
     if (dst_fd < 0) {
-        printf("cp: cannot open destination '%s'\n", argv[2]);
         ipo_fs_close(src_fd);
+        ipo_fs_unlock();
+        printf("cp: cannot open destination '%s'\n", argv[2]);
         kfree(src);
         kfree(dst);
         return;
@@ -1529,28 +1649,30 @@ static void builtin_cp(int argc, char **argv) {
     if (!chunk) {
         ipo_fs_close(src_fd);
         ipo_fs_close(dst_fd);
+        ipo_fs_unlock();
         kfree(src);
         kfree(dst);
         return;
     }
 
-    uint32_t offset = 0;
+    uint64_t offset = 0;
     while (offset < src_stat.size) {
         uint32_t to_copy = (uint32_t)chunk_cap;
-        if (offset + to_copy > src_stat.size) to_copy = src_stat.size - offset;
-        int rb = ipo_fs_read(src_fd, chunk, to_copy, offset);
+        if ((uint64_t)to_copy > src_stat.size - offset) to_copy = (uint32_t)(src_stat.size - offset);
+        int rb = ipo_fs_read64(src_fd, chunk, to_copy, offset);
         if (rb <= 0) break;
-        int wb = ipo_fs_write(dst_fd, chunk, rb, offset);
+        int wb = ipo_fs_write64(dst_fd, chunk, (uint32_t)rb, offset);
         if (wb != rb) {
             printf("cp: error writing destination '%s'\n", argv[2]);
             break;
         }
-        offset += (uint32_t)rb;
+        offset += (uint64_t)rb;
     }
 
     kfree(chunk);
     ipo_fs_close(src_fd);
     ipo_fs_close(dst_fd);
+    ipo_fs_unlock();
     kfree(src);
     kfree(dst);
 }
@@ -1568,6 +1690,7 @@ static void builtin_mv(int argc, char **argv) {
         return;
     }
 
+    ipo_fs_lock();
     struct ipo_inode dst_stat;
     if (ipo_fs_stat(dst, &dst_stat) && (dst_stat.mode & IPO_INODE_TYPE_DIR) != 0) {
         const char *slash = fs_path_find_last_sep(src);
@@ -1579,7 +1702,9 @@ static void builtin_mv(int argc, char **argv) {
         }
     }
 
-    if (!ipo_fs_rename(src, dst)) {
+    bool ok = ipo_fs_rename(src, dst);
+    ipo_fs_unlock();
+    if (!ok) {
         printf("mv: failed to move '%s' to '%s'\n", argv[1], argv[2]);
     }
 
@@ -1596,8 +1721,10 @@ static void builtin_stat(int argc, char **argv) {
         char *target = fs_make_absolute_path(argv[a], NULL);
         if (!target) continue;
 
+        ipo_fs_lock();
         uint64_t inode_num = 0;
         if (path_resolve(target, &inode_num) < 0) {
+            ipo_fs_unlock();
             printf("stat: cannot resolve '%s'\n", argv[a]);
             kfree(target);
             continue;
@@ -1605,15 +1732,17 @@ static void builtin_stat(int argc, char **argv) {
 
         struct ipo_inode st;
         if (!read_inode(inode_num, &st)) {
+            ipo_fs_unlock();
             printf("stat: cannot read inode %llu\n", inode_num);
             kfree(target);
             continue;
         }
+        ipo_fs_unlock();
 
         printf("  Path:      %s\n", target);
         printf("  Inode:     %llu\n", inode_num);
         printf("  Protected: %s\n", (st.mode & IPO_INODE_FLAG_PROTECTED) ? "Yes" : "No");
-        printf("  Size:      %u bytes\n", (uint32_t)st.size);
+        printf("  Size:      %llu bytes\n", (unsigned long long)st.size);
         printf("  Links:     %u\n", st.links_count);
         kfree(target);
     }
@@ -1669,6 +1798,7 @@ static void builtin_reinstall_fs(void) {
     printf("[1/4] Terminating all processes...\n");
     process_kill_all();
 
+    ipo_fs_lock();
     printf("[2/4] Resetting filesystem state...\n");
     ipo_fs_reset_state();
 
@@ -1677,10 +1807,12 @@ static void builtin_reinstall_fs(void) {
 
     printf("[4/4] Formatting & mounting fresh filesystem...\n");
     if (!ipo_fs_install()) {
+        ipo_fs_unlock();
         printf("reinstall_fs: installation FAILED\n");
         printf("WARNING: Filesystem is unmounted. Reboot recommended.\n");
         return;
     }
+    ipo_fs_unlock();
 
     terminal_cwd_set("/");
 
@@ -1741,7 +1873,9 @@ static void fs_count_inodes(uint32_t *out_used, uint32_t *out_total) {
 }
 
 static void builtin_df(void) {
+    ipo_fs_lock();
     if (!fs_mounted) {
+        ipo_fs_unlock();
         printf("df: no filesystem mounted\n");
         return;
     }
@@ -1760,11 +1894,16 @@ static void builtin_df(void) {
     uint32_t total_kb = (blk_total * bs) / 1024;
     uint32_t used_pct = blk_total ? (blk_used * 100u) / blk_total : 0;
 
-    uint64_t pool_cap = ata_get_pool_capacity();
-    uint32_t dev_cnt = ata_get_device_count();
+    uint64_t pool_cap = storage_pool_get_capacity();
+    if (pool_cap == 0) pool_cap = ata_get_pool_capacity();
+    uint32_t dev_cnt = 0;
+    for (block_device_t *d = block_dev_get_list(); d; d = d->next) dev_cnt++;
+    if (dev_cnt == 0) dev_cnt = ata_get_device_count();
+    uint64_t dyn_ino_cnt = sb.dynamic_inodes_count;
+    ipo_fs_unlock();
 
-    printf("Storage Pool : %u physical ATA drive(s), %u sectors pool capacity\n",
-           dev_cnt, (uint32_t)pool_cap);
+    printf("Storage Pool : %u block drive(s), %llu sectors pool capacity\n",
+           dev_cnt, (unsigned long long)pool_cap);
     printf("Block size   : %u bytes\n", bs);
     printf("Blocks       : %u total, %u used, %u free\n",
            blk_total, blk_used, blk_free);
@@ -1774,7 +1913,7 @@ static void builtin_df(void) {
            total_ino, used_ino, free_ino);
     if (dyn_chunks > 0) {
         printf("  (Dynamic: %llu chunks, %llu inodes)\n",
-               dyn_chunks, sb.dynamic_inodes_count);
+               dyn_chunks, dyn_ino_cnt);
     } else {
         printf("\n");
     }
@@ -2180,10 +2319,6 @@ void terminal_initialize(void) {
     if (current_input_snapshot != NULL) {
         memset(current_input_snapshot, 0, current_input_snapshot_cap);
     }
-
-    last_terminal_scancode = 0;
-    last_terminal_key_ms = 0;
-    last_history_action_ms = 0;
 
     if (pending_terminal_input != NULL) {
         kfree(pending_terminal_input);
@@ -2916,22 +3051,6 @@ static void builtin_drivers(int argc, char **argv) {
         return;
     }
 
-    if (strcmp(argv[1], "load") == 0) {
-        if (argc < 3) {
-            printf("Usage: drivers load <path/to/driver.kmd>\n");
-            return;
-        }
-        kmod_t *mod = NULL;
-        int res = kmod_load_file(argv[2], &mod);
-        if (res == 0 && mod) {
-            printf("drivers: Successfully loaded module '%s' (ID %u, %u bytes @ %p).\n",
-                   mod->name, mod->id, (uint32_t)mod->image_size, mod->image_base);
-        } else {
-            printf("drivers: Failed to load module from '%s' (error code %d).\n", argv[2], res);
-        }
-        return;
-    }
-
     if (strcmp(argv[1], "unload") == 0) {
         if (argc < 3) {
             printf("Usage: drivers unload <id|name>\n");
@@ -2951,7 +3070,7 @@ static void builtin_drivers(int argc, char **argv) {
     }
 
     printf("drivers: unknown subcommand '%s'.\n", argv[1]);
-    printf("Usage: drivers [list | info <id/name> | load <path> | unload <id/name> | status]\n");
+    printf("Usage: drivers [list | info <id/name> | unload <id/name> | status]\n");
 }
 
 int try_execute_command(const char *cmdline) {
@@ -3061,24 +3180,16 @@ int try_execute_command(const char *cmdline) {
         process_set_last_exit_code(res);
         return 1000;
     } else if (strcmp(name, "startwm") == 0) {
-        if (!wm_session_active()) {
-            wm_session_start();
-        }
-        if (argc >= 2) {
-            char *sub_path = resolve_command_path(argv[1]);
-            if (sub_path) {
-                process_exec(sub_path, argc - 1, argv + 1);
-                kfree(sub_path);
-            } else {
-                printf("startwm: '%s' not found\n", argv[1]);
-            }
-        }
+        wm_session_start();
         builtin_handled = 1;
     } else if (strcmp(name, "stopwm") == 0) {
         wm_session_stop();
         builtin_handled = 1;
     } else if (strcmp(name, "resolution") == 0) {
         builtin_resolution(argc, argv);
+        builtin_handled = 1;
+    } else if (strcmp(name, "cursor") == 0) {
+        builtin_cursor(argc, argv);
         builtin_handled = 1;
     } else if (driver_dispatch_command(name, argc, argv) == 0) {
         builtin_handled = 1;
@@ -3211,6 +3322,260 @@ void terminal_poll_serial_commands(void) {
     serial_polling = false;
 }
 
+static void terminal_handle_scancode(uint8_t scancode) {
+    if (scancode == 0x00) {
+        return;
+    }
+
+    update_hot_key_state(scancode);
+
+    bool is_break_code = (scancode & 0x80) != 0;
+
+    if (driver_dispatch_key(scancode, is_break_code)) {
+        return;
+    }
+
+    /* Ctrl+C clears current input line */
+    if (!is_break_code && keyboard_is_ctrl_pressed() && scancode == 0x2E) {
+        sound_stop();
+        system_clear_interrupt();
+        terminal_return_to_present();
+        printf("^C\n");
+        input_len = 0;
+        cursor_pos = 0;
+        if (input_buf) input_buf[0] = '\0';
+        print_prompt();
+        return;
+    }
+
+    if (!is_break_code) {
+        if (scancode == SC_PAGE_UP) {
+            if (*active_top_count() > 0) {
+                terminal_scroll_up();
+            }
+            return;
+        }
+        if (scancode == SC_PAGE_DOWN) {
+            if (*active_bottom_count() > 0) {
+                terminal_scroll_down();
+            }
+            return;
+        }
+        if (scancode == SC_ARROW_UP) {
+            terminal_return_to_present();
+            if (cursor_pos >= VGA_WIDTH) {
+                cursor_pos -= VGA_WIDTH;
+                render_input_line(input_len);
+                return;
+            }
+            if (command_history_count > 0) {
+                if (command_history_index < 0) {
+                    size_t snapshot_len = input_buf ? strlen(input_buf) : 0u;
+                    if (current_input_snapshot == NULL || current_input_snapshot_cap < snapshot_len + 1u) {
+                        size_t new_cap = current_input_snapshot_cap ? current_input_snapshot_cap : 256u;
+                        while (new_cap < snapshot_len + 1u) {
+                            new_cap *= 2u;
+                        }
+                        char *new_snapshot = kmalloc(new_cap);
+                        if (new_snapshot == NULL) {
+                            return;
+                        }
+                        kfree(current_input_snapshot);
+                        current_input_snapshot = new_snapshot;
+                        current_input_snapshot_cap = new_cap;
+                    }
+                    if (input_buf != NULL) {
+                        strcpy(current_input_snapshot, input_buf);
+                    } else {
+                        current_input_snapshot[0] = '\0';
+                    }
+                    command_history_index = command_history_count - 1;
+                } else if (command_history_index > 0) {
+                    command_history_index--;
+                }
+
+                apply_history_position();
+            }
+            return;
+        }
+        if (scancode == SC_ARROW_DOWN) {
+            terminal_return_to_present();
+            if (cursor_pos + VGA_WIDTH <= input_len) {
+                cursor_pos += VGA_WIDTH;
+                render_input_line(input_len);
+                return;
+            }
+            if (command_history_index >= 0) {
+                if (command_history_index < command_history_count - 1) {
+                    command_history_index++;
+                    apply_history_position();
+                } else {
+                    command_history_index = -1;
+                    restore_snapshot_input();
+                    if (current_input_snapshot != NULL) {
+                        current_input_snapshot[0] = '\0';
+                    }
+                }
+            }
+            return;
+        }
+        if (scancode == SC_ARROW_LEFT) {
+            terminal_return_to_present();
+            if (cursor_pos > 0) {
+                size_t step = 1;
+                while (cursor_pos >= step + 1u &&
+                       ((unsigned char)input_buf[cursor_pos - step] & 0xC0) == 0x80) {
+                    step++;
+                }
+                cursor_pos -= step;
+                render_input_line(input_len);
+            }
+            return;
+        }
+        if (scancode == SC_ARROW_RIGHT) {
+            terminal_return_to_present();
+            if (cursor_pos < input_len) {
+                size_t step = 1;
+                while (cursor_pos + step < input_len &&
+                       ((unsigned char)input_buf[cursor_pos + step] & 0xC0) == 0x80) {
+                    step++;
+                }
+                cursor_pos += step;
+                render_input_line(input_len);
+            }
+            return;
+        }
+        if (scancode == SC_HOME) {
+            terminal_return_to_present();
+            cursor_pos = 0;
+            render_input_line(input_len);
+            return;
+        }
+        if (scancode == SC_END) {
+            terminal_return_to_present();
+            cursor_pos = input_len;
+            render_input_line(input_len);
+            return;
+        }
+        if (scancode == SC_DELETE) {
+            terminal_return_to_present();
+            if (cursor_pos < input_len) {
+                size_t del_bytes = 1;
+                while (cursor_pos + del_bytes < input_len &&
+                       ((unsigned char)input_buf[cursor_pos + del_bytes] & 0xC0) == 0x80) {
+                    del_bytes++;
+                }
+                size_t old_len = input_len;
+                memmove(&input_buf[cursor_pos], &input_buf[cursor_pos + del_bytes], input_len - (cursor_pos + del_bytes) + 1);
+                input_len -= del_bytes;
+                input_buf[input_len] = '\0';
+                render_input_line(old_len);
+            }
+            return;
+        }
+    }
+
+    if (!is_break_code) {
+        const char *out_str = keyboard_get_key_string(scancode);
+        if (out_str != NULL && out_str[0] != '\0') {
+            terminal_return_to_present();
+            
+            if (out_str[0] == '\n' || out_str[0] == '\r') {
+                terminal_suppress_external_hook = true;
+                size_t vis_end = terminal_visual_offset(input_len);
+                uint16_t cur_end = input_start_cursor + (uint16_t)vis_end;
+                if (cur_end >= VGA_WIDTH * VGA_HEIGHT) {
+                    cur_end = VGA_WIDTH * VGA_HEIGHT - 1;
+                }
+                vga_set_cursor(cur_end);
+                vga_hide_cursor();
+                putchar('\n');
+
+                if (input_buf != NULL) {
+                    input_buf[input_len] = '\0';
+                }
+
+                if (input_len > 0 && input_buf != NULL) {
+                    push_command_history(input_buf);
+                    keyboard_flush_hardware();
+                    keyboard_flush_queue();
+                    keyboard_flush_app_queue();
+                    keyboard_clear_key_state();
+                    int exec = try_execute_command(input_buf);
+                    if (exec == 0) {
+                        printf("Command not found: %s\n", input_buf);
+                    } else if (exec < 0) {
+                        if (process_get_exit_code() != 126) {
+                            printf("Execution failed (error %d): %s\n", exec, input_buf);
+                        }
+                    } else if (exec != 1000) {
+                        if (terminal_show_return_value) {
+                            process_print_last_return_value();
+                        }
+                    }
+                }
+
+                input_len = 0;
+                cursor_pos = 0;
+                if (input_buf != NULL) {
+                    input_buf[0] = '\0';
+                }
+                if (current_input_snapshot != NULL) {
+                    current_input_snapshot[0] = '\0';
+                }
+                command_history_index = -1;
+                prompt_shown = false;
+                terminal_suppress_external_hook = false;
+                /* Skip prompt if the command switched to graphics mode */
+                if (!wm_session_active()) {
+                    print_prompt();
+                }
+            }
+            /* UTF-8 aware backspace */
+            else if (out_str[0] == '\b' || out_str[0] == 127) {
+                if (cursor_pos > 0 && input_buf != NULL) {
+                    size_t del_bytes = 1;
+                    while (cursor_pos >= del_bytes + 1u &&
+                           ((unsigned char)input_buf[cursor_pos - del_bytes] & 0xC0) == 0x80) {
+                        del_bytes++;
+                    }
+                    size_t old_len = input_len;
+                    memmove(&input_buf[cursor_pos - del_bytes], &input_buf[cursor_pos], input_len - cursor_pos + 1);
+                    cursor_pos -= del_bytes;
+                    input_len -= del_bytes;
+                    input_buf[input_len] = '\0';
+                    render_input_line(old_len);
+                }
+            }
+            else if (out_str[0] == '\t') {
+                ensure_input_buffer(input_len + 1u);
+                if (input_buf != NULL) {
+                    size_t old_len = input_len;
+                    memmove(&input_buf[cursor_pos + 1], &input_buf[cursor_pos], input_len - cursor_pos + 1);
+                    input_buf[cursor_pos] = '\t';
+                    cursor_pos++;
+                    input_len++;
+                    input_buf[input_len] = '\0';
+                    render_input_line(old_len);
+                }
+            }
+            else {
+                size_t slen = strlen(out_str);
+                ensure_input_buffer(input_len + slen + 1u);
+                if (input_buf != NULL) {
+                    size_t old_len = input_len;
+                    memmove(&input_buf[cursor_pos + slen], &input_buf[cursor_pos], input_len - cursor_pos + 1);
+                    memcpy(&input_buf[cursor_pos], out_str, slen);
+                    cursor_pos += slen;
+                    input_len += slen;
+                    input_buf[input_len] = '\0';
+                    render_input_line(old_len);
+                }
+            }
+        }
+    }
+}
+
 void terminal_console(void){
     /* Poll serial even when WM is active */
     terminal_poll_serial_commands();
@@ -3235,286 +3600,18 @@ void terminal_console(void){
     terminal_language_bar_tick();
     driver_dispatch_tick();
 
-    uint8_t scancode = keyboard_get_scancode();
-
     if (!prompt_shown) print_prompt();
     terminal_apply_pending_input();
 
-    if (scancode != 0x00) {
-        update_hot_key_state(scancode);
-
-        bool is_break_code = (scancode & 0x80) != 0;
-
-        if (driver_dispatch_key(scancode, is_break_code)) {
-            return;
+    while (!wm_session_active() &&
+           !terminal_input_locked &&
+           !system_is_input_state() &&
+           system_get_state() != SYSTEM_STATE_PROCESS_RUNNING) {
+        uint8_t scancode = keyboard_get_scancode();
+        if (scancode == 0x00) {
+            break;
         }
-
-
-        uint32_t now = timer_millis();
-        if (!is_break_code && scancode == last_terminal_scancode) {
-            if (now - last_terminal_key_ms < 30u) {
-                return;
-            }
-        }
-
-        if (is_break_code) {
-            last_terminal_scancode = 0;
-        } else {
-            last_terminal_scancode = scancode;
-            last_terminal_key_ms = now;
-        }
-
-        /* Ctrl+C clears current input line */
-        if (!is_break_code && keyboard_is_ctrl_pressed() && scancode == 0x2E) {
-            sound_stop();
-            system_clear_interrupt();
-            terminal_return_to_present();
-            printf("^C\n");
-            input_len = 0;
-            cursor_pos = 0;
-            if (input_buf) input_buf[0] = '\0';
-            print_prompt();
-            return;
-        }
-
-        if (!is_break_code) {
-            if (scancode == SC_PAGE_UP) {
-                if (*active_top_count() > 0) {
-                    terminal_scroll_up();
-                }
-                return;
-            }
-            if (scancode == SC_PAGE_DOWN) {
-                if (*active_bottom_count() > 0) {
-                    terminal_scroll_down();
-                }
-                return;
-            }
-            if (scancode == SC_ARROW_UP) {
-                terminal_return_to_present();
-                if (cursor_pos >= VGA_WIDTH) {
-                    cursor_pos -= VGA_WIDTH;
-                    render_input_line(input_len);
-                    return;
-                }
-                if (command_history_count > 0) {
-                    uint32_t now = timer_millis();
-                    if (now - last_history_action_ms < 150u) {
-                        return;
-                    }
-                    last_history_action_ms = now;
-
-                    if (command_history_index < 0) {
-                        size_t snapshot_len = input_buf ? strlen(input_buf) : 0u;
-                        if (current_input_snapshot == NULL || current_input_snapshot_cap < snapshot_len + 1u) {
-                            size_t new_cap = current_input_snapshot_cap ? current_input_snapshot_cap : 256u;
-                            while (new_cap < snapshot_len + 1u) {
-                                new_cap *= 2u;
-                            }
-                            char *new_snapshot = kmalloc(new_cap);
-                            if (new_snapshot == NULL) {
-                                return;
-                            }
-                            kfree(current_input_snapshot);
-                            current_input_snapshot = new_snapshot;
-                            current_input_snapshot_cap = new_cap;
-                        }
-                        if (input_buf != NULL) {
-                            strcpy(current_input_snapshot, input_buf);
-                        } else {
-                            current_input_snapshot[0] = '\0';
-                        }
-                        command_history_index = command_history_count - 1;
-                    } else if (command_history_index > 0) {
-                        command_history_index--;
-                    }
-
-                    apply_history_position();
-                }
-                return;
-            }
-            if (scancode == SC_ARROW_DOWN) {
-                terminal_return_to_present();
-                if (cursor_pos + VGA_WIDTH <= input_len) {
-                    cursor_pos += VGA_WIDTH;
-                    render_input_line(input_len);
-                    return;
-                }
-                if (command_history_index >= 0) {
-                    uint32_t now = timer_millis();
-                    if (now - last_history_action_ms < 150u) {
-                        return;
-                    }
-                    last_history_action_ms = now;
-
-                    if (command_history_index < command_history_count - 1) {
-                        command_history_index++;
-                        apply_history_position();
-                    } else {
-                        command_history_index = -1;
-                        restore_snapshot_input();
-                        if (current_input_snapshot != NULL) {
-                            current_input_snapshot[0] = '\0';
-                        }
-                    }
-                }
-                return;
-            }
-            if (scancode == SC_ARROW_LEFT) {
-                terminal_return_to_present();
-                if (cursor_pos > 0) {
-                    size_t step = 1;
-                    while (cursor_pos >= step + 1u &&
-                           ((unsigned char)input_buf[cursor_pos - step] & 0xC0) == 0x80) {
-                        step++;
-                    }
-                    cursor_pos -= step;
-                    render_input_line(input_len);
-                }
-                return;
-            }
-            if (scancode == SC_ARROW_RIGHT) {
-                terminal_return_to_present();
-                if (cursor_pos < input_len) {
-                    size_t step = 1;
-                    while (cursor_pos + step < input_len &&
-                           ((unsigned char)input_buf[cursor_pos + step] & 0xC0) == 0x80) {
-                        step++;
-                    }
-                    cursor_pos += step;
-                    render_input_line(input_len);
-                }
-                return;
-            }
-            if (scancode == SC_HOME) {
-                terminal_return_to_present();
-                cursor_pos = 0;
-                render_input_line(input_len);
-                return;
-            }
-            if (scancode == SC_END) {
-                terminal_return_to_present();
-                cursor_pos = input_len;
-                render_input_line(input_len);
-                return;
-            }
-            if (scancode == SC_DELETE) {
-                terminal_return_to_present();
-                if (cursor_pos < input_len) {
-                    size_t del_bytes = 1;
-                    while (cursor_pos + del_bytes < input_len &&
-                           ((unsigned char)input_buf[cursor_pos + del_bytes] & 0xC0) == 0x80) {
-                        del_bytes++;
-                    }
-                    size_t old_len = input_len;
-                    memmove(&input_buf[cursor_pos], &input_buf[cursor_pos + del_bytes], input_len - (cursor_pos + del_bytes) + 1);
-                    input_len -= del_bytes;
-                    input_buf[input_len] = '\0';
-                    render_input_line(old_len);
-                }
-                return;
-            }
-        }
-
-        if (!is_break_code) {
-            const char *out_str = keyboard_get_key_string(scancode);
-            if (out_str != NULL && out_str[0] != '\0') {
-                terminal_return_to_present();
-                
-                if (out_str[0] == '\n' || out_str[0] == '\r') {
-                    terminal_suppress_external_hook = true;
-                    size_t vis_end = terminal_visual_offset(input_len);
-                    uint16_t cur_end = input_start_cursor + (uint16_t)vis_end;
-                    if (cur_end >= VGA_WIDTH * VGA_HEIGHT) {
-                        cur_end = VGA_WIDTH * VGA_HEIGHT - 1;
-                    }
-                    vga_set_cursor(cur_end);
-                    vga_hide_cursor();
-                    putchar('\n');
-
-                    if (input_buf != NULL) {
-                        input_buf[input_len] = '\0';
-                    }
-
-                    if (input_len > 0 && input_buf != NULL) {
-                        push_command_history(input_buf);
-                        keyboard_flush_hardware();
-                        keyboard_flush_queue();
-                        keyboard_flush_app_queue();
-                        keyboard_clear_key_state();
-                        int exec = try_execute_command(input_buf);
-                        if (exec == 0) {
-                            printf("Command not found: %s\n", input_buf);
-                        } else if (exec < 0) {
-                            if (process_get_exit_code() != 126) {
-                                printf("Execution failed (error %d): %s\n", exec, input_buf);
-                            }
-                        } else if (exec != 1000) {
-                            if (terminal_show_return_value) {
-                                process_print_last_return_value();
-                            }
-                        }
-                    }
-
-                    input_len = 0;
-                    cursor_pos = 0;
-                    if (input_buf != NULL) {
-                        input_buf[0] = '\0';
-                    }
-                    if (current_input_snapshot != NULL) {
-                        current_input_snapshot[0] = '\0';
-                    }
-                    command_history_index = -1;
-                    prompt_shown = false;
-                    terminal_suppress_external_hook = false;
-                    /* Skip prompt if the command switched to graphics mode */
-                    if (!wm_session_active()) {
-                        print_prompt();
-                    }
-                }
-                /* UTF-8 aware backspace */
-                else if (out_str[0] == '\b' || out_str[0] == 127) {
-                    if (cursor_pos > 0 && input_buf != NULL) {
-                        size_t del_bytes = 1;
-                        while (cursor_pos >= del_bytes + 1u &&
-                               ((unsigned char)input_buf[cursor_pos - del_bytes] & 0xC0) == 0x80) {
-                            del_bytes++;
-                        }
-                        size_t old_len = input_len;
-                        memmove(&input_buf[cursor_pos - del_bytes], &input_buf[cursor_pos], input_len - cursor_pos + 1);
-                        cursor_pos -= del_bytes;
-                        input_len -= del_bytes;
-                        input_buf[input_len] = '\0';
-                        render_input_line(old_len);
-                    }
-                }
-                else if (out_str[0] == '\t') {
-                    ensure_input_buffer(input_len + 1u);
-                    if (input_buf != NULL) {
-                        size_t old_len = input_len;
-                        memmove(&input_buf[cursor_pos + 1], &input_buf[cursor_pos], input_len - cursor_pos + 1);
-                        input_buf[cursor_pos] = '\t';
-                        cursor_pos++;
-                        input_len++;
-                        input_buf[input_len] = '\0';
-                        render_input_line(old_len);
-                    }
-                }
-                else {
-                    size_t slen = strlen(out_str);
-                    ensure_input_buffer(input_len + slen + 1u);
-                    if (input_buf != NULL) {
-                        size_t old_len = input_len;
-                        memmove(&input_buf[cursor_pos + slen], &input_buf[cursor_pos], input_len - cursor_pos + 1);
-                        memcpy(&input_buf[cursor_pos], out_str, slen);
-                        cursor_pos += slen;
-                        input_len += slen;
-                        input_buf[input_len] = '\0';
-                        render_input_line(old_len);
-                    }
-                }
-            }
-        }
+        terminal_handle_scancode(scancode);
     }
 }
 
@@ -3538,24 +3635,69 @@ void terminal_auto_scroll(void) {
     save_top_line(top);
     *active_bottom_count() = 0;
 
-    for (uint16_t r = 0; r < rows - 1; r++) {
-        uint16_t src_offset = (top + r + 1) * VGA_WIDTH;
-        uint16_t dst_offset = (top + r) * VGA_WIDTH;
+    static uint16_t *s_scroll_buf = NULL;
+    static size_t s_scroll_cap = 0u;
+    uint16_t width = VGA_WIDTH;
+    size_t copy_cells = (size_t)(rows - 1u) * (size_t)width;
+    size_t total_cells = (size_t)rows * (size_t)width;
 
-        for (uint16_t c = 0; c < VGA_WIDTH; c++) {
-            uint16_t val = vga[src_offset + c];
-            if ((val & 0xFF) == VGA_CURSOR_GLYPH_SLOT) {
-                val = ((val >> 8) << 8) | ' ';
-            }
-            vga[dst_offset + c] = val;
+    if (total_cells > s_scroll_cap) {
+        uint16_t *nbuf = (uint16_t *)kmalloc(total_cells * sizeof(uint16_t));
+        if (nbuf) {
+            if (s_scroll_buf) kfree(s_scroll_buf);
+            s_scroll_buf = nbuf;
+            s_scroll_cap = total_cells;
         }
     }
 
     uint16_t blank = vga_entry(' ', VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
-    uint16_t bottom_offset = (top + rows - 1) * VGA_WIDTH;
 
-    for (uint16_t c = 0; c < VGA_WIDTH; c++) {
-        vga[bottom_offset + c] = blank;
+    if (s_scroll_buf && s_scroll_cap >= total_cells) {
+        uint32_t src_base = (uint32_t)(top + 1u) * (uint32_t)width;
+        const volatile uint32_t *src32 = (const volatile uint32_t *)(uintptr_t)&vga[src_base];
+        uint32_t *dst32 = (uint32_t *)(uintptr_t)s_scroll_buf;
+        size_t dwords = copy_cells / 2u;
+        for (size_t i = 0u; i < dwords; i++) {
+            dst32[i] = src32[i];
+        }
+        if (copy_cells & 1u) {
+            s_scroll_buf[copy_cells - 1u] = vga[src_base + copy_cells - 1u];
+        }
+        for (size_t i = 0u; i < copy_cells; i++) {
+            if ((s_scroll_buf[i] & 0xFFu) == VGA_CURSOR_GLYPH_SLOT) {
+                s_scroll_buf[i] = (uint16_t)((s_scroll_buf[i] & 0xFF00u) | ' ');
+            }
+        }
+        for (size_t i = copy_cells; i < total_cells; i++) {
+            s_scroll_buf[i] = blank;
+        }
+        uint32_t dst_base = (uint32_t)top * (uint32_t)width;
+        volatile uint32_t *vga32 = (volatile uint32_t *)(uintptr_t)&vga[dst_base];
+        size_t total_dwords = total_cells / 2u;
+        for (size_t i = 0u; i < total_dwords; i++) {
+            vga32[i] = dst32[i];
+        }
+        if (total_cells & 1u) {
+            vga[dst_base + total_cells - 1u] = s_scroll_buf[total_cells - 1u];
+        }
+    } else {
+        for (uint16_t r = 0; r < rows - 1; r++) {
+            uint16_t src_offset = (top + r + 1) * width;
+            uint16_t dst_offset = (top + r) * width;
+
+            for (uint16_t c = 0; c < width; c++) {
+                uint16_t val = vga[src_offset + c];
+                if ((val & 0xFF) == VGA_CURSOR_GLYPH_SLOT) {
+                    val = ((val >> 8) << 8) | ' ';
+                }
+                vga[dst_offset + c] = val;
+            }
+        }
+
+        uint16_t bottom_offset = (top + rows - 1) * width;
+        for (uint16_t c = 0; c < width; c++) {
+            vga[bottom_offset + c] = blank;
+        }
     }
 
     if (process_is_batch_active() && process_get_separate_windows()) {

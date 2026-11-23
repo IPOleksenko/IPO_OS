@@ -162,7 +162,12 @@ isr_common:
     mov ebp, esp
     cmp esp, 0x10000
     jae .stack_ok
-    mov esp, exception_stack_top
+    mov eax, [gs:4]
+    test eax, eax
+    jnz .use_percpu_exc
+    mov eax, exception_stack_top
+.use_percpu_exc:
+    mov esp, eax
 .stack_ok:
     and esp, 0xFFFFFFF0
     sub esp, 12
@@ -209,8 +214,8 @@ irq_common:
     mov eax, [esp + 44]
     mov ebx, esp
     and esp, 0xFFFFFFF0
-    sub esp, 112
-    fnsave [esp]
+    sub esp, 512
+    fxsave [esp]
     mov esi, esp
     test eax, eax
     jnz .dispatch_irq
@@ -224,7 +229,7 @@ irq_common:
     call irq_common_dispatch
 .restore:
     mov esp, esi
-    frstor [esp]
+    fxrstor [esp]
     mov esp, ebx
     pop gs
     pop fs
@@ -477,7 +482,12 @@ align 4
     mov ebp, esp
     cmp esp, 0x10000
     jae .lm_stack_ok
-    mov esp, exception_stack_top
+    mov eax, [gs:4]
+    test eax, eax
+    jnz .lm_use_percpu_exc
+    mov eax, exception_stack_top
+.lm_use_percpu_exc:
+    mov esp, eax
 .lm_stack_ok:
     and esp, 0xFFFFFFF0
     sub esp, 48
@@ -544,8 +554,8 @@ align 4
     mov eax, [esp + 44]
     mov ebx, esp
     and esp, 0xFFFFFFF0
-    sub esp, 112
-    fnsave [esp]
+    sub esp, 512
+    fxsave [esp]
     mov esi, esp
     test eax, eax
     jnz .lm_dispatch_irq
@@ -559,7 +569,7 @@ align 4
     call irq_common_dispatch
 .lm_restore:
     mov esp, esi
-    frstor [esp]
+    fxrstor [esp]
     mov esp, ebx
     pop gs
     pop fs

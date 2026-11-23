@@ -56,6 +56,12 @@ typedef struct process_heap_chunk {
     ipo_vaddr_t brk;
 } process_heap_chunk_t;
 
+typedef struct process_mmap_region {
+    ipo_vaddr_t base;
+    ipo_size_t  length;
+    uint32_t    prot;
+} process_mmap_region_t;
+
 typedef struct process_thread process_thread_t;
 
 typedef struct process {
@@ -102,6 +108,18 @@ typedef struct process {
     bool wants_graphics;    /* VGA Mode 13h requested */
     uint32_t gfx_overlay_flags; /* VGA_OVERLAY_* */
     bool is_wm_app;
+    uint32_t hotkey_mode;   /* IPO_HOTKEY_MODE_* bitmask (per-process) */
+    bool ptr_state_init;
+    int32_t ptr_last_x;
+    int32_t ptr_last_y;
+    int32_t ptr_last_col;
+    int32_t ptr_last_row;
+    int32_t ptr_last_scroll;
+    bool ptr_motion_init;
+    int64_t ptr_cum_x;
+    int64_t ptr_cum_y;
+    int64_t ptr_last_hw_cum_x;
+    int64_t ptr_last_hw_cum_y;
     uint32_t async_task_count;
     ipo_vaddr_t user_heap_base;
     ipo_vaddr_t user_heap_break;
@@ -110,6 +128,10 @@ typedef struct process {
     uint32_t heap_chunk_count;
     uint32_t heap_chunk_cap;
     process_heap_chunk_t *heap_chunks;
+
+    uint32_t mmap_count;
+    uint32_t mmap_cap;
+    process_mmap_region_t *mmap_regions;
 
     struct ipo_inode exec_inode;
     bool     demand_loading;
@@ -167,8 +189,13 @@ struct process_thread {
     process_thread_state_t state;
     bool is_main;
     bool join_claimed;
+    bool detached;
     process_thread_t *joiner;
     process_thread_t *wait_next;
+    ipo_vaddr_t tls_base;
+    uint64_t sleep_until_ns;
+    bool sleep_timed_out;
+    uintptr_t futex_addr;
     bool ipc_waiting;
     bool ipc_wait_cancelled;
     uint32_t ipc_wait_endpoint;
@@ -182,6 +209,7 @@ struct process_thread {
     ipo_vaddr_t stack_virtual_bottom;
     ipo_vaddr_t guard_page_addr;
     ipo_size_t stack_allocated_pages;
+    volatile uint32_t on_cpu;
     process_thread_t *next;
 };
 
@@ -251,8 +279,16 @@ void process_thread_cleanup(process_t *proc);
 bool process_update_memory_mappings(process_t *proc, ipo_vaddr_t address,
                                     ipo_size_t length, bool allocated);
 void process_thread_main_exit(process_t *proc);
+void process_thread_wake_sleepers(void);
+bool process_thread_wake_sleepers_for_proc(process_t *proc, uint64_t now_ns);
+bool process_thread_has_sleeper(process_t *proc);
+bool process_thread_reap_detached(process_t *proc);
 ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                           ipo_uarg_t *argv);
+ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint32_t prot, uint32_t flags);
+int process_munmap(process_t *proc, ipo_vaddr_t addr, ipo_size_t len);
+int process_mprotect(process_t *proc, ipo_vaddr_t addr, ipo_size_t len, uint32_t prot);
+void process_mmap_cleanup(process_t *proc);
 bool process_thread_handle_stack_fault(process_t *proc,
                                        process_thread_t *thread,
                                        ipo_vaddr_t fault_address,
@@ -291,6 +327,12 @@ void process_map_app(process_t *proc);
 process_t *process_get_mapped_app(void);
 process_t *process_find_by_pid(uint32_t pid);
 void process_set_current(process_t *proc);
+process_thread_t *process_get_current_thread(void);
+uint32_t process_get_active_hotkey_mode(void);
+bool process_hotkey_os_suppressed(uint32_t check_flags);
+void process_ap_schedule_loop(uint32_t cpu_id);
+bool process_ap_has_pending_work(void);
+void process_signal_ap_work_available(void);
 bool process_is_valid(process_t *proc);
 void process_crash_exit(void);
 void process_emergency_crash_exit(void);

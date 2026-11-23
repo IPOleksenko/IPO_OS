@@ -143,8 +143,13 @@ int dynamic_keymap_set(const char *name, const keymap_entry_t *entries, uint32_t
 
     if (slot < 0) {
         if (keymap_storage_count >= keymap_storage_capacity) {
-            uint32_t new_cap = (keymap_storage_capacity == 0) ? 8 : (keymap_storage_capacity * 2);
-            keymap_slot_t *new_storage = (keymap_slot_t *)kmalloc(sizeof(keymap_slot_t) * new_cap);
+            uint32_t new_cap = (keymap_storage_capacity == 0u) ? 8u :
+                               ((keymap_storage_capacity <= UINT32_MAX / 2u) ? (keymap_storage_capacity * 2u) : 0u);
+            size_t alloc_bytes = 0u;
+            keymap_slot_t *new_storage = (new_cap > keymap_storage_capacity &&
+                                          ipo_size_mul_ok((size_t)new_cap, sizeof(keymap_slot_t), &alloc_bytes))
+                                         ? (keymap_slot_t *)kmalloc(alloc_bytes)
+                                         : NULL;
             if (!new_storage) {
                 keymap_slot_t tmp = { new_name, new_entries, new_count, true, false };
                 free_slot_entries(&tmp);
@@ -193,7 +198,9 @@ int dynamic_keymap_register_with_font(const char *name,
                                       uint32_t count,
                                       const dynamic_glyph_def_t *glyphs,
                                       uint32_t glyph_count) {
-    (void)glyphs; (void)glyph_count;
+    if (glyphs && glyph_count > 0u) {
+        vga_font_apply_glyphs(glyphs, glyph_count);
+    }
     return dynamic_keymap_set(name, entries, count);
 }
 
@@ -248,9 +255,7 @@ const char* dynamic_keymap_translate_local(uint8_t scancode, bool shift) {
 
 const char* dynamic_keymap_translate(uint8_t scancode, bool shift) {
     if (should_use_keymap_syscalls()) {
-        ipo_uarg_t args[2];
-        args[0] = (ipo_uarg_t)scancode;
-        args[1] = (ipo_uarg_t)shift;
+        ipo_uarg_t args[] = { (ipo_uarg_t)scancode, (ipo_uarg_t)shift };
         return (const char *)(ipo_vaddr_t)ipo_syscall(IPO_SYSCALL_KEYMAP_TRANSLATE, 2u, args);
     }
     return dynamic_keymap_translate_local(scancode, shift);

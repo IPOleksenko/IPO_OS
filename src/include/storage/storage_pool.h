@@ -43,37 +43,17 @@ typedef enum {
     TX_STATE_FAILED
 } tx_state_t;
 
-/* 48 B packed member descriptor */
-typedef struct __attribute__((packed)) {
-    uint8_t  uuid[16];
-    uint8_t  member_index;
-    uint8_t  flags;                   /* 0x01 = Online, 0x02 = Failed */
-    char     bdev_name[14];           /* e.g. "ata0" */
-    uint64_t start_pool_lba;
-    uint64_t capacity_sectors;
-} storage_pool_raw_member_t;
-
-/* 512 B extended member sector (holds up to 10 members past the 8 inline superblock slots) */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;
-    uint32_t sector_index;
-    uint32_t start_member_index;
-    uint32_t member_count;             /* <= 10 */
-    uint64_t next_lba;                 /* 0 if last */
-    uint32_t reserved;
-    storage_pool_raw_member_t members[10];
-    uint32_t crc32;                    /* CRC32 of bytes 0..507 */
-} storage_pool_ext_sector_t;
-
-/* 52 B extended header stored in reserved[52] at offset 456 of the raw superblock */
-typedef struct __attribute__((packed)) {
-    uint32_t ext_magic;
-    uint32_t total_members;
-    uint32_t ext_lba;
-    uint32_t ext_sectors;
-    uint32_t backup_ext_lba;
-    uint32_t reserved[8];
-} storage_pool_ext_header_t;
+/* Wire-layout byte sizes and offsets for on-disk serialization */
+#define STORAGE_POOL_RAW_MEMBER_SIZE         48u
+#define STORAGE_POOL_RAW_MEMBER_UUID_SIZE    16u
+#define STORAGE_POOL_RAW_MEMBER_NAME_SIZE    14u
+#define STORAGE_POOL_EXT_HEADER_WIRE_SIZE    52u
+#define STORAGE_POOL_EXT_HEADER_SIZE         STORAGE_POOL_EXT_HEADER_WIRE_SIZE
+#define STORAGE_POOL_EXT_SECTOR_WIRE_SIZE    512u
+#define STORAGE_POOL_RAW_SB_HDR_SIZE         64u
+#define STORAGE_POOL_RAW_TX_SIZE             64u
+#define STORAGE_POOL_RAW_TX_CRC_OFFSET       32u
+#define STORAGE_POOL_RAW_TX_RESERVED_SIZE    28u
 
 typedef struct {
     uint8_t  *uuid;
@@ -88,27 +68,48 @@ typedef struct {
     uint64_t capacity_sectors;
 } storage_pool_disk_member_t;
 
+typedef struct {
+    uint32_t magic;
+    uint32_t sector_index;
+    uint32_t start_member_index;
+    uint32_t member_count;
+    uint64_t next_lba;
+    uint32_t reserved;
+    storage_pool_disk_member_t *members;
+    size_t   members_count;
+    size_t   members_cap;
+    uint32_t crc32;
+} storage_pool_ext_sector_t;
+
+typedef struct {
+    uint32_t  ext_magic;
+    uint32_t  total_members;
+    uint32_t  ext_lba;
+    uint32_t  ext_sectors;
+    uint32_t  backup_ext_lba;
+    uint32_t *reserved;
+    size_t    reserved_count;
+    size_t    reserved_cap;
+} storage_pool_ext_header_t;
+
+void storage_pool_ext_header_init(storage_pool_ext_header_t *hdr);
+void storage_pool_ext_header_free(storage_pool_ext_header_t *hdr);
+void storage_pool_ext_header_from_raw(storage_pool_ext_header_t *hdr, const void *raw, size_t len);
+void storage_pool_ext_header_to_raw(const storage_pool_ext_header_t *hdr, void *raw, size_t cap);
+
+void storage_pool_ext_sector_init(storage_pool_ext_sector_t *sec);
+void storage_pool_ext_sector_free(storage_pool_ext_sector_t *sec);
+int  storage_pool_ext_sector_add_member(storage_pool_ext_sector_t *sec, const storage_pool_disk_member_t *m);
+void storage_pool_ext_sector_from_raw(storage_pool_ext_sector_t *sec, const void *raw);
+void storage_pool_ext_sector_to_raw(const storage_pool_ext_sector_t *sec, void *raw);
+
 void storage_pool_disk_member_init(storage_pool_disk_member_t *m);
 void storage_pool_disk_member_free(storage_pool_disk_member_t *m);
 int  storage_pool_disk_member_set_uuid(storage_pool_disk_member_t *m, const uint8_t *uuid, size_t len);
 int  storage_pool_disk_member_set_bdev_name(storage_pool_disk_member_t *m, const char *name);
 int  storage_pool_disk_member_copy(storage_pool_disk_member_t *dst, const storage_pool_disk_member_t *src);
-void storage_pool_disk_member_from_raw(storage_pool_disk_member_t *m, const storage_pool_raw_member_t *raw);
-void storage_pool_disk_member_to_raw(const storage_pool_disk_member_t *m, storage_pool_raw_member_t *raw);
-
-/* 512 B packed superblock; inline members fit before recovery/reserved tail */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;
-    uint8_t  pool_uuid[16];
-    uint8_t  local_member_uuid[16];
-    uint32_t member_index;
-    uint32_t member_count;
-    uint64_t total_capacity_sectors;
-    uint32_t chunk_size_sectors;
-    uint32_t generation;
-    uint32_t state;                    /* storage_pool_state_t */
-    storage_pool_raw_member_t members[];
-} storage_pool_raw_sb_t;
+void storage_pool_disk_member_from_raw(storage_pool_disk_member_t *m, const void *raw);
+void storage_pool_disk_member_to_raw(const storage_pool_disk_member_t *m, void *raw);
 
 typedef struct {
     uint32_t magic;
@@ -140,22 +141,8 @@ int  storage_pool_disk_sb_set_pool_uuid(storage_pool_disk_sb_t *sb, const uint8_
 int  storage_pool_disk_sb_set_local_member_uuid(storage_pool_disk_sb_t *sb, const uint8_t *uuid, size_t len);
 int  storage_pool_disk_sb_set_reserved(storage_pool_disk_sb_t *sb, const uint8_t *data, size_t len);
 int  storage_pool_disk_sb_add_member(storage_pool_disk_sb_t *sb, const storage_pool_disk_member_t *m);
-void storage_pool_disk_sb_from_raw(storage_pool_disk_sb_t *sb, const storage_pool_raw_sb_t *raw);
-void storage_pool_disk_sb_to_raw(const storage_pool_disk_sb_t *sb, storage_pool_raw_sb_t *raw);
-
-/* 64 B WAL entry (8 per 512 B sector) */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;                    /* 'TXNL' */
-    uint32_t tx_id;
-    uint16_t op;                       /* tx_op_type_t */
-    uint16_t state;                    /* tx_state_t */
-    uint64_t lba;
-    uint32_t count;
-    uint32_t timestamp;                /* ms tick */
-    uint32_t data_crc;
-    uint32_t entry_crc;                /* CRC32 of bytes 0..31 */
-    uint8_t  reserved[28];
-} storage_raw_disk_tx_entry_t;
+void storage_pool_disk_sb_from_raw(storage_pool_disk_sb_t *sb, const void *raw);
+void storage_pool_disk_sb_to_raw(const storage_pool_disk_sb_t *sb, void *raw);
 
 typedef struct {
     uint32_t magic;
@@ -175,8 +162,8 @@ typedef struct {
 void storage_disk_tx_entry_init(storage_disk_tx_entry_t *e);
 void storage_disk_tx_entry_free(storage_disk_tx_entry_t *e);
 int  storage_disk_tx_entry_set_reserved(storage_disk_tx_entry_t *e, const uint8_t *data, size_t len);
-void storage_disk_tx_entry_from_raw(storage_disk_tx_entry_t *e, const storage_raw_disk_tx_entry_t *raw);
-void storage_disk_tx_entry_to_raw(const storage_disk_tx_entry_t *e, storage_raw_disk_tx_entry_t *raw);
+void storage_disk_tx_entry_from_raw(storage_disk_tx_entry_t *e, const void *raw);
+void storage_disk_tx_entry_to_raw(const storage_disk_tx_entry_t *e, void *raw);
 
 typedef struct {
     uint32_t     tx_id;

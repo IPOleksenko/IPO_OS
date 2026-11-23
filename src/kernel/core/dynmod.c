@@ -99,7 +99,7 @@ int dynmod_authorize(uint32_t pid, uint32_t token) {
 }
 
 bool dynmod_is_authorized(uint32_t pid) {
-    if (pid == 0u) return true; /* Kernel / .kmd context */
+    if (pid == 0u) return true;
     if (!s_dynmod_inited) return false;
 
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_dynmod_lock);
@@ -359,7 +359,7 @@ int dynmod_hook_syscall(ipo_uarg_t syscall_num, ipo_syscall_handler_t new_handle
                         ipo_id_t *out_patch_id, ipo_id_t caller_pid) {
     if (!s_dynmod_inited) dynmod_init();
     if (!dynmod_is_authorized(caller_pid)) return DYNMOD_ERR_PERM;
-    if (syscall_num == 0u || syscall_num > 0xFFFFu || !new_handler) return DYNMOD_ERR_PARAM;
+    if (syscall_num == 0u || !new_handler) return DYNMOD_ERR_PARAM;
     if (!validate_range((ipo_vaddr_t)new_handler, 4u, false)) return DYNMOD_ERR_ADDR;
 
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_dynmod_lock);

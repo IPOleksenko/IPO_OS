@@ -36,6 +36,11 @@
 
 #define IPO_SYSCALL_FS_CLOSE     0x1018u
 #define IPO_SYSCALL_FS_SEEK      0x1019u
+#define IPO_SYSCALL_FS_TRUNCATE  0x101Au
+#define IPO_SYSCALL_FS_FTRUNCATE 0x101Bu
+#define IPO_SYSCALL_FS_MKDIR     0x101Cu
+#define IPO_SYSCALL_FS_RMDIR     0x101Du
+#define IPO_SYSCALL_FS_LSEEK64   0x101Eu
 
 #define IPO_SYSCALL_EXEC         0x1020u
 
@@ -218,6 +223,9 @@
 #define IPO_SYSCALL_AUDIO_STREAM_SET_VOL  0x10DAu
 #define IPO_SYSCALL_AUDIO_STREAM_PROGRESS 0x10DBu
 #define IPO_SYSCALL_AUDIO_STREAM_UPDATE   0x10DCu
+#define IPO_SYSCALL_AUDIO_SET_FP_CONFIG   0x10DDu
+#define IPO_SYSCALL_AUDIO_GET_FP_CONFIG   0x10DEu
+#define IPO_SYSCALL_AUDIO_GET_STATS       0x10DFu
 
 #define IPO_SYSCALL_BINFMT_REGISTER   0x10E0u
 #define IPO_SYSCALL_BINFMT_UNREGISTER 0x10E1u
@@ -237,6 +245,7 @@
 #define IPO_SYSCALL_IPC_PIPE_WRITE    0x10FBu
 #define IPO_SYSCALL_IPC_NOTIFY_SEND   0x10FCu
 #define IPO_SYSCALL_IPC_NOTIFY_WAIT   0x10FDu
+#define IPO_SYSCALL_IPC_PIPE_POLL     0x10FEu
 
 #define IPO_SYSCALL_SHM_CREATE        0x1100u
 #define IPO_SYSCALL_SHM_OPEN          0x1101u
@@ -268,6 +277,13 @@
 #define IPO_SYSCALL_INPUT_DEV_POLL_EVENT  0x114Au
 #define IPO_SYSCALL_INPUT_DEV_GET_STATE   0x114Bu
 #define IPO_SYSCALL_MOUSE_INJECT          0x114Cu
+#define IPO_SYSCALL_INPUT_SET_HOTKEY_MODE 0x114Du
+#define IPO_SYSCALL_INPUT_GET_HOTKEY_MODE 0x114Eu
+
+#define IPO_HOTKEY_MODE_DEFAULT         0x00u
+#define IPO_HOTKEY_MODE_DISABLE_OS      0x01u
+#define IPO_HOTKEY_MODE_OVERRIDE_APP    0x02u
+#define IPO_HOTKEY_MODE_INCLUDE_CTRL_C  0x04u
 
 /* PS/2 hooks & transactions */
 #define IPO_SYSCALL_PS2_HOOK_REGISTER     0x1150u
@@ -306,11 +322,15 @@
 /* Window manager */
 #define IPO_SYSCALL_WM_SET_CURSOR_VISIBLE 0x1190u
 #define IPO_SYSCALL_WM_GET_CURSOR_VISIBLE 0x1191u
+#define IPO_SYSCALL_WM_GET_SCREEN_BOUNDS  0x1192u
+#define IPO_SYSCALL_WM_SET_CURSOR_SCALE   0x1193u
+#define IPO_SYSCALL_WM_GET_CURSOR_SCALE   0x1194u
 
-/* Kernel modules (.kmd), extensions & frame channels */
+/* Kernel modules, extensions & frame channels */
 #define IPO_SYSCALL_KMOD_LOAD             0x11A0u
 #define IPO_SYSCALL_KMOD_UNLOAD           0x11A1u
 #define IPO_SYSCALL_KMOD_COUNT            0x11A2u
+#define IPO_SYSCALL_KMOD_LOAD_MEM         0x11A3u
 #define IPO_SYSCALL_EXT_REGISTER          0x11A4u
 #define IPO_SYSCALL_EXT_UNREGISTER        0x11A5u
 #define IPO_SYSCALL_EXT_CALL              0x11A6u
@@ -340,6 +360,83 @@
 #define IPO_SYSCALL_DYNMOD_LIST           0x11C7u
 #define IPO_SYSCALL_DYNMOD_COMPUTE_DEMO   0x11C8u
 
+/* Public Audio Device & Stream Platform API */
+#define IPO_SYSCALL_AUDIO_API_VERSION     0x11D0u
+#define IPO_SYSCALL_AUDIO_GET_DEV_COUNT   0x11D1u
+#define IPO_SYSCALL_AUDIO_GET_DEV_INFO    0x11D2u
+#define IPO_SYSCALL_AUDIO_OPEN            0x11D3u
+#define IPO_SYSCALL_AUDIO_CLOSE           0x11D4u
+#define IPO_SYSCALL_AUDIO_WRITE           0x11D5u
+#define IPO_SYSCALL_AUDIO_READ            0x11D6u
+#define IPO_SYSCALL_AUDIO_HANDLE_PAUSE    0x11D7u
+#define IPO_SYSCALL_AUDIO_HANDLE_SET_VOL  0x11D8u
+#define IPO_SYSCALL_AUDIO_HANDLE_CLOCK    0x11D9u
+#define IPO_SYSCALL_AUDIO_STREAM_CLOCK    0x11DAu
+#define IPO_SYSCALL_AUDIO_SET_MASTER_VOL  0x11DBu
+#define IPO_SYSCALL_AUDIO_GET_MASTER_VOL  0x11DCu
+
+/* Public Graphics, Color & TrueColor/RGBA64F Surface API */
+#define IPO_SYSCALL_GFX_API_VERSION       0x11E0u
+#define IPO_SYSCALL_GFX_GET_CAPS          0x11E1u
+#define IPO_SYSCALL_GFX_ENUM_MODES        0x11E2u
+#define IPO_SYSCALL_GFX_SET_MODE          0x11E3u
+#define IPO_SYSCALL_GFX_GET_MODE          0x11E4u
+#define IPO_SYSCALL_GFX_SELECT_FORMAT     0x11E5u
+#define IPO_SYSCALL_GFX_PRESENT_WINDOW    0x11E6u
+#define IPO_SYSCALL_GFX_PRESENT_SCREEN    0x11E7u
+#define IPO_SYSCALL_GFX_GET_STATS         0x11E8u
+#define IPO_SYSCALL_GFX_GET_PALETTE32     0x11E9u
+#define IPO_SYSCALL_GFX_BGA_OP            0x11EAu
+
+/* Hardware / Virtualized GPU (VirtIO-GPU / VirGL) API */
+#define IPO_SYSCALL_GPU_GET_INFO          0x11F0u
+#define IPO_SYSCALL_GPU_SET_MODE          0x11F1u
+#define IPO_SYSCALL_GPU_CTX_CREATE        0x11F2u
+#define IPO_SYSCALL_GPU_CTX_DESTROY       0x11F3u
+#define IPO_SYSCALL_GPU_RES_CREATE        0x11F4u
+#define IPO_SYSCALL_GPU_RES_UPLOAD        0x11F5u
+#define IPO_SYSCALL_GPU_RES_DESTROY       0x11F6u
+#define IPO_SYSCALL_GPU_SUBMIT_BATCH      0x11F7u
+
+/* Threading Extensions, High-Res Clocks, Futex & Virtual Memory Mapping */
+#define IPO_SYSCALL_THREAD_DETACH         0x1200u
+#define IPO_SYSCALL_THREAD_SET_TLS        0x1201u
+#define IPO_SYSCALL_THREAD_GET_TLS        0x1202u
+#define IPO_SYSCALL_CLOCK_GETTIME         0x1203u
+#define IPO_SYSCALL_NANOSLEEP             0x1204u
+#define IPO_SYSCALL_FUTEX                 0x1205u
+#define IPO_SYSCALL_MMAP                  0x1206u
+#define IPO_SYSCALL_MUNMAP                0x1207u
+#define IPO_SYSCALL_MPROTECT              0x1208u
+
+#define IPO_CLOCK_REALTIME                0u
+#define IPO_CLOCK_MONOTONIC               1u
+
+#define IPO_FUTEX_WAIT                    0u
+#define IPO_FUTEX_WAKE                    1u
+#define IPO_FUTEX_WAIT_TS                 2u
+
+#define IPO_PROT_NONE                     0u
+#define IPO_PROT_READ                     1u
+#define IPO_PROT_WRITE                    2u
+#define IPO_PROT_EXEC                     4u
+
+#define IPO_MAP_SHARED                    0x01u
+#define IPO_MAP_PRIVATE                   0x02u
+#define IPO_MAP_FIXED                     0x10u
+#define IPO_MAP_ANONYMOUS                 0x20u
+#define IPO_MAP_ANON                      IPO_MAP_ANONYMOUS
+
+typedef struct {
+    uint64_t tv_sec;
+    uint64_t tv_nsec;
+} ipo_timespec_t;
+
+typedef struct {
+    ipo_vaddr_t mutex_addr;
+    uint32_t    timeout_ms;
+} ipo_cond_timedwait_req_t;
+
 #define IPO_SYSCALL_EXIT         0xFFFFu
 
 typedef ipo_uarg_t (*ipo_syscall_handler_t)(ipo_uarg_t, ipo_uarg_t, ipo_uarg_t *);
@@ -349,6 +446,8 @@ void fpu_init(void);
 bool syscall_prepare_cpu_exceptions(uint32_t cpu_count);
 bool syscall_init_cpu(uint32_t cpu_id);
 void syscall_update_exception_page_directory(void);
+void trap_set_user_tls_base(ipo_vaddr_t tls_base);
+ipo_vaddr_t trap_get_current_cpu_exception_stack_top(void);
 
 void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler);
 void ipo_unregister_syscall(ipo_uarg_t num);
@@ -360,39 +459,42 @@ ipo_sarg_t ipo_syscall(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv);
 int        ipo_syscall_wide(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv, uint64_t *out_val);
 
 static inline int ipo_exec(const char *path, int argc, char **argv) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
-    args[1] = (ipo_uarg_t)(ipo_sarg_t)argc;
-    args[2] = (ipo_uarg_t)(ipo_vaddr_t)argv;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)path,
+        (ipo_uarg_t)(ipo_sarg_t)argc,
+        (ipo_uarg_t)(ipo_vaddr_t)argv
+    };
     return (int)ipo_syscall(IPO_SYSCALL_EXEC, 3u, args);
 }
 
 static inline int ipo_terminal_input(const char *text, int auto_execute) {
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)text;
-    args[1] = (ipo_uarg_t)(ipo_sarg_t)auto_execute;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)text,
+        (ipo_uarg_t)(ipo_sarg_t)auto_execute
+    };
     return (int)ipo_syscall(IPO_SYSCALL_TERMINAL_INPUT, 2u, args);
 }
 
 static inline int ipo_var_set(const char *name, const void *value, ipo_size_t value_size) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)value;
-    args[2] = (ipo_uarg_t)value_size;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name,
+        (ipo_uarg_t)(ipo_vaddr_t)value,
+        (ipo_uarg_t)value_size
+    };
     return (int)ipo_syscall(IPO_SYSCALL_VAR_SET, 3u, args);
 }
 
 static inline int ipo_var_get(const char *name, void *buffer, ipo_size_t buffer_size) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)buffer;
-    args[2] = (ipo_uarg_t)buffer_size;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name,
+        (ipo_uarg_t)(ipo_vaddr_t)buffer,
+        (ipo_uarg_t)buffer_size
+    };
     return (int)ipo_syscall(IPO_SYSCALL_VAR_GET, 3u, args);
 }
 
 static inline int ipo_var_delete(const char *name) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_VAR_DELETE, 1u, args);
 }
 
@@ -454,12 +556,13 @@ static inline int ipo_keymap_set_with_font(const char *name,
                                            uint32_t count,
                                            const void *glyphs,
                                            uint32_t glyph_count) {
-    ipo_uarg_t args[5];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)entries;
-    args[2] = count;
-    args[3] = (ipo_uarg_t)(ipo_vaddr_t)glyphs;
-    args[4] = glyph_count;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name,
+        (ipo_uarg_t)(ipo_vaddr_t)entries,
+        count,
+        (ipo_uarg_t)(ipo_vaddr_t)glyphs,
+        glyph_count
+    };
     return (int)ipo_syscall(IPO_SYSCALL_KEYMAP_SET, 5u, args);
 }
 
@@ -468,95 +571,158 @@ static inline int ipo_keymap_set(const char *name, const void *entries, uint32_t
 }
 
 static inline int ipo_open(const char *path) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
     return (int)ipo_syscall(IPO_SYSCALL_FS_OPEN, 1u, args);
 }
 
 static inline int ipo_close(int fd) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_sarg_t)fd;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_sarg_t)fd };
     return (int)ipo_syscall(IPO_SYSCALL_FS_CLOSE, 1u, args);
 }
 
 static inline int ipo_read(int fd, void *buf, ipo_size_t count, ipo_size_t offset) {
-    ipo_uarg_t args[4];
-    args[0] = (ipo_uarg_t)(ipo_sarg_t)fd;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)buf;
-    args[2] = (ipo_uarg_t)count;
-    args[3] = (ipo_uarg_t)offset;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)count,
+        (ipo_uarg_t)offset
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_READ, 4u, args);
 }
 
 static inline int64_t ipo_create(const char *path, uint8_t type) {
-    ipo_uarg_t args[2];
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)path,
+        (ipo_uarg_t)type
+    };
     uint64_t val = 0ULL;
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
-    args[1] = (ipo_uarg_t)type;
     if (ipo_syscall_wide(IPO_SYSCALL_FS_CREATE, 2u, args, &val) < 0) return -1;
     return (int64_t)val;
 }
 
 static inline int ipo_write(int fd, const void *buf, ipo_size_t count, ipo_size_t offset) {
-    ipo_uarg_t args[4];
-    args[0] = (ipo_uarg_t)(ipo_sarg_t)fd;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)buf;
-    args[2] = (ipo_uarg_t)count;
-    args[3] = (ipo_uarg_t)offset;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)count,
+        (ipo_uarg_t)offset
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_WRITE, 4u, args);
 }
 
 static inline int ipo_delete(const char *path) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
     return (int)ipo_syscall(IPO_SYSCALL_FS_DELETE, 1u, args);
 }
 
 static inline int ipo_rename(const char *oldpath, const char *newpath) {
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)oldpath;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)newpath;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)oldpath,
+        (ipo_uarg_t)(ipo_vaddr_t)newpath
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_RENAME, 2u, args);
 }
 
 static inline int ipo_seek(int fd, ipo_sarg_t offset, int whence) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_sarg_t)fd;
-    args[1] = (ipo_uarg_t)offset;
-    args[2] = (ipo_uarg_t)(ipo_sarg_t)whence;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)offset,
+        (ipo_uarg_t)(ipo_sarg_t)whence
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_SEEK, 3u, args);
 }
 
+static inline int ipo_read64(int fd, void *buf, uint32_t count, uint64_t offset) {
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)count,
+        (ipo_uarg_t)(offset & 0xFFFFFFFFu),
+        (ipo_uarg_t)(offset >> 32)
+    };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_READ, 5u, args);
+}
+
+static inline int ipo_write64(int fd, const void *buf, uint32_t count, uint64_t offset) {
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)count,
+        (ipo_uarg_t)(offset & 0xFFFFFFFFu),
+        (ipo_uarg_t)(offset >> 32)
+    };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_WRITE, 5u, args);
+}
+
+static inline int64_t ipo_lseek64(int fd, int64_t offset, int whence) {
+    int64_t pos = -1;
+    uint64_t uoff = (uint64_t)offset;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(uoff & 0xFFFFFFFFu),
+        (ipo_uarg_t)(uoff >> 32),
+        (ipo_uarg_t)(ipo_sarg_t)whence,
+        (ipo_uarg_t)(ipo_vaddr_t)&pos
+    };
+    if ((int)ipo_syscall(IPO_SYSCALL_FS_LSEEK64, 5u, args) < 0) return -1;
+    return pos;
+}
+
+static inline int ipo_truncate64(const char *path, uint64_t size) {
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)path,
+        (ipo_uarg_t)(size & 0xFFFFFFFFu),
+        (ipo_uarg_t)(size >> 32)
+    };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_TRUNCATE, 3u, args);
+}
+
+static inline int ipo_ftruncate64(int fd, uint64_t size) {
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_sarg_t)fd,
+        (ipo_uarg_t)(size & 0xFFFFFFFFu),
+        (ipo_uarg_t)(size >> 32)
+    };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_FTRUNCATE, 3u, args);
+}
+
+static inline int ipo_mkdir(const char *path) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_MKDIR, 1u, args);
+}
+
+static inline int ipo_rmdir(const char *path) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
+    return (int)ipo_syscall(IPO_SYSCALL_FS_RMDIR, 1u, args);
+}
+
 static inline void *ipo_sbrk(ipo_sarg_t increment) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)increment;
+    ipo_uarg_t args[] = { (ipo_uarg_t)increment };
     ipo_sarg_t res = ipo_syscall(IPO_SYSCALL_SBRK, 1u, args);
     return (void *)(ipo_vaddr_t)res;
 }
 
 static inline uint32_t ipo_time(uint32_t *tloc) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)tloc;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)tloc };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_TIME, 1u, args);
 }
 
 static inline void ipo_exit(int status) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_sarg_t)status;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_sarg_t)status };
     ipo_syscall(IPO_SYSCALL_EXIT, 1u, args);
     while (1) { }
 }
 
 static inline int ipo_getcwd(char *buf, ipo_size_t size) {
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)buf;
-    args[1] = (ipo_uarg_t)size;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)size
+    };
     return (int)ipo_syscall(IPO_SYSCALL_GETCWD, 2u, args);
 }
 
 static inline int ipo_chdir(const char *path) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
     return (int)ipo_syscall(IPO_SYSCALL_CHDIR, 1u, args);
 }
 
@@ -570,71 +736,74 @@ static inline int ipo_getpid(void) {
 
 struct ipo_inode;
 static inline int ipo_stat(const char *path, struct ipo_inode *st) {
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)st;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)path,
+        (ipo_uarg_t)(ipo_vaddr_t)st
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_STAT, 2u, args);
 }
 
 static inline int ipo_list_dir(const char *path, char *buf, int size) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)buf;
-    args[2] = (ipo_uarg_t)(ipo_sarg_t)size;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)path,
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)(ipo_sarg_t)size
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FS_LIST, 3u, args);
 }
 
 static inline int ipo_read_line(char *buf, ipo_size_t max_len) {
     if (buf == NULL || max_len == 0u) return -1;
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)buf;
-    args[1] = (ipo_uarg_t)max_len;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)buf,
+        (ipo_uarg_t)max_len
+    };
     return (int)ipo_syscall(IPO_SYSCALL_READ, 2u, args);
 }
 
 static inline void ipo_kfree(void *ptr) {
     if (ptr == NULL) return;
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)ptr;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)ptr };
     ipo_syscall(IPO_SYSCALL_FREE, 1u, args);
 }
 
 static inline int ipo_read_line_dynamic(char **out_ptr) {
     if (out_ptr == NULL) return -1;
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)out_ptr;
-    args[1] = 0u;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)out_ptr,
+        0u
+    };
     return (int)ipo_syscall(IPO_SYSCALL_READ, 2u, args);
 }
 
 static inline int ipo_font_load(const char *path) {
     if (path != NULL) {
-        ipo_uarg_t args[1];
-        args[0] = (ipo_uarg_t)(ipo_vaddr_t)path;
+        ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)path };
         return (int)ipo_syscall(IPO_SYSCALL_FONT_LOAD, 1u, args);
     }
     return (int)ipo_syscall(IPO_SYSCALL_FONT_LOAD, 0u, NULL);
 }
 
 static inline int ipo_font_get_info(char *name_buf, uint32_t max_name_len, uint32_t *out_glyph_count) {
-    ipo_uarg_t args[3];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name_buf;
-    args[1] = max_name_len;
-    args[2] = (ipo_uarg_t)(ipo_vaddr_t)out_glyph_count;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name_buf,
+        max_name_len,
+        (ipo_uarg_t)(ipo_vaddr_t)out_glyph_count
+    };
     return (int)ipo_syscall(IPO_SYSCALL_FONT_GET_INFO, 3u, args);
 }
 
 static inline int ipo_vga_glyph(uint32_t codepoint) {
-    ipo_uarg_t args[1];
-    args[0] = codepoint;
+    ipo_uarg_t args[] = { codepoint };
     return (int)ipo_syscall(IPO_SYSCALL_VGA_GLYPH, 1u, args);
 }
 
 static inline int ipo_vga_get_screen_bounds(int32_t *width, int32_t *height) {
     if (width == NULL || height == NULL) return -1;
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)width;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)height;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)width,
+        (ipo_uarg_t)(ipo_vaddr_t)height
+    };
     return (int)ipo_syscall(IPO_SYSCALL_VGA_GET_BOUNDS, 2u, args);
 }
 
@@ -644,41 +813,37 @@ static inline int ipo_font_load_cyrillic(const char *path) {
 
 static inline int ipo_keymap_disable(const char *name) {
     if (name == NULL) return -1;
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_KEYMAP_DISABLE, 1u, args);
 }
 
 static inline int ipo_keymap_enable(const char *name) {
     if (name == NULL) return -1;
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_KEYMAP_ENABLE, 1u, args);
 }
 
 static inline int ipo_keymap_remove(const char *name) {
     if (name == NULL) return -1;
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_KEYMAP_REMOVE, 1u, args);
 }
 
 static inline int ipo_driver_register(void *drv) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)drv;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)drv };
     return (int)ipo_syscall(IPO_SYSCALL_DRIVER_REGISTER, 1u, args);
 }
 
 static inline int ipo_driver_unregister(const char *name) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_DRIVER_UNREGISTER, 1u, args);
 }
 
 static inline int ipo_driver_set_description(const char *name, const char *desc) {
-    ipo_uarg_t args[2];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)desc;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name,
+        (ipo_uarg_t)(ipo_vaddr_t)desc
+    };
     return (int)ipo_syscall(IPO_SYSCALL_DRIVER_SET_DESC, 2u, args);
 }
 
@@ -687,48 +852,48 @@ static inline int ipo_driver_list(void) {
 }
 
 static inline uint8_t ipo_port_in8(uint16_t port) {
-    ipo_uarg_t args[1] = {port};
+    ipo_uarg_t args[] = {port};
     return (uint8_t)ipo_syscall(IPO_SYSCALL_PORT_IN8, 1u, args);
 }
 
 static inline int ipo_port_out8(uint16_t port, uint8_t value) {
-    ipo_uarg_t args[2] = {port, value};
+    ipo_uarg_t args[] = {port, value};
     return (int)ipo_syscall(IPO_SYSCALL_PORT_OUT8, 2u, args);
 }
 
 static inline uint16_t ipo_port_in16(uint16_t port) {
-    ipo_uarg_t args[1] = {port};
+    ipo_uarg_t args[] = {port};
     return (uint16_t)ipo_syscall(IPO_SYSCALL_PORT_IN16, 1u, args);
 }
 
 static inline int ipo_port_out16(uint16_t port, uint16_t value) {
-    ipo_uarg_t args[2] = {port, value};
+    ipo_uarg_t args[] = {port, value};
     return (int)ipo_syscall(IPO_SYSCALL_PORT_OUT16, 2u, args);
 }
 
 static inline uint32_t ipo_port_in32(uint16_t port) {
-    ipo_uarg_t args[1] = {port};
+    ipo_uarg_t args[] = {port};
     return (uint32_t)ipo_syscall(IPO_SYSCALL_PORT_IN32, 1u, args);
 }
 
 static inline int ipo_port_out32(uint16_t port, uint32_t value) {
-    ipo_uarg_t args[2] = {port, value};
+    ipo_uarg_t args[] = {port, value};
     return (int)ipo_syscall(IPO_SYSCALL_PORT_OUT32, 2u, args);
 }
 
 static inline int ipo_binfmt_register(const char *name, const void *magic, uint32_t magic_len, uint32_t offset, const char *runner_path) {
-    ipo_uarg_t args[5];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
-    args[1] = (ipo_uarg_t)(ipo_vaddr_t)magic;
-    args[2] = magic_len;
-    args[3] = offset;
-    args[4] = (ipo_uarg_t)(ipo_vaddr_t)runner_path;
+    ipo_uarg_t args[] = {
+        (ipo_uarg_t)(ipo_vaddr_t)name,
+        (ipo_uarg_t)(ipo_vaddr_t)magic,
+        magic_len,
+        offset,
+        (ipo_uarg_t)(ipo_vaddr_t)runner_path
+    };
     return (int)ipo_syscall(IPO_SYSCALL_BINFMT_REGISTER, 5u, args);
 }
 
 static inline int ipo_binfmt_unregister(const char *name) {
-    ipo_uarg_t args[1];
-    args[0] = (ipo_uarg_t)(ipo_vaddr_t)name;
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)name };
     return (int)ipo_syscall(IPO_SYSCALL_BINFMT_UNREGISTER, 1u, args);
 }
 
@@ -737,7 +902,7 @@ static inline int ipo_binfmt_list(void) {
 }
 
 static inline int ipo_vga_get_text_info(uint16_t *out_w, uint16_t *out_h, ipo_vaddr_t *out_vram_addr) {
-    ipo_uarg_t args[3] = {
+    ipo_uarg_t args[] = {
         (ipo_uarg_t)(ipo_vaddr_t)out_w,
         (ipo_uarg_t)(ipo_vaddr_t)out_h,
         (ipo_uarg_t)(ipo_vaddr_t)out_vram_addr
@@ -746,12 +911,12 @@ static inline int ipo_vga_get_text_info(uint16_t *out_w, uint16_t *out_h, ipo_va
 }
 
 static inline int ipo_sys_input_poll_key_ext(void *out_ev) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)out_ev };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)out_ev };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_POLL_KEY_EXT, 1u, args);
 }
 
 static inline int ipo_sys_input_get_key_state(uint32_t keycode) {
-    ipo_uarg_t args[1] = { keycode };
+    ipo_uarg_t args[] = { keycode };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_GET_KEY_STATE, 1u, args);
 }
 
@@ -760,53 +925,53 @@ static inline uint32_t ipo_sys_input_get_modifiers(void) {
 }
 
 static inline uint32_t ipo_sys_shortcut_register(const void *spec) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)spec };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)spec };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_SHORTCUT_REGISTER, 1u, args);
 }
 
 static inline int ipo_sys_shortcut_unregister(uint32_t shortcut_id) {
-    ipo_uarg_t args[1] = { shortcut_id };
+    ipo_uarg_t args[] = { shortcut_id };
     return (int)ipo_syscall(IPO_SYSCALL_SHORTCUT_UNREGISTER, 1u, args);
 }
 
 static inline int ipo_sys_shortcut_poll(void *out_ev) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)out_ev };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)out_ev };
     return (int)ipo_syscall(IPO_SYSCALL_SHORTCUT_POLL, 1u, args);
 }
 
 static inline uint32_t ipo_sys_input_dev_register(const void *desc) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)desc };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)desc };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_INPUT_DEV_REGISTER, 1u, args);
 }
 
 static inline int ipo_sys_input_dev_unregister(uint32_t dev_id) {
-    ipo_uarg_t args[1] = { dev_id };
+    ipo_uarg_t args[] = { dev_id };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_DEV_UNREGISTER, 1u, args);
 }
 
 static inline int ipo_sys_input_dev_emit(uint32_t dev_id, const void *ev) {
-    ipo_uarg_t args[2] = { dev_id, (ipo_uarg_t)(ipo_vaddr_t)ev };
+    ipo_uarg_t args[] = { dev_id, (ipo_uarg_t)(ipo_vaddr_t)ev };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_DEV_EMIT, 2u, args);
 }
 
 static inline uint32_t ipo_sys_input_dev_list(void *out_arr, uint32_t max_count) {
-    ipo_uarg_t args[2] = { (ipo_uarg_t)(ipo_vaddr_t)out_arr, max_count };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)out_arr, max_count };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_INPUT_DEV_LIST, 2u, args);
 }
 
 static inline int ipo_sys_input_dev_poll_event(uint32_t dev_filter_id, void *out_ev) {
-    ipo_uarg_t args[2] = { dev_filter_id, (ipo_uarg_t)(ipo_vaddr_t)out_ev };
+    ipo_uarg_t args[] = { dev_filter_id, (ipo_uarg_t)(ipo_vaddr_t)out_ev };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_DEV_POLL_EVENT, 2u, args);
 }
 
 static inline int ipo_sys_input_dev_get_state(uint32_t dev_id, uint16_t type, uint32_t code, int32_t *out_val) {
-    ipo_uarg_t args[4] = { dev_id, (ipo_uarg_t)type, code, (ipo_uarg_t)(ipo_vaddr_t)out_val };
+    ipo_uarg_t args[] = { dev_id, (ipo_uarg_t)type, code, (ipo_uarg_t)(ipo_vaddr_t)out_val };
     return (int)ipo_syscall(IPO_SYSCALL_INPUT_DEV_GET_STATE, 4u, args);
 }
 
 static inline int ipo_sys_mouse_inject(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
                                        uint32_t buttons_mask, bool is_absolute) {
-    ipo_uarg_t args[5] = {
+    ipo_uarg_t args[] = {
         (ipo_uarg_t)(ipo_sarg_t)dx_or_x, (ipo_uarg_t)(ipo_sarg_t)dy_or_y, (ipo_uarg_t)(ipo_sarg_t)dz,
         buttons_mask, is_absolute ? 1u : 0u
     };
@@ -814,77 +979,77 @@ static inline int ipo_sys_mouse_inject(int32_t dx_or_x, int32_t dy_or_y, int32_t
 }
 
 static inline uint32_t ipo_sys_ps2_hook_register(uint32_t chan_mask, uint32_t flags) {
-    ipo_uarg_t args[2] = { chan_mask, flags };
+    ipo_uarg_t args[] = { chan_mask, flags };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_PS2_HOOK_REGISTER, 2u, args);
 }
 
 static inline int ipo_sys_ps2_hook_unregister(uint32_t handle) {
-    ipo_uarg_t args[1] = { handle };
+    ipo_uarg_t args[] = { handle };
     return (int)ipo_syscall(IPO_SYSCALL_PS2_HOOK_UNREGISTER, 1u, args);
 }
 
 static inline uint32_t ipo_sys_ps2_hook_poll(uint32_t handle, void *out_events, uint32_t max_count) {
-    ipo_uarg_t args[3] = { handle, (ipo_uarg_t)(ipo_vaddr_t)out_events, max_count };
+    ipo_uarg_t args[] = { handle, (ipo_uarg_t)(ipo_vaddr_t)out_events, max_count };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_PS2_HOOK_POLL, 3u, args);
 }
 
 static inline int ipo_sys_ps2_transact(const void *req) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)req };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)req };
     return (int)ipo_syscall(IPO_SYSCALL_PS2_TRANSACT, 1u, args);
 }
 
 static inline uint32_t ipo_sys_irq_subscribe(uint8_t irq) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)irq };
+    ipo_uarg_t args[] = { (ipo_uarg_t)irq };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_IRQ_SUBSCRIBE, 1u, args);
 }
 
 static inline int ipo_sys_irq_unsubscribe(uint32_t handle) {
-    ipo_uarg_t args[1] = { handle };
+    ipo_uarg_t args[] = { handle };
     return (int)ipo_syscall(IPO_SYSCALL_IRQ_UNSUBSCRIBE, 1u, args);
 }
 
 static inline uint32_t ipo_sys_irq_poll(uint32_t handle, uint32_t *out_total, uint64_t *out_last_ms) {
-    ipo_uarg_t args[3] = { handle, (ipo_uarg_t)(ipo_vaddr_t)out_total, (ipo_uarg_t)(ipo_vaddr_t)out_last_ms };
+    ipo_uarg_t args[] = { handle, (ipo_uarg_t)(ipo_vaddr_t)out_total, (ipo_uarg_t)(ipo_vaddr_t)out_last_ms };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_IRQ_POLL, 3u, args);
 }
 
 static inline uint32_t ipo_sys_irq_get_count(uint8_t irq) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)irq };
+    ipo_uarg_t args[] = { (ipo_uarg_t)irq };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_IRQ_GET_COUNT, 1u, args);
 }
 
 static inline uint32_t ipo_sys_irq_register_cb(uint8_t irq, void (*fn)(uint8_t, void *), void *ctx) {
-    ipo_uarg_t args[3] = { (ipo_uarg_t)irq, (ipo_uarg_t)(ipo_vaddr_t)fn, (ipo_uarg_t)(ipo_vaddr_t)ctx };
+    ipo_uarg_t args[] = { (ipo_uarg_t)irq, (ipo_uarg_t)(ipo_vaddr_t)fn, (ipo_uarg_t)(ipo_vaddr_t)ctx };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_IRQ_REGISTER_CB, 3u, args);
 }
 
 static inline int ipo_sys_irq_unregister_cb(uint32_t handle) {
-    ipo_uarg_t args[1] = { handle };
+    ipo_uarg_t args[] = { handle };
     return (int)ipo_syscall(IPO_SYSCALL_IRQ_UNREGISTER_CB, 1u, args);
 }
 
 static inline void *ipo_sys_hw_map_mmio(ipo_paddr_t phys_addr, ipo_size_t size, uint32_t flags) {
-    ipo_uarg_t args[3] = { (ipo_uarg_t)phys_addr, (ipo_uarg_t)size, flags };
+    ipo_uarg_t args[] = { (ipo_uarg_t)phys_addr, (ipo_uarg_t)size, flags };
     return (void *)(ipo_vaddr_t)ipo_syscall(IPO_SYSCALL_HW_MAP_MMIO, 3u, args);
 }
 
 static inline int ipo_sys_hw_unmap_mmio(void *virt_addr, ipo_size_t size) {
-    ipo_uarg_t args[2] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr, (ipo_uarg_t)size };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr, (ipo_uarg_t)size };
     return (int)ipo_syscall(IPO_SYSCALL_HW_UNMAP_MMIO, 2u, args);
 }
 
 static inline void *ipo_sys_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_phys) {
-    ipo_uarg_t args[3] = { (ipo_uarg_t)size, (ipo_uarg_t)alignment, (ipo_uarg_t)(ipo_vaddr_t)out_phys };
+    ipo_uarg_t args[] = { (ipo_uarg_t)size, (ipo_uarg_t)alignment, (ipo_uarg_t)(ipo_vaddr_t)out_phys };
     return (void *)(ipo_vaddr_t)ipo_syscall(IPO_SYSCALL_HW_ALLOC_DMA, 3u, args);
 }
 
 static inline int ipo_sys_hw_free_dma(void *virt_addr) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr };
     return (int)ipo_syscall(IPO_SYSCALL_HW_FREE_DMA, 1u, args);
 }
 
 static inline ipo_paddr_t ipo_sys_hw_virt_to_phys(const void *virt_addr) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)virt_addr };
     return (ipo_paddr_t)(ipo_uarg_t)ipo_syscall(IPO_SYSCALL_HW_VIRT_TO_PHYS, 1u, args);
 }
 
@@ -893,22 +1058,22 @@ static inline uint32_t ipo_sys_pci_get_count(void) {
 }
 
 static inline int ipo_sys_pci_get_device(uint32_t index, void *out_info) {
-    ipo_uarg_t args[2] = { index, (ipo_uarg_t)(ipo_vaddr_t)out_info };
+    ipo_uarg_t args[] = { index, (ipo_uarg_t)(ipo_vaddr_t)out_info };
     return (int)ipo_syscall(IPO_SYSCALL_PCI_GET_DEVICE, 2u, args);
 }
 
 static inline uint32_t ipo_sys_pci_config_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t width) {
-    ipo_uarg_t args[5] = { bus, slot, func, offset, width };
+    ipo_uarg_t args[] = { bus, slot, func, offset, width };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_PCI_CONFIG_READ, 5u, args);
 }
 
 static inline int ipo_sys_pci_config_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t width, uint32_t value) {
-    ipo_uarg_t args[6] = { bus, slot, func, offset, width, value };
+    ipo_uarg_t args[] = { bus, slot, func, offset, width, value };
     return (int)ipo_syscall(IPO_SYSCALL_PCI_CONFIG_WRITE, 6u, args);
 }
 
 static inline int ipo_sys_pci_enable_bus_master(uint8_t bus, uint8_t slot, uint8_t func) {
-    ipo_uarg_t args[3] = { bus, slot, func };
+    ipo_uarg_t args[] = { bus, slot, func };
     return (int)ipo_syscall(IPO_SYSCALL_PCI_ENABLE_BUS_MASTER, 3u, args);
 }
 
@@ -917,18 +1082,62 @@ static inline uint32_t ipo_sys_device_get_count(void) {
 }
 
 static inline int ipo_sys_device_get_info(uint32_t index, void *out_info) {
-    ipo_uarg_t args[2] = { index, (ipo_uarg_t)(ipo_vaddr_t)out_info };
+    ipo_uarg_t args[] = { index, (ipo_uarg_t)(ipo_vaddr_t)out_info };
     return (int)ipo_syscall(IPO_SYSCALL_DEV_GET_INFO, 2u, args);
 }
 
 static inline uint32_t ipo_sys_device_register(const void *info) {
-    ipo_uarg_t args[1] = { (ipo_uarg_t)(ipo_vaddr_t)info };
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)info };
     return (uint32_t)ipo_syscall(IPO_SYSCALL_DEV_REGISTER, 1u, args);
 }
 
 static inline int ipo_sys_device_unregister(uint32_t dev_id) {
-    ipo_uarg_t args[1] = { dev_id };
+    ipo_uarg_t args[] = { dev_id };
     return (int)ipo_syscall(IPO_SYSCALL_DEV_UNREGISTER, 1u, args);
+}
+
+static inline int ipo_thread_detach(uint32_t thread_id) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)thread_id };
+    return (int)ipo_syscall(IPO_SYSCALL_THREAD_DETACH, 1u, args);
+}
+
+static inline int ipo_thread_set_tls(ipo_vaddr_t tls_base) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)tls_base };
+    return (int)ipo_syscall(IPO_SYSCALL_THREAD_SET_TLS, 1u, args);
+}
+
+static inline ipo_vaddr_t ipo_thread_get_tls(void) {
+    return (ipo_vaddr_t)ipo_syscall(IPO_SYSCALL_THREAD_GET_TLS, 0u, NULL);
+}
+
+static inline int ipo_clock_gettime(uint32_t clock_id, ipo_timespec_t *ts) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)clock_id, (ipo_uarg_t)(ipo_vaddr_t)ts };
+    return (int)ipo_syscall(IPO_SYSCALL_CLOCK_GETTIME, 2u, args);
+}
+
+static inline int ipo_nanosleep(const ipo_timespec_t *req, ipo_timespec_t *rem) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)req, (ipo_uarg_t)(ipo_vaddr_t)rem };
+    return (int)ipo_syscall(IPO_SYSCALL_NANOSLEEP, 2u, args);
+}
+
+static inline int ipo_futex(volatile uint32_t *uaddr, uint32_t op, uint32_t val, ipo_uarg_t timeout_or_ts) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)uaddr, (ipo_uarg_t)op, (ipo_uarg_t)val, timeout_or_ts };
+    return (int)ipo_syscall(IPO_SYSCALL_FUTEX, 4u, args);
+}
+
+static inline void *ipo_mmap(void *hint, ipo_size_t len, uint32_t prot, uint32_t flags) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)hint, (ipo_uarg_t)len, (ipo_uarg_t)prot, (ipo_uarg_t)flags };
+    return (void *)(ipo_vaddr_t)ipo_syscall(IPO_SYSCALL_MMAP, 4u, args);
+}
+
+static inline int ipo_munmap(void *addr, ipo_size_t len) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)addr, (ipo_uarg_t)len };
+    return (int)ipo_syscall(IPO_SYSCALL_MUNMAP, 2u, args);
+}
+
+static inline int ipo_mprotect(void *addr, ipo_size_t len, uint32_t prot) {
+    ipo_uarg_t args[] = { (ipo_uarg_t)(ipo_vaddr_t)addr, (ipo_uarg_t)len, (ipo_uarg_t)prot };
+    return (int)ipo_syscall(IPO_SYSCALL_MPROTECT, 3u, args);
 }
 
 void syscall_reset_user_heap(void);

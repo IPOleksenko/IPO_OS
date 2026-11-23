@@ -663,36 +663,62 @@ int ipo_chan_receive(uint32_t chan_id, void *buf, uint32_t max_len) {
 void ipo_chan_poll_all(void) {
     if (!s_ext_inited) return;
 
-    static uint8_t  *s_poll_buf = NULL;
-    static uint32_t  s_poll_cap = 0u;
+    typedef struct {
+        uint32_t cid;
+        int (*rx_fn)(void *, uint32_t, void *);
+        int (*peek_fn)(void *);
+        void *priv;
+        uint32_t need;
+    } poll_chan_snap_t;
 
-    for (uint32_t i = 0; i < s_chan_cap; i++) {
-        if (!s_chans[i].active || !s_chans[i].desc.poll_rx) continue;
-        uint32_t cid = s_chans[i].id;
-        int (*rx_fn)(void *, uint32_t, void *) = s_chans[i].desc.poll_rx;
-        int (*peek_fn)(void *) = s_chans[i].desc.peek_rx_size;
-        void *priv = s_chans[i].desc.priv;
-
-        uint32_t need = s_chans[i].desc.mtu + 64u;
-        if (peek_fn) {
-            int p = peek_fn(priv);
-            if (p <= 0) continue;
-            if ((uint32_t)p > need) need = (uint32_t)p;
-        }
-        if (need < 2048u) need = 2048u;
-
-        if (need > s_poll_cap || !s_poll_buf) {
-            uint8_t *nb = (uint8_t *)krealloc(s_poll_buf, need);
-            if (!nb) continue;
-            s_poll_buf = nb;
-            s_poll_cap = need;
-        }
-
-        int len = rx_fn(s_poll_buf, s_poll_cap, priv);
-        if (len > 0) {
-            ipo_chan_deliver_rx(cid, s_poll_buf, (uint32_t)len);
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_chan_lock);
+    uint32_t cap = s_chan_cap;
+    uint32_t snap_cnt = 0u;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (s_chans[i].active && s_chans[i].desc.poll_rx) {
+            snap_cnt++;
         }
     }
+    poll_chan_snap_t *snaps = (snap_cnt > 0u)
+        ? (poll_chan_snap_t *)kmalloc((size_t)snap_cnt * sizeof(poll_chan_snap_t))
+        : NULL;
+    uint32_t filled = 0u;
+    if (snaps) {
+        for (uint32_t i = 0; i < cap && filled < snap_cnt; i++) {
+            if (!s_chans[i].active || !s_chans[i].desc.poll_rx) continue;
+            snaps[filled].cid = s_chans[i].id;
+            snaps[filled].rx_fn = s_chans[i].desc.poll_rx;
+            snaps[filled].peek_fn = s_chans[i].desc.peek_rx_size;
+            snaps[filled].priv = s_chans[i].desc.priv;
+            uint32_t need = s_chans[i].desc.mtu + 64u;
+            if (need < 2048u) need = 2048u;
+            snaps[filled].need = need;
+            filled++;
+        }
+    }
+    spin_unlock_irqrestore(&s_chan_lock, irq_flags);
+
+    if (!snaps) return;
+
+    for (uint32_t s = 0; s < filled; s++) {
+        for (uint32_t pkt = 0; pkt < 64u; pkt++) {
+            uint32_t need = snaps[s].need;
+            if (snaps[s].peek_fn) {
+                int p = snaps[s].peek_fn(snaps[s].priv);
+                if (p <= 0) break;
+                if ((uint32_t)p > need) need = (uint32_t)p;
+            }
+            uint8_t *buf = (uint8_t *)kmalloc(need);
+            if (!buf) break;
+            int len = snaps[s].rx_fn(buf, need, snaps[s].priv);
+            if (len > 0) {
+                ipo_chan_deliver_rx(snaps[s].cid, buf, (uint32_t)len);
+            }
+            kfree(buf);
+            if (len <= 0 || !snaps[s].peek_fn) break;
+        }
+    }
+    kfree(snaps);
 }
 
 int ipo_chan_ioctl(uint32_t chan_id, uint32_t cmd, void *arg) {

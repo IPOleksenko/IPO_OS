@@ -1,11 +1,13 @@
 #include <driver/vbe_bga.h>
 #include <driver/pci.h>
+#include <memory/address_space.h>
 #include <ioport.h>
 #include <vga.h>
 #include <vga_gfx.h>
 #include <stdio.h>
 #include <string.h>
 #include <driver/input/mouse.h>
+#include <driver/virtio_gpu.h>
 
 static vbe_bga_info_t g_bga_info = {
     .available = false,
@@ -14,6 +16,10 @@ static vbe_bga_info_t g_bga_info = {
     .height    = 0,
     .bpp       = 0
 };
+
+static uint32_t s_bga_vram_bytes = 0u;
+static uint32_t s_bga_bpp_mask = 0u;
+static bool     s_bga_wc_enabled = false;
 
 static inline void bga_write_register(uint16_t index, uint16_t value) {
     outw(VBE_DISPI_IOPORT_INDEX, index);
@@ -26,9 +32,20 @@ static inline uint16_t bga_read_register(uint16_t index) {
 }
 
 bool vbe_bga_probe(vbe_bga_info_t *out_info) {
-    /* Probe PCI display adapter (0x1234:0x1111) for LFB BAR0 */
+    /* Probe PCI display adapter (0x1234:0x1111, or VirtIO-VGA 0x1AF4:0x1050) for LFB BAR0 */
     pci_device_t dev;
     bool pci_found = pci_find_device(BGA_PCI_VENDOR_ID, BGA_PCI_DEVICE_ID, &dev);
+    if (!pci_found) {
+        pci_device_t vdev;
+        if (pci_find_device(0x1AF4u, 0x1050u, &vdev) &&
+            vdev.class_code == 0x03u && vdev.subclass == 0x00u) {
+            dev = vdev;
+            pci_found = true;
+        } else if (pci_find_class(0x03u, 0x00u, &vdev)) {
+            dev = vdev;
+            pci_found = true;
+        }
+    }
     if (pci_found) {
         /* Enable I/O space (bit 0), memory space (bit 1), and bus mastering (bit 2) */
         uint16_t cmd = pci_read_word(dev.bus, dev.slot, dev.func, 0x04);
@@ -60,6 +77,22 @@ bool vbe_bga_probe(vbe_bga_info_t *out_info) {
     g_bga_info.available = true;
     if (!pci_found) {
         g_bga_info.lfb_addr = BGA_DEFAULT_LFB_ADDR;
+    }
+
+    uint16_t vram_64k = bga_read_register(VBE_DISPI_INDEX_VIDEO_MEMORY_64K);
+    s_bga_vram_bytes = (vram_64k > 0u) ? ((uint32_t)vram_64k * 65536u) : (16u * 1024u * 1024u);
+    /* DISPI ID >= 0xB0C2 (ID2+) guarantees 15/16/24/32 bpp LFB support; ID0/ID1 support 8/15/16/24 */
+    s_bga_bpp_mask = (1u << 0); /* 8 bpp */
+    if (id >= VBE_DISPI_ID1) s_bga_bpp_mask |= (1u << 1) | (1u << 2) | (1u << 3);
+    if (id >= VBE_DISPI_ID2) s_bga_bpp_mask |= (1u << 4);
+
+    if (!s_bga_wc_enabled) {
+        s_bga_wc_enabled = address_space_mark_lfb_wc(g_bga_info.lfb_addr, (ipo_size_t)s_bga_vram_bytes);
+        if (s_bga_wc_enabled) {
+            serial_printf("[vbe_bga] ID=0x%x LFB=0x%x VRAM=%u MiB WC=1\n",
+                          (unsigned)id, (unsigned)g_bga_info.lfb_addr,
+                          (unsigned)(s_bga_vram_bytes / (1024u * 1024u)));
+        }
     }
 
     if (out_info) {
@@ -98,8 +131,7 @@ bool vbe_bga_is_enabled(void) {
 }
 
 bool vbe_bga_mode_request_valid(int width, int height, int bpp) {
-    if (!vbe_bga_is_available() || width < 0 || height < 0 ||
-        width > 0xFFFF || height > 0xFFFF ||
+    if (!vbe_bga_is_available() || width <= 0 || height <= 0 ||
         (bpp != 8 && bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32)) {
         return false;
     }
@@ -128,6 +160,15 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
 
     serial_printf("[vbe_bga] requesting mode %dx%d at %d bpp\n", width, height, bpp);
 
+    if (!s_bga_wc_enabled && s_bga_vram_bytes > 0u) {
+        s_bga_wc_enabled = address_space_mark_lfb_wc(g_bga_info.lfb_addr, (ipo_size_t)s_bga_vram_bytes);
+        if (s_bga_wc_enabled) {
+            serial_printf("[vbe_bga] enabled WC on LFB=0x%x (%u MiB)\n",
+                          (unsigned)g_bga_info.lfb_addr,
+                          (unsigned)(s_bga_vram_bytes / (1024u * 1024u)));
+        }
+    }
+
     bool prev_enabled = vbe_bga_is_enabled();
     int prev_w = g_bga_info.width;
     int prev_h = g_bga_info.height;
@@ -136,7 +177,9 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
     /* Save standard VGA text state before mode switch */
     vga_save_text_state();
 
-    bga_program_mode_regs((uint16_t)width, (uint16_t)height, (uint16_t)bpp);
+    uint16_t req_w16 = (width > 0xFFFF) ? 0xFFFFu : (uint16_t)width;
+    uint16_t req_h16 = (height > 0xFFFF) ? 0xFFFFu : (uint16_t)height;
+    bga_program_mode_regs(req_w16, req_h16, (uint16_t)bpp);
 
     uint16_t actual_width = bga_read_register(VBE_DISPI_INDEX_XRES);
     uint16_t actual_height = bga_read_register(VBE_DISPI_INDEX_YRES);
@@ -166,9 +209,9 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
 
     /* DISPI hardware aligns XRES down to an 8-pixel boundary (e.g. 999 -> 992)
      * and clamps out-of-range requests while staying enabled. */
-    bool width_ok = (actual_width == (uint16_t)width) ||
-                    (width >= 8 && actual_width == (uint16_t)(width & ~7));
-    if (!width_ok || actual_height != (uint16_t)height) {
+    bool width_ok = (actual_width == req_w16) ||
+                    (req_w16 >= 8u && actual_width == (uint16_t)(req_w16 & ~7u));
+    if (!width_ok || actual_height != req_h16) {
         g_bga_info.width = (int)actual_width;
         g_bga_info.height = (int)actual_height;
         g_bga_info.bpp = (int)actual_bpp;
@@ -182,11 +225,13 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
     g_bga_info.width = actual_width;
     g_bga_info.height = actual_height;
     g_bga_info.bpp = actual_bpp;
+    s_bga_enabled_cached = 1;
     mouse_set_bounds_from_display();
     return true;
 }
 
 void vbe_bga_restore_text_mode(void) {
+    virtio_gpu_scanout_disable();
     if (vbe_bga_is_available()) {
         bga_write_register(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         s_bga_enabled_cached = 0;
@@ -203,3 +248,21 @@ void *vbe_bga_get_framebuffer(void) {
 int vbe_bga_get_width(void)  { return g_bga_info.width; }
 int vbe_bga_get_height(void) { return g_bga_info.height; }
 int vbe_bga_get_bpp(void)    { return g_bga_info.bpp; }
+
+uint32_t vbe_bga_get_vram_bytes(void) {
+    if (!g_bga_info.available) vbe_bga_probe(NULL);
+    return s_bga_vram_bytes;
+}
+
+uint32_t vbe_bga_get_supported_bpp_mask(void) {
+    if (!g_bga_info.available) vbe_bga_probe(NULL);
+    return s_bga_bpp_mask;
+}
+
+bool vbe_bga_is_wc_enabled(void) {
+    if (!g_bga_info.available) vbe_bga_probe(NULL);
+    if (!s_bga_wc_enabled && s_bga_vram_bytes > 0u) {
+        s_bga_wc_enabled = address_space_mark_lfb_wc(g_bga_info.lfb_addr, (ipo_size_t)s_bga_vram_bytes);
+    }
+    return s_bga_wc_enabled;
+}

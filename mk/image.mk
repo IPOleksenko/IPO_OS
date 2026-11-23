@@ -8,7 +8,13 @@ image: $(OS_BIN)
 $(OS_BIN): $(BOOT_BIN) $(KERNEL_BIN)
 	@mkdir -p $(dir $@)
 	cat $(BOOT_BIN) $(KERNEL_BIN) > $@
-	@echo "[image] Built unified OS image: $@ ($$(stat -c %s $@) bytes)"
+	@sz=$$(stat -c %s $@); \
+	max=$$((2030 * 512)); \
+	echo "[image] Built unified OS image: $@ ($$sz / $$max bytes, $$(( (sz + 511) / 512 )) / 2030 sectors)"; \
+	if [ $$sz -gt $$max ]; then \
+		echo "[image] ERROR: $@ exceeds 2030 sectors (would corrupt STORAGE_POOL_PRIMARY_SB_LBA)!"; \
+		exit 1; \
+	fi
 
 # Create a 512 MiB raw disk image if missing and write boot/kernel image
 $(DISK_IMG): $(OS_BIN)

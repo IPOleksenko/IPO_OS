@@ -1,6 +1,9 @@
 #include <driver/pci.h>
 #include <ioport.h>
+#include <kernel/smp.h>
+#include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
+#include <memory/address_space.h>
 #include <string.h>
 
 static pci_device_t *s_pci_devices = NULL;
@@ -135,11 +138,18 @@ static void pci_probe_vpd_capability(pci_device_t *dev) {
         uint8_t cap_id = pci_read_byte(dev->bus, dev->slot, dev->func, cap_ptr);
         uint8_t next_ptr = pci_read_byte(dev->bus, dev->slot, dev->func, cap_ptr + 1) & ~3u;
         if (cap_id == 0x03) {
-            size_t max_vpd = 256;
-            uint8_t *vpd_buf = (uint8_t *)kmalloc(max_vpd);
+            size_t vpd_cap = 256u;
+            uint8_t *vpd_buf = (uint8_t *)kmalloc(vpd_cap);
             if (!vpd_buf) return;
             size_t read_bytes = 0;
-            for (uint16_t addr = 0; addr < max_vpd; addr += 4) {
+            for (uint16_t addr = 0; addr < 0x8000u; addr += 4) {
+                if (read_bytes + 4u > vpd_cap) {
+                    size_t next_cap = vpd_cap * 2u;
+                    uint8_t *nb = (uint8_t *)krealloc(vpd_buf, next_cap);
+                    if (!nb) break;
+                    vpd_buf = nb;
+                    vpd_cap = next_cap;
+                }
                 pci_write_word(dev->bus, dev->slot, dev->func, cap_ptr + 2, addr & 0x7FFCu);
                 int timeout = 10000;
                 uint16_t vpd_addr = 0;
@@ -289,10 +299,11 @@ static void pci_probe_option_roms(pci_device_t *dev) {
     if (mask == 0 || mask == 0xFFFFFFFFu || (mask & ~0x7FFu) == 0) return;
 
     uint32_t rom_size = ~(mask & ~0x7FFu) + 1u;
-    if (rom_size == 0 || rom_size > 0x100000u) return;
+    if (rom_size == 0) return;
 
     uint32_t map_addr = orig_rom & ~0x7FFu;
-    if (map_addr < 0x01000000u || map_addr >= 0xFFE00000u) {
+    if (map_addr < 0x01000000u || map_addr >= 0xFFE00000u || map_addr > 0xFFE00000u - rom_size) {
+        if (rom_size > (0xFFE00000u - 0xFE800000u)) return;
         map_addr = 0xFE800000u;
     }
 
@@ -369,8 +380,13 @@ static void pci_probe_hardware_strings(pci_device_t *dev) {
 
 static bool pci_store_device(const pci_device_t *dev) {
     if (s_pci_count >= s_pci_capacity) {
-        uint32_t new_cap = (s_pci_capacity == 0) ? 8 : s_pci_capacity * 2;
-        pci_device_t *new_arr = (pci_device_t *)kmalloc(new_cap * sizeof(pci_device_t));
+        uint32_t new_cap = (s_pci_capacity == 0) ? 8u : s_pci_capacity * 2u;
+        size_t alloc_bytes = 0u;
+        if (new_cap <= s_pci_capacity ||
+            !ipo_size_mul_ok((size_t)new_cap, sizeof(pci_device_t), &alloc_bytes)) {
+            return false;
+        }
+        pci_device_t *new_arr = (pci_device_t *)kmalloc(alloc_bytes);
         if (!new_arr) return false;
         if (s_pci_devices && s_pci_count > 0) {
             memcpy(new_arr, s_pci_devices, s_pci_count * sizeof(pci_device_t));
@@ -386,8 +402,13 @@ static bool pci_store_device(const pci_device_t *dev) {
 static bool pci_device_add_bar(pci_device_t *dev, uint32_t val) {
     if (!dev) return false;
     if (dev->bar_count >= dev->bar_cap) {
-        size_t new_cap = (dev->bar_cap == 0) ? 4 : (dev->bar_cap * 2);
-        uint32_t *new_bar = (uint32_t *)krealloc(dev->bar, new_cap * sizeof(uint32_t));
+        size_t new_cap = (dev->bar_cap == 0) ? 4u : (dev->bar_cap * 2u);
+        size_t alloc_bytes = 0u;
+        if (new_cap <= dev->bar_cap ||
+            !ipo_size_mul_ok(new_cap, sizeof(uint32_t), &alloc_bytes)) {
+            return false;
+        }
+        uint32_t *new_bar = (uint32_t *)krealloc(dev->bar, alloc_bytes);
         if (!new_bar) return false;
         dev->bar = new_bar;
         dev->bar_cap = new_cap;
@@ -479,9 +500,11 @@ uint32_t pci_scan_all(void (*callback)(const pci_device_t *dev, void *user_data)
         if (!bus_has_device && bus > 1) {
             bool higher_bus_expected = false;
             for (uint32_t i = 0; i < s_pci_count; i++) {
-                if (s_pci_devices[i].class_code == 0x06 && s_pci_devices[i].subclass == 0x04) {
+                if (s_pci_devices[i].class_code == 0x06 &&
+                    (s_pci_devices[i].subclass == 0x04 || s_pci_devices[i].subclass == 0x07)) {
                     uint8_t sec_bus = pci_read_byte(s_pci_devices[i].bus, s_pci_devices[i].slot, s_pci_devices[i].func, 0x19);
-                    if (sec_bus >= bus) {
+                    uint8_t sub_bus = pci_read_byte(s_pci_devices[i].bus, s_pci_devices[i].slot, s_pci_devices[i].func, 0x1A);
+                    if (sec_bus >= bus || sub_bus >= bus) {
                         higher_bus_expected = true;
                         break;
                     }
@@ -548,7 +571,117 @@ bool pci_find_class(uint8_t class_code, uint8_t subclass, pci_device_t *out_dev)
 void pci_enable_bus_mastering(const pci_device_t *dev) {
     if (!dev) return;
     uint16_t cmd = pci_read_word(dev->bus, dev->slot, dev->func, 0x04);
-    cmd |= 0x0005; /* Bit 0: I/O Space, Bit 2: Bus Master */
+    cmd |= 0x0007u; /* Bit 0: I/O Space, Bit 1: Memory Space, Bit 2: Bus Master */
     pci_write_word(dev->bus, dev->slot, dev->func, 0x04, cmd);
+}
+
+bool pci_bar_is_io(const pci_device_t *dev, uint8_t bar_idx) {
+    if (!dev || !dev->bar || bar_idx >= dev->bar_count) return false;
+    return (dev->bar[bar_idx] & 1u) != 0u;
+}
+
+bool pci_bar_is_64bit(const pci_device_t *dev, uint8_t bar_idx) {
+    if (!dev || !dev->bar || bar_idx >= dev->bar_count) return false;
+    uint32_t lo = dev->bar[bar_idx];
+    if ((lo & 1u) != 0u) return false;
+    return ((lo >> 1) & 3u) == 2u;
+}
+
+uint64_t pci_get_bar_addr(const pci_device_t *dev, uint8_t bar_idx) {
+    if (!dev || !dev->bar || bar_idx >= dev->bar_count) return 0ULL;
+    uint32_t lo = dev->bar[bar_idx];
+    if (lo == 0u) return 0ULL;
+    if ((lo & 1u) != 0u) {
+        return (uint64_t)(lo & ~0x3u);
+    }
+    uint64_t addr = (uint64_t)(lo & ~0xFu);
+    if (((lo >> 1) & 3u) == 2u && (uint32_t)bar_idx + 1u < dev->bar_count) {
+        addr |= ((uint64_t)dev->bar[bar_idx + 1u] << 32);
+    }
+    return addr;
+}
+
+uint64_t pci_get_bar_size(const pci_device_t *dev, uint8_t bar_idx) {
+    if (!dev || !dev->bar || bar_idx >= dev->bar_count) return 0ULL;
+    uint8_t off = (uint8_t)(0x10u + bar_idx * 4u);
+    ipo_reg_t flags = irq_save();
+    uint16_t orig_cmd = pci_read_word(dev->bus, dev->slot, dev->func, 0x04u);
+    pci_write_word(dev->bus, dev->slot, dev->func, 0x04u, (uint16_t)(orig_cmd & ~0x0003u));
+
+    uint32_t orig_lo = pci_read_dword(dev->bus, dev->slot, dev->func, off);
+    pci_write_dword(dev->bus, dev->slot, dev->func, off, 0xFFFFFFFFu);
+    uint32_t mask_lo = pci_read_dword(dev->bus, dev->slot, dev->func, off);
+    pci_write_dword(dev->bus, dev->slot, dev->func, off, orig_lo);
+
+    uint64_t size = 0ULL;
+    if ((orig_lo & 1u) != 0u) {
+        uint32_t m = mask_lo & ~0x3u;
+        if (m != 0u) size = (uint64_t)((~m + 1u) & 0xFFFFu);
+    } else if (((orig_lo >> 1) & 3u) == 2u && (uint32_t)bar_idx + 1u < dev->bar_count) {
+        uint8_t off_hi = (uint8_t)(off + 4u);
+        uint32_t orig_hi = pci_read_dword(dev->bus, dev->slot, dev->func, off_hi);
+        pci_write_dword(dev->bus, dev->slot, dev->func, off_hi, 0xFFFFFFFFu);
+        uint32_t mask_hi = pci_read_dword(dev->bus, dev->slot, dev->func, off_hi);
+        pci_write_dword(dev->bus, dev->slot, dev->func, off_hi, orig_hi);
+        uint64_t m = ((uint64_t)mask_hi << 32) | (uint64_t)(mask_lo & ~0xFu);
+        if (m != 0ULL) size = ~m + 1ULL;
+    } else {
+        uint32_t m = mask_lo & ~0xFu;
+        if (m != 0u) size = (uint64_t)(~m + 1u);
+    }
+
+    pci_write_word(dev->bus, dev->slot, dev->func, 0x04u, orig_cmd);
+    irq_restore(flags);
+    return size;
+}
+
+static uint32_t s_pci_mmio64_cursor = 0xF2000000u;
+
+void *pci_map_bar(uint64_t phys_addr, size_t size) {
+    if (phys_addr == 0ULL || size == 0u) return NULL;
+    if (phys_addr < 0x100000000ULL && phys_addr + (uint64_t)size <= 0x100000000ULL) {
+        return (void *)(uintptr_t)phys_addr;
+    }
+    if (arch_mmu_get_paging_levels() < 4u) {
+        return NULL;
+    }
+    uint32_t page_off = (uint32_t)(phys_addr & 0xFFFu);
+    uint64_t phys_base = phys_addr & ~0xFFFULL;
+    size_t aligned_len = (size + (size_t)page_off + 4095u) & ~4095u;
+    if (aligned_len == 0u) return NULL;
+
+    ipo_vaddr_t va_base = (ipo_vaddr_t)s_pci_mmio64_cursor;
+    for (;;) {
+        if (va_base >= 0xFE000000u || va_base > 0xFE000000u - (ipo_vaddr_t)aligned_len) {
+            return NULL;
+        }
+        bool clash = false;
+        for (uint32_t i = 0; i < s_pci_count && !clash; i++) {
+            const pci_device_t *d = &s_pci_devices[i];
+            for (size_t b = 0; b < d->bar_count; b++) {
+                if (pci_bar_is_io(d, (uint8_t)b)) continue;
+                uint64_t ba = pci_get_bar_addr(d, (uint8_t)b);
+                if (ba != 0ULL && ba < 0x100000000ULL &&
+                    ba + 0x1000000ULL > va_base && ba < (uint64_t)va_base + aligned_len) {
+                    clash = true;
+                    break;
+                }
+                if (pci_bar_is_64bit(d, (uint8_t)b)) b++;
+            }
+        }
+        if (!clash) break;
+        va_base += 0x00200000u;
+    }
+
+    size_t pages = aligned_len / 4096u;
+    ipo_reg_t flags = ADDRESS_SPACE_PAGE_PRESENT | ADDRESS_SPACE_PAGE_WRITABLE | ADDRESS_SPACE_PAGE_CACHE_DISABLE;
+    for (size_t p = 0; p < pages; p++) {
+        if (!address_space_map_kernel(va_base + (ipo_vaddr_t)(p * 4096u),
+                                      phys_base + (uint64_t)p * 4096ULL, flags)) {
+            return NULL;
+        }
+    }
+    s_pci_mmio64_cursor = (uint32_t)(va_base + aligned_len);
+    return (void *)(uintptr_t)(va_base + page_off);
 }
 

@@ -46,10 +46,13 @@ typedef struct {
 } __attribute__((packed)) ipo_idt_ptr64_t;
 
 #define X86_IDT_ENTRY_COUNT        256u
-#define X86_GDT_ENTRY_COUNT        8u
+#define X86_GDT_ENTRY_COUNT        9u
+#define X86_USER_TLS_GDT_INDEX     8u
+#define X86_USER_TLS_SELECTOR      0x40u
 #define X86_TLS_WORDS_COUNT        16u
 #define X86_PF_STACK_SIZE          16384u
 #define X86_DF_STACK_SIZE          8192u
+#define X86_EXC_STACK_SIZE         16384u
 
 static ipo_idt_entry32_t *ipo_idt_table32 = NULL;
 static ipo_idt_entry64_t *ipo_idt_table64 = NULL;
@@ -69,6 +72,7 @@ extern void lm64_double_fault_entry(void);
 extern void smp_ipi_isr(void);
 extern void lm64_smp_ipi_isr(void);
 extern void x86_load_tables_lm64(const void *gdt_ptr10, const void *idt_ptr10, uint32_t load_tr);
+extern uint8_t exception_stack_top[];
 
 static uint32_t *kernel_gs_tls_area = NULL;
 static uint64_t *kernel_gdt = NULL;
@@ -144,6 +148,10 @@ typedef struct {
     size_t             page_fault_stack_size;
     uint8_t           *double_fault_stack;
     size_t             double_fault_stack_size;
+    uint8_t           *exception_stack;
+    size_t             exception_stack_size;
+    uint32_t          *tls_area;
+    size_t             tls_area_cap;
 } cpu_exception_tables_t;
 
 #define X86_TSS_CURRENT_SELECTOR      0x20u
@@ -216,6 +224,12 @@ static void x86_tss64_initialize(x86_tss64_t *tss, ipo_vaddr_t pf_stack_top, ipo
     tss->ist1 = (uint64_t)pf_stack_top;
     tss->ist2 = (uint64_t)df_stack_top;
     tss->iomap_base = (uint16_t)sizeof(*tss);
+}
+
+static uint64_t x86_data_segment_descriptor(uint32_t base) {
+    return 0x00CF93000000FFFFULL
+         | ((uint64_t)(base & 0x00FFFFFFu) << 16)
+         | ((uint64_t)(base & 0xFF000000u) << 32);
 }
 
 static uint64_t x86_tss_descriptor(const x86_tss32_t *tss) {
@@ -318,7 +332,7 @@ bool syscall_init_cpu(uint32_t cpu_id) {
             .base = (uint64_t)(uintptr_t)tables->idt64
         };
         x86_load_tables_lm64(&gdt_ptr, &idt_ptr, 1u);
-        arch_cpu_set_tls_base((ipo_vaddr_t)(uintptr_t)kernel_gs_tls_area);
+        arch_cpu_set_tls_base((ipo_vaddr_t)(uintptr_t)tables->tls_area);
     } else {
         tables->gdt[4] = x86_tss_descriptor(&tables->current_tss);
         tables->gdt[5] = x86_tss_descriptor(&tables->page_fault_tss);
@@ -363,6 +377,8 @@ static void free_cpu_exception_tables_array(cpu_exception_tables_t *tables, uint
         if (tables[i].idt64) kfree(tables[i].idt64);
         if (tables[i].page_fault_stack) kfree(tables[i].page_fault_stack);
         if (tables[i].double_fault_stack) kfree(tables[i].double_fault_stack);
+        if (tables[i].exception_stack) kfree(tables[i].exception_stack);
+        if (tables[i].tls_area) kfree(tables[i].tls_area);
     }
     kfree(tables);
 }
@@ -388,23 +404,37 @@ bool syscall_prepare_cpu_exceptions(uint32_t cpu_count) {
         cpu->idt64 = (ipo_idt_entry64_t *)kmalloc(X86_IDT_ENTRY_COUNT * sizeof(ipo_idt_entry64_t));
         cpu->page_fault_stack_size = X86_PF_STACK_SIZE;
         cpu->double_fault_stack_size = X86_DF_STACK_SIZE;
+        cpu->exception_stack_size = X86_EXC_STACK_SIZE;
+        cpu->tls_area_cap = X86_TLS_WORDS_COUNT;
         cpu->page_fault_stack = (uint8_t *)kmalloc(cpu->page_fault_stack_size);
         cpu->double_fault_stack = (uint8_t *)kmalloc(cpu->double_fault_stack_size);
+        cpu->exception_stack = (uint8_t *)kmalloc(cpu->exception_stack_size);
+        cpu->tls_area = (uint32_t *)kmalloc(cpu->tls_area_cap * sizeof(uint32_t));
         if (!cpu->gdt || !cpu->idt32 || !cpu->idt64 ||
-            !cpu->page_fault_stack || !cpu->double_fault_stack) {
+            !cpu->page_fault_stack || !cpu->double_fault_stack || !cpu->exception_stack ||
+            !cpu->tls_area) {
             free_cpu_exception_tables_array(tables, cpu_count);
             return false;
         }
         memset(cpu->page_fault_stack, 0, cpu->page_fault_stack_size);
         memset(cpu->double_fault_stack, 0, cpu->double_fault_stack_size);
+        memset(cpu->exception_stack, 0, cpu->exception_stack_size);
+        memset(cpu->tls_area, 0, cpu->tls_area_cap * sizeof(uint32_t));
         memcpy(cpu->gdt, kernel_gdt, X86_GDT_ENTRY_COUNT * sizeof(uint64_t));
 
         ipo_vaddr_t pf_top = (ipo_vaddr_t)(uintptr_t)&cpu->page_fault_stack[cpu->page_fault_stack_size];
         ipo_vaddr_t df_top = (ipo_vaddr_t)(uintptr_t)&cpu->double_fault_stack[cpu->double_fault_stack_size];
+        ipo_vaddr_t exc_top = (ipo_vaddr_t)(uintptr_t)&cpu->exception_stack[cpu->exception_stack_size];
 
+        cpu->tls_area[0] = i;
+        cpu->tls_area[1] = (uint32_t)exc_top;
+        cpu->tls_area[5] = 0x595e9fbdU;
+
+        cpu->gdt[3] = x86_data_segment_descriptor((uint32_t)(uintptr_t)cpu->tls_area);
         cpu->gdt[4] = x86_tss_descriptor(&cpu->current_tss);
         cpu->gdt[5] = x86_tss_descriptor(&cpu->page_fault_tss);
         cpu->gdt[6] = x86_tss_descriptor(&cpu->double_fault_tss);
+        cpu->gdt[X86_USER_TLS_GDT_INDEX] = x86_data_segment_descriptor(0u);
         x86_tss_initialize(&cpu->current_tss, cr3, 0u, 0u);
         x86_tss_initialize(&cpu->page_fault_tss, cr3,
                            (uint32_t)(uintptr_t)page_fault_task_entry,
@@ -444,12 +474,34 @@ bool syscall_prepare_cpu_exceptions(uint32_t cpu_count) {
 void syscall_update_exception_page_directory(void) {
     if (!cpu_exception_tables) return;
     if (trap_is_long_mode()) return;
+    uint32_t cpu_id = smp_get_current_cpu_id();
+    if (cpu_id >= cpu_exception_table_count) return;
     uint32_t cr3 = (uint32_t)x86_read_cr3();
-    for (uint32_t i = 0u; i < cpu_exception_table_count; i++) {
-        cpu_exception_tables[i].current_tss.cr3 = cr3;
-        cpu_exception_tables[i].page_fault_tss.cr3 = cr3;
-        cpu_exception_tables[i].double_fault_tss.cr3 = cr3;
+    cpu_exception_tables[cpu_id].current_tss.cr3 = cr3;
+    cpu_exception_tables[cpu_id].page_fault_tss.cr3 = cr3;
+    cpu_exception_tables[cpu_id].double_fault_tss.cr3 = cr3;
+}
+
+void trap_set_user_tls_base(ipo_vaddr_t tls_base) {
+    uint64_t desc = x86_data_segment_descriptor((uint32_t)tls_base);
+    uint32_t cpu_id = smp_get_current_cpu_id();
+    if (cpu_exception_tables && cpu_id < cpu_exception_table_count &&
+        cpu_exception_tables[cpu_id].gdt) {
+        cpu_exception_tables[cpu_id].gdt[X86_USER_TLS_GDT_INDEX] = desc;
+    } else if (kernel_gdt) {
+        kernel_gdt[X86_USER_TLS_GDT_INDEX] = desc;
     }
+}
+
+ipo_vaddr_t trap_get_current_cpu_exception_stack_top(void) {
+    uint32_t cpu_id = smp_get_current_cpu_id();
+    if (cpu_exception_tables && cpu_id < cpu_exception_table_count &&
+        cpu_exception_tables[cpu_id].exception_stack &&
+        cpu_exception_tables[cpu_id].exception_stack_size > 0u) {
+        cpu_exception_tables_t *cpu = &cpu_exception_tables[cpu_id];
+        return (ipo_vaddr_t)(uintptr_t)&cpu->exception_stack[cpu->exception_stack_size];
+    }
+    return (ipo_vaddr_t)(uintptr_t)exception_stack_top;
 }
 
 static void __attribute__((noreturn)) page_fault_terminate_process(void) {
@@ -463,20 +515,28 @@ void cpu_page_fault_lm64_handler(uint32_t error_code, uint64_t *iret_frame) {
     ipo_vaddr_t rsp = iret_frame ? (ipo_vaddr_t)iret_frame[3] : 0u;
     uint32_t cpu_id = smp_get_current_cpu_id();
     process_t *proc = process_get_current();
+    process_thread_t *cur_th = process_get_current_thread();
     cpu_exception_tables_t *tables =
         (cpu_id < cpu_exception_table_count) ? &cpu_exception_tables[cpu_id] : NULL;
 
     if (address_space_handle_trampoline_fault(cr2, error_code, rsp)) {
         return;
     }
-    if (proc && proc->current_thread &&
-        process_thread_handle_stack_fault(proc, proc->current_thread, cr2, error_code, rsp)) {
+    if (proc && cur_th &&
+        process_thread_handle_stack_fault(proc, cur_th, cr2, error_code, rsp)) {
         return;
     }
 
-    uint32_t tid = (proc && proc->current_thread) ? proc->current_thread->id : 0u;
+    uint32_t tid = cur_th ? cur_th->id : 0u;
     serial_printf("[page-fault] DIAGNOSTIC: cpu=%u pid=%u tid=%u cr2=0x%08x eip=0x%08x esp=0x%08x err=0x%x\n",
                   cpu_id, proc ? proc->pid : 0u, tid, (uint32_t)cr2, (uint32_t)rip, (uint32_t)rsp, error_code);
+    if (rsp >= 0x100000u && rsp <= (ipo_vaddr_t)0xC0000000u - 16u &&
+        proc && proc->address_space &&
+        arch_mmu_is_vaddr_mapped(rsp) && arch_mmu_is_vaddr_mapped(rsp + 15u)) {
+        uint32_t *stk = (uint32_t *)(uintptr_t)rsp;
+        serial_printf("[page-fault] STACK: [0]=0x%08x [1]=0x%08x [2]=0x%08x [3]=0x%08x\n",
+                      stk[0], stk[1], stk[2], stk[3]);
+    }
     if (!proc || !iret_frame) {
         arch_cpu_halt_forever();
     }
@@ -496,6 +556,7 @@ void cpu_page_fault_task_handler(uint32_t error_code) {
     uint32_t cr2 = (uint32_t)x86_read_cr2();
     uint32_t cpu_id = smp_get_current_cpu_id();
     process_t *proc = process_get_current();
+    process_thread_t *cur_th = process_get_current_thread();
     cpu_exception_tables_t *tables =
         (cpu_id < cpu_exception_table_count) ? &cpu_exception_tables[cpu_id] : NULL;
 
@@ -505,16 +566,16 @@ void cpu_page_fault_task_handler(uint32_t error_code) {
         return;
     }
 
-    if (proc && proc->current_thread && tables &&
+    if (proc && cur_th && tables &&
         process_thread_handle_stack_fault(
-            proc, proc->current_thread, cr2, error_code, tables->current_tss.esp)) {
+            proc, cur_th, cr2, error_code, tables->current_tss.esp)) {
         tables->current_tss.cr3 = tables->page_fault_tss.cr3;
         return;
     }
 
     uint32_t eip = tables ? tables->current_tss.eip : 0u;
     uint32_t esp = tables ? tables->current_tss.esp : 0u;
-    uint32_t tid = (proc && proc->current_thread) ? proc->current_thread->id : 0u;
+    uint32_t tid = cur_th ? cur_th->id : 0u;
     serial_printf("[page-fault] DIAGNOSTIC: cpu=%u pid=%u tid=%u cr2=0x%08x eip=0x%08x esp=0x%08x err=0x%x\n",
                    cpu_id, proc ? proc->pid : 0u, tid, cr2, eip, esp, error_code);
     if (tables) {
@@ -574,8 +635,10 @@ void cpu_exception_handler(ipo_reg_t *frame) {
         printf("\n[Process %u] Terminated: CPU Exception %u (%s) at 0x%llx (err=0x%llx)\n",
                proc->pid, vector, name,
                (unsigned long long)eip, (unsigned long long)err_code);
-        serial_printf("[cpu_exception] Process %u crashed: vec=%u (%s) ip=0x%llx err=0x%llx cr2=0x%llx\n",
+        serial_printf("[cpu_exception] Process %u crashed: vec=%u (%s) cpu=%u tid=%u ip=0x%llx err=0x%llx cr2=0x%llx\n",
                       proc->pid, vector, name,
+                      smp_get_current_cpu_id(),
+                      process_get_current_thread() ? process_get_current_thread()->id : 0u,
                       (unsigned long long)eip, (unsigned long long)err_code,
                       (unsigned long long)cr2);
         process_emergency_crash_exit();
@@ -603,6 +666,8 @@ void syscall_trap_init(void) {
     memset(ipo_idt_table32, 0, X86_IDT_ENTRY_COUNT * sizeof(ipo_idt_entry32_t));
     memset(ipo_idt_table64, 0, X86_IDT_ENTRY_COUNT * sizeof(ipo_idt_entry64_t));
     memset(kernel_gs_tls_area, 0, X86_TLS_WORDS_COUNT * sizeof(uint32_t));
+    kernel_gs_tls_area[0] = 0u;
+    kernel_gs_tls_area[1] = (uint32_t)(uintptr_t)exception_stack_top;
     kernel_gs_tls_area[5] = 0x595e9fbdU;
 
     kernel_gdt[0] = 0x0000000000000000ULL;
@@ -613,6 +678,7 @@ void syscall_trap_init(void) {
     kernel_gdt[5] = 0x0000000000000000ULL;
     kernel_gdt[6] = 0x0000000000000000ULL;
     kernel_gdt[7] = 0x00AF9B000000FFFFULL;
+    kernel_gdt[8] = 0x00CF93000000FFFFULL;
 
     for (int i = 0; i < 32; i++) {
         ipo_idt_set_gate_pair((uint8_t)i, isr_stub_table[i], lm64_isr_stub_table[i], IPO_IDT_ENTRY_FLAGS);

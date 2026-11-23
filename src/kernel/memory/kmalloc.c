@@ -57,21 +57,41 @@ IPO_STATIC_ASSERT((sizeof(kmalloc_block_t) % 16u) == 0u, "kmalloc_block_t must s
 
 #define BLOCK_HEADER_SIZE (sizeof(kmalloc_block_t))
 
-static uint8_t *heap_start = NULL;
-static size_t heap_used = 0;
+typedef struct kmalloc_arena {
+    uint8_t *base;
+    size_t capacity;
+    size_t used;
+    size_t free_block_count;
+    size_t first_free_offset;
+    bool coalesce_pending;
+    struct kmalloc_arena *next;
+} kmalloc_arena_t;
 
-void kmalloc_init(void) {
-    heap_start = (uint8_t *)(uintptr_t)KMALLOC_HEAP_START;
-    heap_used = 0;
+static kmalloc_arena_t s_primary_arena = {0};
+
+static size_t arena_capacity(const kmalloc_arena_t *a) {
+    if (!a) return 0u;
+    if (a == &s_primary_arena && a->capacity == 0u) {
+        return KMALLOC_HEAP_SIZE;
+    }
+    return a->capacity;
 }
 
-static void kmalloc_coalesce_and_shrink(void) {
-    if (heap_start == NULL || heap_used == 0) return;
+void kmalloc_init(void) {
+    memset(&s_primary_arena, 0, sizeof(s_primary_arena));
+    s_primary_arena.base = (uint8_t *)(uintptr_t)KMALLOC_HEAP_START;
+}
 
-    uint8_t *ptr = heap_start;
+static void kmalloc_coalesce_and_shrink_arena(kmalloc_arena_t *a) {
+    if (!a || a->base == NULL || a->used == 0 || !a->coalesce_pending) return;
+
+    size_t scan_off = (a->first_free_offset < a->used) ? a->first_free_offset : 0u;
+    uint8_t *ptr = a->base + scan_off;
     kmalloc_block_t *last_free = NULL;
+    size_t new_free_count = 0;
+    size_t new_first_free = SIZE_MAX;
 
-    while ((size_t)(ptr - heap_start) < heap_used) {
+    while ((size_t)(ptr - a->base) < a->used) {
         kmalloc_block_t *block = (kmalloc_block_t *)ptr;
         if (block->magic != KMALLOC_MAGIC && block->magic != KMALLOC_FREED_MAGIC) {
             break;
@@ -81,10 +101,13 @@ static void kmalloc_coalesce_and_shrink(void) {
         }
 
         if (block->is_free) {
+            size_t off = (size_t)(ptr - a->base);
             if (last_free != NULL) {
                 last_free->size += block->size;
             } else {
                 last_free = block;
+                new_free_count++;
+                if (off < new_first_free) new_first_free = off;
             }
         } else {
             last_free = NULL;
@@ -93,39 +116,58 @@ static void kmalloc_coalesce_and_shrink(void) {
         ptr += block->size;
     }
 
-    /* Reclaim trailing free space from heap top */
-    if (last_free != NULL && ((uint8_t *)last_free + last_free->size == heap_start + heap_used)) {
-        heap_used = (size_t)((uint8_t *)last_free - heap_start);
+    if (last_free != NULL && ((uint8_t *)last_free + last_free->size == a->base + a->used)) {
+        a->used = (size_t)((uint8_t *)last_free - a->base);
+        if (new_free_count > 0u) new_free_count--;
+        if (new_free_count == 0u) new_first_free = SIZE_MAX;
     }
+
+    a->free_block_count = new_free_count;
+    a->first_free_offset = (new_first_free == SIZE_MAX) ? a->used : new_first_free;
+    a->coalesce_pending = false;
 }
 
-static kmalloc_block_t* find_free_block(size_t size) {
-    kmalloc_coalesce_and_shrink();
+static kmalloc_block_t *find_free_block_arena(kmalloc_arena_t *a, size_t size) {
+    if (!a || a->free_block_count == 0u) return NULL;
+    kmalloc_coalesce_and_shrink_arena(a);
+    if (a->free_block_count == 0u) return NULL;
 
-    uint8_t *ptr = heap_start;
+    size_t scan_off = (a->first_free_offset < a->used) ? a->first_free_offset : a->used;
+    uint8_t *ptr = a->base + scan_off;
+    bool found_earlier_free = false;
+    size_t next_first_free = a->used;
 
-    while ((size_t)(ptr - heap_start) < heap_used) {
+    while ((size_t)(ptr - a->base) < a->used) {
         kmalloc_block_t *block = (kmalloc_block_t *)ptr;
 
         if (block->magic != KMALLOC_MAGIC && block->magic != KMALLOC_FREED_MAGIC) {
             return NULL;
         }
-
         if (block->size < BLOCK_HEADER_SIZE) {
             return NULL;
         }
 
-        if (block->is_free && block->size >= (size + BLOCK_HEADER_SIZE)) {
-            return block;
+        if (block->is_free) {
+            size_t off = (size_t)(ptr - a->base);
+            if (block->size >= (size + BLOCK_HEADER_SIZE)) {
+                if (!found_earlier_free) {
+                    a->first_free_offset = off;
+                }
+                return block;
+            }
+            if (!found_earlier_free) {
+                found_earlier_free = true;
+                next_first_free = off;
+            }
         }
-
         ptr += block->size;
     }
 
+    a->first_free_offset = found_earlier_free ? next_first_free : a->used;
     return NULL;
 }
 
-static void split_block(kmalloc_block_t *block, size_t needed_size) {
+static void split_block_arena(kmalloc_arena_t *a, kmalloc_block_t *block, size_t needed_size) {
     size_t total_needed = (needed_size + BLOCK_HEADER_SIZE + 15u) & ~15u;
 
     if (block->size < total_needed + BLOCK_HEADER_SIZE + 16u) {
@@ -133,9 +175,7 @@ static void split_block(kmalloc_block_t *block, size_t needed_size) {
     }
 
     size_t remainder_size = block->size - total_needed;
-    kmalloc_block_t *remainder = (kmalloc_block_t *)(
-        (uint8_t *)block + total_needed
-    );
+    kmalloc_block_t *remainder = (kmalloc_block_t *)((uint8_t *)block + total_needed);
 
     remainder->size = remainder_size;
     remainder->magic = KMALLOC_FREED_MAGIC;
@@ -143,6 +183,12 @@ static void split_block(kmalloc_block_t *block, size_t needed_size) {
     remainder->padding = 0;
 
     block->size = total_needed;
+    a->free_block_count++;
+    size_t rem_off = (size_t)((uint8_t *)remainder - a->base);
+    if (rem_off < a->first_free_offset) {
+        a->first_free_offset = rem_off;
+    }
+    a->coalesce_pending = true;
 }
 
 static size_t kmalloc_align_size(size_t size) {
@@ -152,35 +198,104 @@ static size_t kmalloc_align_size(size_t size) {
     return (size + 15u) & ~15u;
 }
 
+static kmalloc_arena_t *kmalloc_find_arena_for_ptr(const void *ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    for (kmalloc_arena_t *a = &s_primary_arena; a != NULL; a = a->next) {
+        if (!a->base) continue;
+        uintptr_t start = (uintptr_t)a->base;
+        uintptr_t end = start + a->used;
+        if (p >= start + BLOCK_HEADER_SIZE && p <= end) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
 static void *kmalloc_locked(size_t aligned_size, size_t *out_user_size) {
     if (aligned_size == 0 || aligned_size > SIZE_MAX - BLOCK_HEADER_SIZE - 15u) {
         return NULL;
     }
 
-    if (heap_start == NULL) {
+    if (s_primary_arena.base == NULL) {
         kmalloc_init();
     }
 
-    kmalloc_block_t *block = find_free_block(aligned_size);
-    if (block == NULL) {
-        size_t total_needed = (aligned_size + BLOCK_HEADER_SIZE + 15u) & ~15u;
-        size_t heap_cap = KMALLOC_HEAP_SIZE;
+    size_t total_needed = (aligned_size + BLOCK_HEADER_SIZE + 15u) & ~15u;
+    kmalloc_arena_t *chosen_arena = NULL;
+    kmalloc_block_t *block = NULL;
 
-        if (total_needed > heap_cap || heap_used > heap_cap - total_needed) {
-            return NULL;
+    for (kmalloc_arena_t *a = &s_primary_arena; a != NULL; a = a->next) {
+        block = find_free_block_arena(a, aligned_size);
+        if (block != NULL) {
+            chosen_arena = a;
+            break;
         }
+    }
 
-        block = (kmalloc_block_t *)(heap_start + heap_used);
-        block->size = total_needed;
+    if (block == NULL) {
+        for (kmalloc_arena_t *a = &s_primary_arena; a != NULL; a = a->next) {
+            size_t cap = arena_capacity(a);
+            if (total_needed <= cap && a->used <= cap - total_needed) {
+                chosen_arena = a;
+                block = (kmalloc_block_t *)(a->base + a->used);
+                block->size = total_needed;
+                block->magic = KMALLOC_MAGIC;
+                block->is_free = 0;
+                block->padding = 0;
+                a->used += total_needed;
+                break;
+            }
+        }
+    }
+
+    /* Dynamically allocate overflow heap arenas above 128 MiB if primary fills up */
+    if (block == NULL && memory_map_get_region_count() > 0u) {
+        size_t hdr_bytes = (sizeof(kmalloc_arena_t) + 15u) & ~(size_t)15u;
+        size_t min_chunk = 4u * 1024u * 1024u;
+        size_t want_payload = (total_needed > min_chunk) ? total_needed : min_chunk;
+        void *raw = NULL;
+        size_t alloc_sz = 0u;
+        if (want_payload <= SIZE_MAX - hdr_bytes) {
+            alloc_sz = hdr_bytes + want_payload;
+            raw = memory_map_alloc(alloc_sz, 16u);
+        }
+        if (!raw && want_payload > total_needed && total_needed <= SIZE_MAX - hdr_bytes) {
+            alloc_sz = hdr_bytes + total_needed;
+            raw = memory_map_alloc(alloc_sz, 16u);
+        }
+        if (raw) {
+            kmalloc_arena_t *na = (kmalloc_arena_t *)raw;
+            memset(na, 0, hdr_bytes);
+            na->base = (uint8_t *)raw + hdr_bytes;
+            na->capacity = alloc_sz - hdr_bytes;
+            kmalloc_arena_t *tail = &s_primary_arena;
+            while (tail->next) tail = tail->next;
+            tail->next = na;
+            chosen_arena = na;
+            block = (kmalloc_block_t *)(na->base + na->used);
+            block->size = total_needed;
+            block->magic = KMALLOC_MAGIC;
+            block->is_free = 0;
+            block->padding = 0;
+            na->used += total_needed;
+        }
+    }
+
+    if (block == NULL || chosen_arena == NULL) {
+        return NULL;
+    }
+
+    if (block->is_free) {
+        if (chosen_arena->free_block_count > 0u) chosen_arena->free_block_count--;
         block->magic = KMALLOC_MAGIC;
         block->is_free = 0;
-        block->padding = 0;
-
-        heap_used += total_needed;
-    } else {
-        split_block(block, aligned_size);
-        block->magic = KMALLOC_MAGIC;
-        block->is_free = 0;
+        size_t blk_off = (size_t)((uint8_t *)block - chosen_arena->base);
+        split_block_arena(chosen_arena, block, aligned_size);
+        if (chosen_arena->free_block_count == 0u) {
+            chosen_arena->first_free_offset = chosen_arena->used;
+        } else if (blk_off == chosen_arena->first_free_offset) {
+            chosen_arena->first_free_offset = blk_off + block->size;
+        }
     }
 
     if (out_user_size) {
@@ -192,25 +307,32 @@ static void *kmalloc_locked(size_t aligned_size, size_t *out_user_size) {
 }
 
 static void kfree_locked(void *ptr) {
-    if (ptr == NULL || heap_start == NULL) {
-        return;
-    }
-
-    uintptr_t p = (uintptr_t)ptr;
-    uintptr_t start = (uintptr_t)heap_start;
-    uintptr_t end = start + heap_used;
-    if (p < start + BLOCK_HEADER_SIZE || p > end) {
-        return;
-    }
+    if (ptr == NULL) return;
+    kmalloc_arena_t *a = kmalloc_find_arena_for_ptr(ptr);
+    if (!a) return;
 
     kmalloc_block_t *block = (kmalloc_block_t *)ptr - 1;
     if (block->magic != KMALLOC_MAGIC || block->is_free) {
         return;
     }
 
+    size_t off = (size_t)((uint8_t *)block - a->base);
+    if (off + block->size == a->used && a->free_block_count == 0u) {
+        a->used = off;
+        a->first_free_offset = a->used;
+        return;
+    }
+
     block->is_free = 1;
     block->magic = KMALLOC_FREED_MAGIC;
-    kmalloc_coalesce_and_shrink();
+    a->free_block_count++;
+    if (off < a->first_free_offset) {
+        a->first_free_offset = off;
+    }
+    a->coalesce_pending = true;
+    if (off + block->size == a->used) {
+        kmalloc_coalesce_and_shrink_arena(a);
+    }
 }
 
 void *kmalloc(size_t size) {
@@ -254,15 +376,8 @@ void *krealloc(void *ptr, size_t size) {
     }
 
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_kmalloc_lock);
-    if (heap_start == NULL) {
-        spin_unlock_irqrestore(&s_kmalloc_lock, irq_flags);
-        return NULL;
-    }
-
-    uintptr_t p = (uintptr_t)ptr;
-    uintptr_t start = (uintptr_t)heap_start;
-    uintptr_t end = start + heap_used;
-    if (p < start + BLOCK_HEADER_SIZE || p > end) {
+    kmalloc_arena_t *a = kmalloc_find_arena_for_ptr(ptr);
+    if (!a) {
         spin_unlock_irqrestore(&s_kmalloc_lock, irq_flags);
         return NULL;
     }
@@ -337,38 +452,38 @@ void kmalloc_get_stats(kmalloc_stats_t *out) {
 
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_kmalloc_lock);
 
-    out->heap_total   = KMALLOC_HEAP_SIZE;
-    out->heap_used    = heap_used;
+    out->heap_total   = 0;
+    out->heap_used    = 0;
     out->alloc_bytes  = 0;
     out->free_bytes   = 0;
     out->alloc_blocks = 0;
     out->free_blocks  = 0;
     out->block_header = BLOCK_HEADER_SIZE;
 
-    if (heap_start == NULL) {
-        spin_unlock_irqrestore(&s_kmalloc_lock, irq_flags);
-        return;
-    }
-
-    uint8_t *ptr = heap_start;
-    while ((size_t)(ptr - heap_start) < heap_used) {
-        kmalloc_block_t *block = (kmalloc_block_t *)ptr;
-        if (block->magic != KMALLOC_MAGIC && block->magic != KMALLOC_FREED_MAGIC) {
-            break;
+    for (kmalloc_arena_t *a = &s_primary_arena; a != NULL; a = a->next) {
+        out->heap_total += arena_capacity(a);
+        out->heap_used  += a->used;
+        if (a->base == NULL) continue;
+        uint8_t *ptr = a->base;
+        while ((size_t)(ptr - a->base) < a->used) {
+            kmalloc_block_t *block = (kmalloc_block_t *)ptr;
+            if (block->magic != KMALLOC_MAGIC && block->magic != KMALLOC_FREED_MAGIC) {
+                break;
+            }
+            if (block->size < BLOCK_HEADER_SIZE) {
+                break;
+            }
+            size_t user_size = block->size > BLOCK_HEADER_SIZE
+                               ? block->size - BLOCK_HEADER_SIZE : 0;
+            if (block->is_free) {
+                out->free_bytes  += user_size;
+                out->free_blocks += 1;
+            } else {
+                out->alloc_bytes  += user_size;
+                out->alloc_blocks += 1;
+            }
+            ptr += block->size;
         }
-        if (block->size < BLOCK_HEADER_SIZE) {
-            break;
-        }
-        size_t user_size = block->size > BLOCK_HEADER_SIZE
-                           ? block->size - BLOCK_HEADER_SIZE : 0;
-        if (block->is_free) {
-            out->free_bytes  += user_size;
-            out->free_blocks += 1;
-        } else {
-            out->alloc_bytes  += user_size;
-            out->alloc_blocks += 1;
-        }
-        ptr += block->size;
     }
 
     spin_unlock_irqrestore(&s_kmalloc_lock, irq_flags);

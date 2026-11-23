@@ -156,13 +156,15 @@ int stdio_vformat(void (*emit)(void *ctx, char ch), void *ctx, const char *forma
             if (width < 0) {
                 left_align = 1;
                 zero_pad = 0;
-                if (width < -4096) width = 4096;
-                else width = -width;
+                width = (width == (-2147483647 - 1)) ? 2147483647 : -width;
             }
         } else {
             while (*format >= '0' && *format <= '9') {
-                if (width < 4096) {
-                    width = width * 10 + (*format - '0');
+                int d = *format - '0';
+                if (width <= (2147483647 - d) / 10) {
+                    width = width * 10 + d;
+                } else {
+                    width = 2147483647;
                 }
                 format++;
             }
@@ -176,14 +178,15 @@ int stdio_vformat(void (*emit)(void *ctx, char ch), void *ctx, const char *forma
                 format++;
                 if (precision < 0) {
                     precision = -1;
-                } else if (precision > 4096) {
-                    precision = 4096;
                 }
             } else {
                 precision = 0;
                 while (*format >= '0' && *format <= '9') {
-                    if (precision < 4096) {
-                        precision = precision * 10 + (*format - '0');
+                    int d = *format - '0';
+                    if (precision <= (2147483647 - d) / 10) {
+                        precision = precision * 10 + d;
+                    } else {
+                        precision = 2147483647;
                     }
                     format++;
                 }

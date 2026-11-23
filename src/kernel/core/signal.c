@@ -1,5 +1,7 @@
 #include <kernel/process.h>
+#include <kernel/async.h>
 #include <kernel/ipc.h>
+#include <kernel/smp.h>
 #include <ipc.h>
 #include <syscall.h>
 #include <memory/kmalloc.h>
@@ -60,6 +62,7 @@ typedef struct {
 } ipo_stack_t;
 
 static signal_extension_t *signal_extensions;
+static spinlock_t s_signal_lock = {0};
 
 extern void ipo_signal_call_on_stack(uintptr_t handler, int signal,
                                      const void *info, const void *context,
@@ -105,7 +108,7 @@ static bool signal_arrays_grow(uintptr_t **handlers, uint64_t **masks,
 }
 
 static bool signal_process_actions_ensure(process_t *proc, uint32_t signal) {
-    if (!proc || signal >= IPO_SIGNAL_COUNT) return false;
+    if (!proc || signal == UINT32_MAX) return false;
     return signal_arrays_grow(&proc->signal_handlers,
                               &proc->signal_action_masks,
                               &proc->signal_action_capacity,
@@ -125,7 +128,7 @@ static uint64_t signal_action_mask_get(const process_t *proc,
 
 static bool signal_extension_actions_ensure(signal_extension_t *state,
                                             uint32_t signal) {
-    if (!state || signal >= IPO_SIGNAL_COUNT) return false;
+    if (!state || signal == UINT32_MAX) return false;
     if (signal < state->action_capacity) return true;
     uint32_t new_capacity = state->action_capacity
         ? state->action_capacity : 8u;
@@ -169,7 +172,7 @@ static void signal_extension_free(signal_extension_t *state) {
     kfree(state);
 }
 
-static signal_extension_t *signal_state(process_t *proc, bool create) {
+static signal_extension_t *signal_state_locked(process_t *proc, bool create) {
     signal_extension_t **link = &signal_extensions;
     while (*link) {
         signal_extension_t *state = *link;
@@ -194,8 +197,8 @@ static signal_extension_t *signal_state(process_t *proc, bool create) {
 }
 
 static uint64_t *signal_mask_address(process_t *proc) {
-    return proc->current_thread ? &proc->current_thread->signal_mask
-                                : &proc->signal_mask;
+    process_thread_t *th = process_get_current_thread();
+    return th ? &th->signal_mask : &proc->signal_mask;
 }
 
 static bool signal_altstack_get(process_t *proc, process_thread_t *thread,
@@ -209,12 +212,14 @@ static bool signal_altstack_get(process_t *proc, process_thread_t *thread,
         return true;
     }
 
-    signal_extension_t *state = signal_state(proc, false);
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(proc, false);
     stack->sp = state ? state->altstack_base : 0u;
     stack->flags = state && state->altstack_active ? (int32_t)IPO_SS_ONSTACK :
                    (int32_t)(state ? state->altstack_flags : IPO_SS_DISABLE);
     stack->size = state ? state->altstack_size : 0u;
     if (active) *active = state && state->altstack_active;
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
     return true;
 }
 
@@ -233,8 +238,12 @@ static bool signal_altstack_set(process_t *proc, process_thread_t *thread,
         return true;
     }
 
-    signal_extension_t *state = signal_state(proc, true);
-    if (!state) return false;
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(proc, true);
+    if (!state) {
+        spin_unlock_irqrestore(&s_signal_lock, sflags);
+        return false;
+    }
     if (stack->flags == IPO_SS_DISABLE) {
         state->altstack_base = 0u;
         state->altstack_size = 0u;
@@ -244,6 +253,7 @@ static bool signal_altstack_set(process_t *proc, process_thread_t *thread,
         state->altstack_size = stack->size;
         state->altstack_flags = 0u;
     }
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
     return true;
 }
 
@@ -251,8 +261,11 @@ static bool signal_altstack_is_active(process_t *proc, process_thread_t *thread)
     if (thread) {
         return thread->signal_altstack_active;
     }
-    signal_extension_t *state = signal_state(proc, false);
-    return state && state->altstack_active;
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(proc, false);
+    bool res = state && state->altstack_active;
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
+    return res;
 }
 
 static void signal_altstack_set_active(process_t *proc, process_thread_t *thread,
@@ -260,8 +273,10 @@ static void signal_altstack_set_active(process_t *proc, process_thread_t *thread
     if (thread) {
         thread->signal_altstack_active = active;
     } else {
-        signal_extension_t *state = signal_state(proc, active);
+        ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+        signal_extension_t *state = signal_state_locked(proc, active);
         if (state) state->altstack_active = active;
+        spin_unlock_irqrestore(&s_signal_lock, sflags);
     }
 }
 
@@ -275,16 +290,19 @@ void process_signal_cleanup(uint32_t pid) {
         proc->signal_action_masks = NULL;
         proc->signal_action_capacity = 0u;
     }
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
     signal_extension_t **link = &signal_extensions;
     while (*link) {
         signal_extension_t *state = *link;
         if (state->pid == pid) {
             *link = state->next;
+            spin_unlock_irqrestore(&s_signal_lock, sflags);
             signal_extension_free(state);
             return;
         }
         link = &state->next;
     }
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
 }
 
 static bool signal_altstack_valid(const ipo_stack_t *stack) {
@@ -340,20 +358,28 @@ static bool signal_queue(process_t *target, uint32_t signal,
     }
     if (signal == IPO_SIGKILL) {
         target->exit_code = 128 + (int)signal;
-        target->is_running = 0;
+        __atomic_store_n(&target->is_running, 0u, __ATOMIC_RELEASE);
+        if (target->async_task_count > 0u) {
+            async_stop_tasks_by_owner(target);
+            target->async_task_count = 0u;
+        }
         signal_wake_target(target);
+        process_signal_ap_work_available();
         ipc_process_terminated(target->pid);
         return true;
     }
 
-    signal_extension_t *state = signal_state(target, true);
-    if (!state || !signal_extension_actions_ensure(state, signal))
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(target, true);
+    if (!state || !signal_extension_actions_ensure(state, signal)) {
+        spin_unlock_irqrestore(&s_signal_lock, sflags);
         return false;
+    }
 
     uint64_t bit = signal_bit(signal);
-    bool was_pending = (target->signal_pending & bit) != 0u;
-    target->signal_pending |= bit;
-    if (!was_pending) state->sender_pid[signal] = sender_pid;
+    uint64_t prev = __atomic_fetch_or(&target->signal_pending, bit, __ATOMIC_SEQ_CST);
+    if ((prev & bit) == 0u) state->sender_pid[signal] = sender_pid;
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
     signal_wake_target(target);
     return true;
 }
@@ -379,15 +405,21 @@ static uint32_t signal_apply_action(process_t *current, uint32_t signal,
                                     uint32_t new_flags, bool need_old,
                                     bool apply, uintptr_t *out_handler,
                                     uint32_t *out_mask, uint32_t *out_flags) {
-    signal_extension_t *state = signal_state(current, apply || need_old);
+    if (apply && new_handler > IPO_SIG_IGN &&
+        !ipc_user_range((const void *)new_handler, 1u)) {
+        return (uint32_t)IPO_IPC_ERR_INVALID;
+    }
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(current, apply || need_old);
     if (apply) {
-        if (!signal_process_actions_ensure(current, signal))
+        if (!signal_process_actions_ensure(current, signal)) {
+            spin_unlock_irqrestore(&s_signal_lock, sflags);
             return (uint32_t)IPO_IPC_ERR_NO_SPACE;
-        if (new_handler > IPO_SIG_IGN &&
-            !ipc_user_range((const void *)new_handler, 1u))
-            return (uint32_t)IPO_IPC_ERR_INVALID;
-        if (!state || !signal_extension_actions_ensure(state, signal))
+        }
+        if (!state || !signal_extension_actions_ensure(state, signal)) {
+            spin_unlock_irqrestore(&s_signal_lock, sflags);
             return (uint32_t)IPO_IPC_ERR_NO_SPACE;
+        }
     }
 
     if (out_handler) *out_handler = signal_handler_get(current, signal);
@@ -403,6 +435,7 @@ static uint32_t signal_apply_action(process_t *current, uint32_t signal,
         current->signal_action_masks[signal] = masked;
         state->action_flags[signal] = new_flags;
     }
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
     return 0u;
 }
 
@@ -540,17 +573,22 @@ ipo_uarg_t process_signal_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     process_t *current = process_get_current();
     if (!current) return (ipo_uarg_t)-1;
 
-    ipo_uarg_t args[8] = {0};
-    return signal_dispatch_impl(current, num, argc, argv, args);
+    size_t args_cnt = (argc > 8u) ? (size_t)argc : 8u;
+    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
+    if (!args) return (ipo_uarg_t)-1;
+    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
+    ipo_uarg_t res = signal_dispatch_impl(current, num, argc, argv, args);
+    kfree(args);
+    return res;
 }
 
 void process_signal_deliver_pending(void) {
     process_t *current = process_get_current();
     if (!current || !current->is_running) return;
 
-    process_thread_t *thread = current->current_thread;
+    process_thread_t *thread = process_get_current_thread();
     uint64_t *signal_mask = signal_mask_address(current);
-    uint64_t deliverable = current->signal_pending & ~(*signal_mask);
+    uint64_t deliverable = __atomic_load_n(&current->signal_pending, __ATOMIC_ACQUIRE) & ~(*signal_mask);
     if (deliverable == 0u) return;
 
     uint32_t signal = 1u;
@@ -560,7 +598,9 @@ void process_signal_deliver_pending(void) {
     if (!signal_number_valid(signal)) return;
 
     uint64_t bit = signal_bit(signal);
-    current->signal_pending &= ~bit;
+    if ((__atomic_fetch_and(&current->signal_pending, ~bit, __ATOMIC_SEQ_CST) & bit) == 0u) {
+        return;
+    }
     uintptr_t handler = signal_handler_get(current, signal);
     if (handler == IPO_SIG_IGN || signal_default_ignored(signal)) return;
     if (handler == IPO_SIG_DFL) {
@@ -577,13 +617,15 @@ void process_signal_deliver_pending(void) {
         return;
     }
 
-    signal_extension_t *state = signal_state(current, false);
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *state = signal_state_locked(current, false);
     uint32_t action_flags = state && signal < state->action_capacity
         ? state->action_flags[signal] : 0u;
-    uint64_t previous_mask = *signal_mask;
-    *signal_mask |= signal_action_mask_get(current, signal);
-    if ((action_flags & IPO_SA_NODEFER) == 0u)
-        *signal_mask |= bit;
+    uint32_t sender_pid_val = (state && signal < state->action_capacity)
+        ? state->sender_pid[signal] : 0u;
+    if (state && signal < state->action_capacity) {
+        state->sender_pid[signal] = 0u;
+    }
     if ((action_flags & IPO_SA_RESETHAND) != 0u) {
         if (current->signal_handlers)
             current->signal_handlers[signal] = IPO_SIG_DFL;
@@ -592,19 +634,20 @@ void process_signal_deliver_pending(void) {
         if (state && signal < state->action_capacity)
             state->action_flags[signal] = 0u;
     }
+    spin_unlock_irqrestore(&s_signal_lock, sflags);
+
+    uint64_t previous_mask = *signal_mask;
+    *signal_mask |= signal_action_mask_get(current, signal);
+    if ((action_flags & IPO_SA_NODEFER) == 0u)
+        *signal_mask |= bit;
 
     ipo_siginfo_t info = {
         .signo = (int32_t)signal,
         .error = 0,
-        .code = state && signal < state->action_capacity &&
-                state->sender_pid[signal] != 0u
-            ? IPO_SI_USER : IPO_SI_KERNEL,
-        .sender.pid = state && signal < state->action_capacity
-            ? (int32_t)state->sender_pid[signal] : 0,
+        .code = sender_pid_val != 0u ? IPO_SI_USER : IPO_SI_KERNEL,
+        .sender.pid = (int32_t)sender_pid_val,
         .sender.uid = 0u
     };
-    if (state && signal < state->action_capacity)
-        state->sender_pid[signal] = 0u;
     bool previous_delivering = current->signal_delivering;
     current->signal_delivering = true;
     ipo_stack_t alternate_stack;

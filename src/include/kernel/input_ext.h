@@ -35,6 +35,13 @@
 #define IPO_SHORTCUT_FLAG_PASSIVE       (1u << 4) /* observe without consuming */
 #define IPO_SHORTCUT_FLAG_ALLOW_REPEAT  (1u << 5) /* re-trigger on key repeat while held */
 
+#ifndef IPO_HOTKEY_MODE_DEFAULT
+#define IPO_HOTKEY_MODE_DEFAULT         0x00u /* Normal OS hotkey handling */
+#define IPO_HOTKEY_MODE_DISABLE_OS      0x01u /* Disable OS hotkeys for this process */
+#define IPO_HOTKEY_MODE_OVERRIDE_APP    0x02u /* App handles all hotkeys directly without OS templates */
+#define IPO_HOTKEY_MODE_INCLUDE_CTRL_C  0x04u /* Also pass Ctrl+C through to this app */
+#endif
+
 #define IPO_EV_SYN                 0x00u
 #define IPO_EV_KEY                 0x01u
 #define IPO_EV_REL                 0x02u
@@ -188,11 +195,11 @@ typedef struct {
 
 /* Set-1 multi-byte scancode state machine (shared with keyboard and WM) */
 typedef struct {
-    uint8_t state;
-    uint8_t len;
-    uint8_t e1_b1;
+    uint8_t  state;
+    uint8_t  e1_b1;
+    uint32_t len;
+    uint32_t cap;
     uint8_t *raw_buf;
-    uint8_t  cap;
 } ipo_key_decoder_t;
 
 void input_ext_init(void);

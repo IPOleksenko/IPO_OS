@@ -416,6 +416,17 @@ int driver_dispatch_command(const char *cmd, int argc, char **argv) {
     return -1;
 }
 
+bool driver_has_char_output(void) {
+    driver_t *curr = driver_head;
+    while (curr != NULL) {
+        if (curr->on_char_output != NULL) {
+            return true;
+        }
+        curr = curr->next;
+    }
+    return false;
+}
+
 char driver_dispatch_char_output(char c) {
     driver_t *curr = driver_head;
     char res = c;

@@ -61,6 +61,10 @@ static inline bool spin_trylock(spinlock_t *sl) {
     return !__atomic_test_and_set(&sl->lock, __ATOMIC_ACQUIRE);
 }
 
+static inline bool spin_is_locked(const spinlock_t *sl) {
+    return sl ? (__atomic_load_n(&sl->lock, __ATOMIC_RELAXED) != 0u) : false;
+}
+
 static inline ipo_reg_t irq_save(void) {
     return arch_irq_save_regs();
 }
@@ -127,6 +131,8 @@ void smp_send_broadcast_ipi(uint8_t vector);
 uint32_t smp_get_ipi_count(uint32_t cpu_id);
 typedef void (*smp_task_fn_t)(uint32_t cpu_id, void *arg);
 void smp_broadcast_task(smp_task_fn_t fn, void *arg);
+void smp_tlb_shootdown(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr, bool flush_all);
+bool smp_is_cr3_in_use_remote(ipo_paddr_t root_paddr);
 
 int  smp_submit_task(uint32_t target_cpu, smp_work_fn_t fn, ipo_uarg_t arg,
                      uint32_t flags, uint32_t *out_task_id);

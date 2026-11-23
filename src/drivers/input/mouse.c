@@ -6,9 +6,20 @@
 #include <memory/kmalloc.h>
 #include <kernel/driver.h>
 #include <kernel/process.h>
+#include <kernel/irq.h>
+#include <kernel/smp.h>
 #include <wm.h>
 #include <vga.h>
 #include <vga_gfx.h>
+
+static spinlock_t s_mouse_lock = {0};
+static bool s_mouse_irq_registered = false;
+
+static void mouse_irq12_handler(uint8_t irq, void *ctx) {
+    (void)irq;
+    (void)ctx;
+    keyboard_capture_ps2_hw();
+}
 
 #define KBD_DATA_PORT    0x60
 #define KBD_STATUS_PORT  0x64
@@ -49,8 +60,15 @@ static bool mouse_initialized = false;
 
 static bool mouse_packet_ensure_capacity(size_t needed) {
     if (needed <= mouse_packet_cap && mouse_packet != NULL) return true;
-    size_t new_cap = (mouse_packet_cap == 0) ? 8 : (mouse_packet_cap * 2);
-    while (new_cap < needed) new_cap *= 2;
+    size_t new_cap = (mouse_packet_cap == 0u) ? 8u : mouse_packet_cap;
+    while (new_cap < needed) {
+        size_t doubled = 0u;
+        if (!ipo_size_mul_ok(new_cap, 2u, &doubled) || doubled <= new_cap) {
+            new_cap = needed;
+            break;
+        }
+        new_cap = doubled;
+    }
     uint8_t *new_buf = (uint8_t *)krealloc(mouse_packet, new_cap);
     if (!new_buf) return false;
     mouse_packet = new_buf;
@@ -193,10 +211,35 @@ void mouse_init(void) {
     /* Drain stale bytes before starting packet framing */
     mouse_flush();
 
+    (void)mouse_packet_ensure_capacity(16u);
+    if (!current_mouse_state.raw_packet || current_mouse_state.raw_packet_len < 16u) {
+        uint8_t *rb = (uint8_t *)krealloc(current_mouse_state.raw_packet, 16u);
+        if (rb) {
+            current_mouse_state.raw_packet = rb;
+            current_mouse_state.raw_packet_len = 16u;
+        }
+    }
+
     mouse_cycle = 0;
     mouse_initialized = true;
     mouse_set_bounds_from_display();
-    printf("[mouse] PS/2 mouse initialization complete.\n");
+
+    /* Enable PS/2 auxiliary IRQ12 after command-ACK handshake completes */
+    mouse_wait_write();
+    outb(KBD_CMD_PORT, 0x20);
+    status = mouse_wait_read();
+    status |= 0x02;
+    status &= ~0x20;
+    mouse_wait_write();
+    outb(KBD_CMD_PORT, 0x60);
+    mouse_wait_write();
+    outb(KBD_DATA_PORT, status);
+    if (!s_mouse_irq_registered) {
+        if (irq_register_handler(12u, mouse_irq12_handler, NULL, 0u) != 0u) {
+            s_mouse_irq_registered = true;
+        }
+    }
+    printf("[mouse] PS/2 mouse initialization complete (IRQ12 enabled).\n");
 }
 
 static void mouse_clamp_and_update_cells(void) {
@@ -283,11 +326,16 @@ static void mouse_process_packet(void) {
 }
 
 void mouse_handle_byte(uint8_t data) {
-    if (!mouse_packet_ensure_capacity((size_t)mouse_cycle + 1u) || !mouse_packet) return;
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
+    if (!mouse_packet || (size_t)mouse_cycle >= mouse_packet_cap) {
+        spin_unlock_irqrestore(&s_mouse_lock, flags);
+        return;
+    }
 
     if (mouse_cycle == 0) {
         /* Byte 0 sync check: bit 3 must be set and overflow bits (6..7) clear */
         if ((data & 0x08) == 0 || (data & 0xC0) != 0) {
+            spin_unlock_irqrestore(&s_mouse_lock, flags);
             return;
         }
         mouse_packet[0] = data;
@@ -308,6 +356,7 @@ void mouse_handle_byte(uint8_t data) {
         mouse_cycle = 0;
         mouse_process_packet();
     }
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }
 
 void mouse_poll(void) {
@@ -317,7 +366,9 @@ void mouse_poll(void) {
 void mouse_get_state(mouse_state_t *out_state) {
     if (!out_state) return;
     mouse_poll_if_unmanaged();
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     *out_state = current_mouse_state;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }
 
 void mouse_get_cumulative_motion(int64_t *out_x, int64_t *out_y) {
@@ -330,8 +381,7 @@ static void mouse_get_display_bounds(int *out_w, int *out_h) {
     int w = 0;
     int h = 0;
     if (process_wm_has_focus()) {
-        w = VGA_GFX_WIDTH;
-        h = VGA_GFX_HEIGHT;
+        wm_get_screen_bounds(&w, &h);
     } else if (vga_is_graphics_mode()) {
         vga_gfx_get_screen_bounds(&w, &h);
     } else {
@@ -418,6 +468,7 @@ bool mouse_check_click(int32_t x, int32_t y, int32_t w, int32_t h) {
 
 void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
                         uint32_t buttons_mask, bool is_absolute) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     int32_t prev_x = current_mouse_state.x;
     int32_t prev_y = current_mouse_state.y;
     if (is_absolute) {
@@ -442,4 +493,5 @@ void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
     current_mouse_state.middle_button = (buttons_mask & (uint32_t)MOUSE_BTN_MIDDLE) != 0u;
     current_mouse_state.buttons = buttons_mask;
     current_mouse_state.event_count++;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }

@@ -6,9 +6,23 @@
 
 #define KBD_DATA_PORT 0x60
 #define KBD_STATUS_PORT 0x64
+#define KBD_CMD_PORT 0x64
 #define KBD_STATUS_OUTPUT_BUFFER 0x01
+#define KBD_STATUS_INPUT_BUFFER  0x02
+
+void keyboard_init(void);
 
 void keyboard_poll(void);
+
+/* Capture pending i8042 hardware bytes into the PS/2 ring buffer (IRQ-safe). */
+void keyboard_capture_ps2_hw(void);
+void keyboard_inject_hw_byte(uint8_t scancode);
+
+bool keyboard_consume_ctrl_c_preempt(void);
+
+bool keyboard_has_pending_input(void);
+
+bool keyboard_consume_wakeup(void);
 
 /* Non-blocking pop from active queue; returns 0 if empty */
 uint8_t keyboard_get_scancode(void);

@@ -31,6 +31,8 @@ void vga_gfx_scroll_saved_text(void);
 
 void vga_gfx_set_palette(uint8_t idx, uint8_t r, uint8_t g, uint8_t b);
 void vga_gfx_init_default_palette(void);
+void vga_gfx_restore_palette(const uint8_t *dac768);
+const uint32_t *vga_gfx_get_palette_xrgb8888(void);
 
 void vga_gfx_flip(const uint8_t *buf);
 void vga_gfx_flip_desktop(const uint8_t *buf);
@@ -44,8 +46,37 @@ void vga_gfx_blit_hardware(const uint8_t *buf,
                            bool scale_to_display,
                            int source_width,
                            int source_height);
+void vga_gfx_blit_hardware_rect(const uint8_t *buf,
+                                bool scale_to_display,
+                                int source_width,
+                                int source_height,
+                                int src_x,
+                                int src_y,
+                                int src_w,
+                                int src_h);
+void vga_gfx_blit_xrgb8888_hardware(const uint32_t *buf,
+                                    int source_width,
+                                    int source_height,
+                                    int stride_pixels,
+                                    bool scale_to_display);
+void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
+                                int source_width,
+                                int source_height,
+                                int stride_pixels,
+                                bool scale_to_display,
+                                int src_x,
+                                int src_y,
+                                int src_w,
+                                int src_h);
+bool vga_gfx_get_hw_fb_info(volatile uint8_t **out_fb, int *out_w, int *out_h);
+bool vga_gfx_get_hw_fb_info_ex(volatile void **out_fb, int *out_w, int *out_h,
+                               int *out_bpp, uint32_t *out_pitch_bytes);
+bool vga_gfx_set_mode_ex(int width, int height, int bpp);
+int  vga_gfx_get_active_bpp(void);
+int  vga_gfx_get_requested_bpp(void);
 
 void vga_gfx_init(void);
+void vga_gfx_refresh_virtio_display(void);
 void vga_gfx_get_screen_bounds(int *out_w, int *out_h);
 int  vga_gfx_get_width(void);
 int  vga_gfx_get_height(void);
@@ -54,7 +85,10 @@ int  vga_gfx_get_init_height(void);
 int  vga_gfx_get_mode13h_width(void);
 int  vga_gfx_get_mode13h_height(void);
 bool vga_gfx_set_resolution(int width, int height);
+bool vga_gfx_set_resolution_str(const char *w_str, const char *h_str);
+void vga_gfx_reset_default_resolution(void);
 void vga_gfx_get_resolution(int *out_w, int *out_h);
+void vga_gfx_get_resolution_str(const char **out_w_str, const char **out_h_str);
 
 struct process;
 

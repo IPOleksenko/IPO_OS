@@ -1,5 +1,6 @@
 #include <driver/input/keyboard.h>
 #include <driver/input/mouse.h>
+#include <driver/input/virtio_input.h>
 #include <vga.h>
 #include <ioport.h>
 #include <driver/input/keymap/keymap.h>
@@ -9,9 +10,31 @@
 #include <stdio.h>
 #include <kernel/driver.h>
 #include <kernel/input_ext.h>
+#include <kernel/irq.h>
+#include <kernel/smp.h>
+#include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
+#include <types.h>
 
-#define KEYBOARD_QUEUE_INITIAL 32
+#define KEYBOARD_QUEUE_INITIAL 32u
+
+typedef struct {
+    uint8_t status;
+    uint8_t data;
+} hw_ps2_sample_t;
+
+static hw_ps2_sample_t *s_hw_ring = NULL;
+static size_t s_hw_ring_cap = 0u;
+static volatile size_t s_hw_head = 0u;
+static volatile size_t s_hw_tail = 0u;
+static volatile bool s_kbd_wakeup_pending = false;
+static volatile bool s_kbd_ctrl_c_preempt = false;
+static volatile bool s_irq_lctrl_down = false;
+static volatile bool s_irq_rctrl_down = false;
+static volatile uint8_t s_irq_ext_state = 0u;
+static spinlock_t s_kbd_hw_lock = {0};
+static spinlock_t s_kbd_poll_lock = {0};
+static bool s_kbd_irq_registered = false;
 
 struct keyboard_queue {
     uint8_t  *data;
@@ -87,112 +110,311 @@ static inline bool is_background_batch(void) {
 
 static ipo_key_decoder_t s_kbd_decoder = {0};
 
-void keyboard_poll(void) {
-    if (!vga_is_graphics_mode()) {
-        vga_cursor_blink_tick();
+static inline void hw_ring_push_locked(uint8_t status, uint8_t data) {
+    if (!s_hw_ring || s_hw_ring_cap == 0u) {
+        return;
     }
-    ipo_key_event_t kev = {0};
-    while (1) {
+    size_t next = (s_hw_head + 1u) % s_hw_ring_cap;
+    if (next == s_hw_tail) {
+        /* Avoid heap allocation in IRQ context: drop oldest buffered sample */
+        s_hw_tail = (s_hw_tail + 1u) % s_hw_ring_cap;
+    }
+    s_hw_ring[s_hw_head].status = status;
+    s_hw_ring[s_hw_head].data = data;
+    s_hw_head = next;
+    if ((status & 0x20u) == 0u && data != 0x00u) {
+        s_kbd_wakeup_pending = true;
+        if (s_irq_ext_state == 0u) {
+            if (data == 0xE0u) {
+                s_irq_ext_state = 1u;
+            } else if (data == 0xE1u) {
+                s_irq_ext_state = 2u;
+            } else {
+                if (data == 0x1Du) {
+                    s_irq_lctrl_down = true;
+                } else if (data == 0x9Du) {
+                    s_irq_lctrl_down = false;
+                } else if (data == 0x2Eu && (s_irq_lctrl_down || s_irq_rctrl_down)) {
+                    process_t *fg = process_get_foreground();
+                    bool app_wants_ctrl_c = (fg && (fg->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C) != 0u);
+                    bool in_gfx = process_wm_has_focus() || vga_is_graphics_mode() ||
+                                  (fg && (fg->is_wm_app || fg->wants_graphics));
+                    if (!in_gfx && !app_wants_ctrl_c) {
+                        system_request_interrupt();
+                        __atomic_store_n(&s_kbd_ctrl_c_preempt, true, __ATOMIC_SEQ_CST);
+                    }
+                }
+            }
+        } else if (s_irq_ext_state == 1u) {
+            if (data == 0x1Du) s_irq_rctrl_down = true;
+            else if (data == 0x9Du) s_irq_rctrl_down = false;
+            s_irq_ext_state = 0u;
+        } else {
+            s_irq_ext_state++;
+            if (s_irq_ext_state >= 4u) s_irq_ext_state = 0u;
+        }
+    }
+}
+
+static void keyboard_capture_hw_locked(void) {
+    while ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u) {
         uint8_t status = inb(KBD_STATUS_PORT);
         if (!(status & KBD_STATUS_OUTPUT_BUFFER)) {
             break;
         }
         uint8_t data = inb(KBD_DATA_PORT);
+        hw_ring_push_locked(status, data);
+    }
+}
 
-        if (status & 0x20) {
-            /* Mouse byte; 0x00 is a valid delta. */
-            if (!ipo_ps2_dispatch_byte(true, data)) {
-                mouse_handle_byte(data);
-            }
-        } else {
-            if (ipo_ps2_dispatch_byte(false, data)) {
-                continue;
-            }
-            if (data == 0x00u) continue;
-            uint8_t scancode = data;
-            if (!vga_is_graphics_mode()) {
-                vga_cursor_reset_blink();
-            }
-            update_hot_key_state(scancode);
+void keyboard_capture_ps2_hw(void) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    keyboard_capture_hw_locked();
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+}
 
-            if (!ipo_key_decoder_feed(&s_kbd_decoder, scancode, &kev)) {
-                continue;
-            }
+void keyboard_inject_hw_byte(uint8_t scancode) {
+    if (scancode == 0x00u) return;
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    hw_ring_push_locked(KBD_STATUS_OUTPUT_BUFFER, scancode);
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+}
 
-            bool is_break = (kev.flags & IPO_KEY_FLAG_BREAK) != 0;
-            bool is_e0 = (kev.flags & IPO_KEY_FLAG_EXT_E0) != 0;
-            bool is_e1 = (kev.flags & IPO_KEY_FLAG_EXT_E1) != 0;
-            uint8_t sc_low = (uint8_t)(kev.keycode & 0x7Fu);
+bool keyboard_consume_ctrl_c_preempt(void) {
+    return __atomic_exchange_n(&s_kbd_ctrl_c_preempt, false, __ATOMIC_SEQ_CST);
+}
 
-            if (driver_dispatch_key(sc_low, is_break)) {
-                continue;
-            }
+static void keyboard_irq1_handler(uint8_t irq, void *ctx) {
+    (void)irq;
+    (void)ctx;
+    keyboard_capture_ps2_hw();
+}
 
-            process_t *cur_fg = process_get_foreground();
-            bool wm_focused = process_wm_has_focus();
-            if (!wm_focused) {
-                bool consumed = false;
-                uint32_t fg_pid = cur_fg ? cur_fg->pid : 0u;
-                (void)ipo_input_process_key_event(&kev, 0u, fg_pid, false, &consumed);
-                if (consumed) {
-                    continue;
+static bool kbd_wait_ibf_clear(void) {
+    for (int i = 0; i < 100000; i++) {
+        if ((inb(KBD_STATUS_PORT) & KBD_STATUS_INPUT_BUFFER) == 0u) return true;
+        io_wait();
+    }
+    return false;
+}
+
+static bool kbd_wait_obf_full(uint8_t *out_byte) {
+    for (int i = 0; i < 100000; i++) {
+        if (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
+            *out_byte = inb(KBD_DATA_PORT);
+            return true;
+        }
+        io_wait();
+    }
+    return false;
+}
+
+void keyboard_init(void) {
+    if (!s_hw_ring) {
+        size_t init_cap = 1024u;
+        s_hw_ring = (hw_ps2_sample_t *)kmalloc(init_cap * sizeof(hw_ps2_sample_t));
+        if (s_hw_ring) {
+            s_hw_ring_cap = init_cap;
+        }
+    }
+    keyboard_queue_ensure_init(&shell_queue);
+    keyboard_queue_ensure_init(&app_queue);
+
+    ipo_reg_t flags = irq_save();
+    s_hw_head = 0u;
+    s_hw_tail = 0u;
+    s_kbd_wakeup_pending = false;
+    while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
+        (void)inb(KBD_DATA_PORT);
+        io_wait();
+    }
+
+    if (kbd_wait_ibf_clear()) {
+        outb(KBD_CMD_PORT, 0x20u);
+        uint8_t cfg = 0u;
+        if (kbd_wait_obf_full(&cfg)) {
+            cfg |= 0x01u;  /* Enable PS/2 keyboard IRQ1 on OBF */
+            cfg &= ~0x10u; /* Enable keyboard clock */
+            if (kbd_wait_ibf_clear()) {
+                outb(KBD_CMD_PORT, 0x60u);
+                if (kbd_wait_ibf_clear()) {
+                    outb(KBD_DATA_PORT, cfg);
                 }
             }
+        }
+    }
 
-            /* Keep hotkey polling non-blocking; avoid UART logging in key hot path. */
+    if (!s_kbd_irq_registered) {
+        if (irq_register_handler(1u, keyboard_irq1_handler, NULL, 0u) != 0u) {
+            s_kbd_irq_registered = true;
+        }
+    }
+    irq_restore(flags);
+}
 
-            bool gfx_active_and_focused = wm_focused || vga_is_graphics_mode() ||
-                                          (cur_fg && ((cur_fg->is_wm_app && wm_session_active() && cur_fg->wants_graphics) ||
-                                                      (!cur_fg->is_wm_app && cur_fg->wants_graphics)));
-            if (gfx_active_and_focused && process_is_batch_active()) {
-                if (process_get_separate_windows()) {
-                    if (cur_fg && !(cur_fg->is_wm_app && cur_fg->wants_graphics) && !cur_fg->wants_graphics && !vga_is_graphics_mode()) {
+bool keyboard_has_pending_input(void) {
+    ipo_reg_t flags = irq_save();
+    bool has = (s_hw_head != s_hw_tail) ||
+               (app_queue.data != NULL && app_queue.head != app_queue.tail) ||
+               (shell_queue.data != NULL && shell_queue.head != shell_queue.tail) ||
+               ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u);
+    irq_restore(flags);
+    return has;
+}
+
+bool keyboard_consume_wakeup(void) {
+    ipo_reg_t flags = irq_save();
+    bool w = s_kbd_wakeup_pending;
+    s_kbd_wakeup_pending = false;
+    irq_restore(flags);
+    return w;
+}
+
+void keyboard_poll(void) {
+    virtio_input_poll();
+    if (!vga_is_graphics_mode()) {
+        vga_cursor_blink_tick();
+    }
+    if (!spin_trylock(&s_kbd_poll_lock)) {
+        keyboard_capture_ps2_hw();
+        return;
+    }
+    ipo_key_event_t kev = {0};
+
+    for (;;) {
+        hw_ps2_sample_t smp = {0, 0};
+        bool have_smp = false;
+        ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+        keyboard_capture_hw_locked();
+        if (s_hw_ring && s_hw_ring_cap > 0u && s_hw_tail != s_hw_head) {
+            smp = s_hw_ring[s_hw_tail];
+            s_hw_tail = (s_hw_tail + 1u) % s_hw_ring_cap;
+            have_smp = true;
+        }
+        spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+        if (!have_smp) {
+            break;
+        }
+
+        {
+            uint8_t status = smp.status;
+            uint8_t data = smp.data;
+
+            if (status & 0x20u) {
+                /* Mouse byte; 0x00 is a valid delta. */
+                if (!ipo_ps2_dispatch_byte(true, data)) {
+                    mouse_handle_byte(data);
+                }
+            } else {
+                if (ipo_ps2_dispatch_byte(false, data)) {
+                    continue;
+                }
+                if (data == 0x00u) continue;
+                uint8_t scancode = data;
+                if (!vga_is_graphics_mode()) {
+                    vga_cursor_reset_blink();
+                }
+                update_hot_key_state(scancode);
+
+                if (!ipo_key_decoder_feed(&s_kbd_decoder, scancode, &kev)) {
+                    continue;
+                }
+
+                bool is_break = (kev.flags & IPO_KEY_FLAG_BREAK) != 0;
+                bool is_e0 = (kev.flags & IPO_KEY_FLAG_EXT_E0) != 0;
+                bool is_e1 = (kev.flags & IPO_KEY_FLAG_EXT_E1) != 0;
+                uint8_t sc_low = (uint8_t)(kev.keycode & 0x7Fu);
+
+                process_t *cur_fg = process_get_foreground();
+                bool wm_focused = process_wm_has_focus();
+                bool app_hotkey_override = process_hotkey_os_suppressed(
+                    IPO_HOTKEY_MODE_DISABLE_OS | IPO_HOTKEY_MODE_OVERRIDE_APP);
+                bool app_suppress_ctrl_c = process_hotkey_os_suppressed(
+                    IPO_HOTKEY_MODE_INCLUDE_CTRL_C);
+
+                if (!app_hotkey_override) {
+                    if (driver_dispatch_key(sc_low, is_break)) {
+                        continue;
+                    }
+
+                    if (!wm_focused) {
+                        bool consumed = false;
+                        uint32_t fg_pid = cur_fg ? cur_fg->pid : 0u;
+                        (void)ipo_input_process_key_event(&kev, 0u, fg_pid, false, &consumed);
+                        if (consumed) {
+                            continue;
+                        }
+                    }
+                } else if (!wm_focused) {
+                    /* Even when OS hotkeys are overridden, keep input_ext key state updated for app subscribers */
+                    bool dummy_consumed = false;
+                    uint32_t fg_pid = cur_fg ? cur_fg->pid : 0u;
+                    (void)ipo_input_process_key_event(&kev, 0u, fg_pid, false, &dummy_consumed);
+                }
+
+                /* Keep hotkey polling non-blocking; avoid UART logging in key hot path. */
+
+                bool gfx_active_and_focused = wm_focused || vga_is_graphics_mode() ||
+                                              (cur_fg && ((cur_fg->is_wm_app && wm_session_active() && cur_fg->wants_graphics) ||
+                                                          (!cur_fg->is_wm_app && cur_fg->wants_graphics)));
+                if (gfx_active_and_focused && process_is_batch_active()) {
+                    if (process_get_separate_windows()) {
+                        if (cur_fg && !(cur_fg->is_wm_app && cur_fg->wants_graphics) && !cur_fg->wants_graphics && !vga_is_graphics_mode()) {
+                            gfx_active_and_focused = false;
+                        }
+                    } else if (!wm_focused && !vga_is_graphics_mode()) {
                         gfx_active_and_focused = false;
                     }
-                } else if (!wm_focused && !vga_is_graphics_mode()) {
-                    gfx_active_and_focused = false;
                 }
-            }
-            if (!is_e0 && !is_e1 && !is_break && sc_low == 0x2Eu &&
-                keyboard_is_ctrl_pressed() && !gfx_active_and_focused) {
-                system_request_interrupt();
-                /* Consume Ctrl+C when an app/batch job runs; let the shell prompt handle ^C line clearing. */
-                if (keyboard_app_input_mode || process_is_batch_active()) {
-                    continue;
-                }
-            }
-
-            /* Ctrl+PageUp/PageDown: switch foreground tab/process */
-            if (!is_e1 && (sc_low == 0x49u || sc_low == 0x51u) &&
-                keyboard_is_ctrl_pressed() && process_is_batch_active()) {
-                serial_printf("[kbd] Ctrl+%s switch detected! key=0x%x\n",
-                              (sc_low == 0x49u) ? "PageUp" : "PageDown", kev.keycode);
-                if (!is_break) {
-                    if (sc_low == 0x49u) {
-                        process_switch_foreground_prev();
-                    } else {
-                        process_switch_foreground_next();
+                if (!is_e0 && !is_e1 && !is_break && sc_low == 0x2Eu &&
+                    keyboard_is_ctrl_pressed() && !gfx_active_and_focused &&
+                    !app_suppress_ctrl_c) {
+                    system_request_interrupt();
+                    __atomic_store_n(&s_kbd_ctrl_c_preempt, true, __ATOMIC_SEQ_CST);
+                    /* Consume Ctrl+C when an app/batch job runs; let the shell prompt handle ^C line clearing. */
+                    if (keyboard_app_input_mode || process_is_batch_active()) {
+                        continue;
                     }
                 }
-                continue;
-            }
 
-            struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
-            for (uint8_t bi = 0; bi < kev.raw_len; bi++) {
-                keyboard_queue_push(q, kev.raw_bytes[bi]);
+                /* Ctrl+PageUp/PageDown: switch foreground tab/process (unless disabled/overridden by active app) */
+                if (!app_hotkey_override && !is_e1 && (sc_low == 0x49u || sc_low == 0x51u) &&
+                    keyboard_is_ctrl_pressed() && process_is_batch_active()) {
+                    serial_printf("[kbd] Ctrl+%s switch detected! key=0x%x\n",
+                                  (sc_low == 0x49u) ? "PageUp" : "PageDown", kev.keycode);
+                    if (!is_break) {
+                        if (sc_low == 0x49u) {
+                            process_switch_foreground_prev();
+                        } else {
+                            process_switch_foreground_next();
+                        }
+                    }
+                    continue;
+                }
+
+                struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
+                for (uint8_t bi = 0; bi < kev.raw_len; bi++) {
+                    keyboard_queue_push(q, kev.raw_bytes[bi]);
+                }
             }
         }
     }
     if (kev.raw_bytes) {
         kfree(kev.raw_bytes);
     }
+    spin_unlock(&s_kbd_poll_lock);
 }
 
 void keyboard_flush_hardware(void) {
     if (is_background_batch()) return;
+    ipo_reg_t flags = irq_save();
+    s_hw_head = 0u;
+    s_hw_tail = 0u;
+    s_kbd_wakeup_pending = false;
     while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
         (void)inb(KBD_DATA_PORT);
     }
+    irq_restore(flags);
 }
 
 void keyboard_flush_queue(void) {
@@ -272,10 +494,15 @@ uint8_t keyboard_wait_scancode(void) {
 
         uint8_t scancode = keyboard_get_scancode();
         if (scancode != 0x00u) {
-            process_yield();
             return scancode;
         }
-        process_yield();
-        io_wait();
+        if (process_is_batch_active()) {
+            process_yield();
+            io_wait();
+        } else if (!keyboard_has_pending_input() && arch_irq_is_enabled()) {
+            arch_cpu_halt();
+        } else {
+            io_wait();
+        }
     }
 }

@@ -9,7 +9,6 @@
 
 #define IPC_INITIAL_SHM_CAPACITY 8u
 #define IPC_INITIAL_SHM_CLIENT_CAPACITY 4u
-#define IPC_SHM_GENERATION_MAX 0x000FFFFFu
 #ifndef IPC_SHM_VIRTUAL_BASE
 #define IPC_SHM_VIRTUAL_BASE 0xD0000000u
 #endif
@@ -41,6 +40,7 @@ typedef struct {
 static spinlock_t ipc_shm_lock;
 static ipc_shm_region_t *ipc_shm_regions;
 static ipo_count_t ipc_shm_capacity;
+static uint32_t s_next_shm_id;
 static bool ipc_shm_ready;
 
 static ipc_shm_region_t *ipc_shm_find_id_locked(uint32_t id) {
@@ -49,6 +49,16 @@ static ipc_shm_region_t *ipc_shm_find_id_locked(uint32_t id) {
             return &ipc_shm_regions[i];
     }
     return NULL;
+}
+
+static uint32_t ipc_shm_alloc_id_locked(void) {
+    for (uint32_t tries = 0u; tries < 0x7FFFFFFFu; tries++) {
+        s_next_shm_id = (s_next_shm_id >= 0x7FFFFFFFu) ? 1u : (s_next_shm_id + 1u);
+        if (!ipc_shm_find_id_locked(s_next_shm_id)) {
+            return s_next_shm_id;
+        }
+    }
+    return 0u;
 }
 
 static ipc_shm_region_t *ipc_shm_find_name_locked(const char *name) {
@@ -63,13 +73,11 @@ static ipc_shm_region_t *ipc_shm_find_name_locked(const char *name) {
 
 static void ipc_shm_clear_locked(ipc_shm_region_t *region) {
     uint32_t generation = region->generation;
-    bool retired = region->retired || generation >= IPC_SHM_GENERATION_MAX;
     uint8_t *allocation = region->allocation;
     ipc_shm_client_t *clients = region->clients;
     char *name = region->name;
     memset(region, 0, sizeof(*region));
     region->generation = generation;
-    region->retired = retired;
     if (name) kfree(name);
     if (clients) kfree(clients);
     if (allocation) kfree(allocation);
@@ -165,12 +173,20 @@ static ipc_shm_client_t *ipc_shm_find_client_locked(
     return NULL;
 }
 
+bool ipc_shared_memory_is_locked(void) {
+    return spin_is_locked(&ipc_shm_lock);
+}
+
+void ipc_shared_memory_force_unlock(void) {
+    spin_unlock(&ipc_shm_lock);
+}
+
 static int ipc_shm_create(const char *user_name, ipo_size_t size,
                           uint32_t public_rights) {
     process_t *proc = process_get_current();
-    if (!proc || size == 0u || size > (ipo_size_t)0x10000000u ||
+    if (!proc || size == 0u ||
         (public_rights & ~(IPO_SHM_RIGHT_READ | IPO_SHM_RIGHT_WRITE)) != 0u ||
-        size > (ipo_size_t)(IPO_SIZE_MAX - (IPC_SHM_PAGE_SIZE - 1u)))
+        size > (ipo_size_t)(IPO_SIZE_MAX - (2u * IPC_SHM_PAGE_SIZE)))
         return IPO_IPC_ERR_INVALID;
     char *name = ipc_copy_name_alloc(user_name);
     if (!name) return IPO_IPC_ERR_INVALID;
@@ -187,9 +203,9 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
                                  ~(uintptr_t)(IPC_SHM_PAGE_SIZE - 1u));
     memset(memory, 0, size);
 
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     if (ipc_shm_find_name_locked(name)) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         kfree(name);
         kfree(allocation);
         return IPO_IPC_ERR_EXISTS;
@@ -197,7 +213,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
 
     ipo_vaddr_t vbase = ipc_shm_find_free_vaddr_locked(aligned_size);
     if (vbase == 0u) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         kfree(name);
         kfree(allocation);
         return IPO_IPC_ERR_NO_SPACE;
@@ -215,7 +231,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
                                                : IPC_INITIAL_SHM_CAPACITY;
         if (new_cap <= ipc_shm_capacity ||
             new_cap > (IPO_SIZE_MAX / sizeof(*ipc_shm_regions))) {
-            spin_unlock(&ipc_shm_lock);
+            spin_unlock_irqrestore(&ipc_shm_lock, sflags);
             kfree(name);
             kfree(allocation);
             return IPO_IPC_ERR_NO_SPACE;
@@ -223,7 +239,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
         ipc_shm_region_t *grown = (ipc_shm_region_t *)krealloc(
             ipc_shm_regions, new_cap * sizeof(*ipc_shm_regions));
         if (!grown) {
-            spin_unlock(&ipc_shm_lock);
+            spin_unlock_irqrestore(&ipc_shm_lock, sflags);
             kfree(name);
             kfree(allocation);
             return IPO_IPC_ERR_NO_SPACE;
@@ -237,9 +253,9 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
 
     ipc_shm_region_t *region = &ipc_shm_regions[slot];
     uint32_t generation = region->generation + 1u;
-    if (generation == 0u || generation > IPC_SHM_GENERATION_MAX) {
-        region->retired = true;
-        spin_unlock(&ipc_shm_lock);
+    uint32_t new_id = ipc_shm_alloc_id_locked();
+    if (new_id == 0u) {
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         kfree(name);
         kfree(allocation);
         return IPO_IPC_ERR_NO_SPACE;
@@ -247,7 +263,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
     ipc_shm_client_t *clients = (ipc_shm_client_t *)kmalloc(
         IPC_INITIAL_SHM_CLIENT_CAPACITY * sizeof(ipc_shm_client_t));
     if (!clients) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         kfree(name);
         kfree(allocation);
         return IPO_IPC_ERR_NO_SPACE;
@@ -255,7 +271,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
     memset(clients, 0, IPC_INITIAL_SHM_CLIENT_CAPACITY * sizeof(ipc_shm_client_t));
     memset(region, 0, sizeof(*region));
     region->active = true;
-    region->id = ((generation - 1u) << 11) + (uint32_t)slot + 1u;
+    region->id = new_id;
     region->generation = generation;
     region->owner_pid = proc->pid;
     region->public_rights = public_rights;
@@ -270,7 +286,7 @@ static int ipc_shm_create(const char *user_name, ipo_size_t size,
     region->clients[0].rights = IPO_SHM_RIGHT_READ | IPO_SHM_RIGHT_WRITE;
     region->clients[0].attached = false;
     uint32_t id = region->id;
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
     return (int)id;
 }
 
@@ -282,16 +298,16 @@ static int ipc_shm_open(const char *user_name, uint32_t rights) {
     char *name = ipc_copy_name_alloc(user_name);
     if (!name) return IPO_IPC_ERR_INVALID;
 
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     ipc_shm_region_t *region = ipc_shm_find_name_locked(name);
     kfree(name);
     if (!region) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     if (proc->pid != region->owner_pid &&
         (rights & region->public_rights) != rights) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
 
@@ -299,7 +315,7 @@ static int ipc_shm_open(const char *user_name, uint32_t rights) {
     if (client) {
         client->rights |= rights;
         uint32_t id = region->id;
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return (int)id;
     }
 
@@ -315,13 +331,13 @@ static int ipc_shm_open(const char *user_name, uint32_t rights) {
                                                       : IPC_INITIAL_SHM_CLIENT_CAPACITY;
         if (new_cap <= region->client_capacity ||
             new_cap > (IPO_SIZE_MAX / sizeof(*region->clients))) {
-            spin_unlock(&ipc_shm_lock);
+            spin_unlock_irqrestore(&ipc_shm_lock, sflags);
             return IPO_IPC_ERR_NO_SPACE;
         }
         ipc_shm_client_t *grown = (ipc_shm_client_t *)krealloc(
             region->clients, new_cap * sizeof(ipc_shm_client_t));
         if (!grown) {
-            spin_unlock(&ipc_shm_lock);
+            spin_unlock_irqrestore(&ipc_shm_lock, sflags);
             return IPO_IPC_ERR_NO_SPACE;
         }
         memset(grown + region->client_capacity, 0,
@@ -335,7 +351,7 @@ static int ipc_shm_open(const char *user_name, uint32_t rights) {
     free_client->rights = rights;
     free_client->attached = false;
     uint32_t id = region->id;
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
     return (int)id;
 }
 
@@ -346,42 +362,44 @@ static int ipc_shm_attach(uint32_t id, void **user_address,
         !ipc_user_range(user_size, sizeof(*user_size)))
         return IPO_IPC_ERR_INVALID;
 
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     ipc_shm_region_t *region = ipc_shm_find_id_locked(id);
     if (!region || region->destroyed) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     ipc_shm_client_t *client = ipc_shm_find_client_locked(region, proc->pid);
     if (!client) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
     if (!client->attached) {
         if (!ipc_shm_map_locked(region, proc, client->rights)) {
-            spin_unlock(&ipc_shm_lock);
+            spin_unlock_irqrestore(&ipc_shm_lock, sflags);
             return IPO_IPC_ERR_NO_SPACE;
         }
         client->attached = true;
     }
-    *user_address = (void *)(uintptr_t)region->virtual_base;
-    *user_size = region->size;
-    spin_unlock(&ipc_shm_lock);
+    ipo_vaddr_t vbase = region->virtual_base;
+    ipo_size_t rsz = region->size;
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
+    *user_address = (void *)(uintptr_t)vbase;
+    *user_size = rsz;
     return IPO_IPC_OK;
 }
 
 static int ipc_shm_detach(uint32_t id) {
     process_t *proc = process_get_current();
     if (!proc) return IPO_IPC_ERR_INVALID;
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     ipc_shm_region_t *region = ipc_shm_find_id_locked(id);
     if (!region) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     ipc_shm_client_t *client = ipc_shm_find_client_locked(region, proc->pid);
     if (!client) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
     if (client->attached) {
@@ -391,27 +409,27 @@ static int ipc_shm_detach(uint32_t id) {
     memset(client, 0, sizeof(*client));
     if (region->destroyed && !ipc_shm_has_clients(region))
         ipc_shm_clear_locked(region);
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
     return IPO_IPC_OK;
 }
 
 static int ipc_shm_destroy(uint32_t id) {
     process_t *proc = process_get_current();
     if (!proc) return IPO_IPC_ERR_INVALID;
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     ipc_shm_region_t *region = ipc_shm_find_id_locked(id);
     if (!region || region->destroyed) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_NOT_FOUND;
     }
     if (region->owner_pid != proc->pid) {
-        spin_unlock(&ipc_shm_lock);
+        spin_unlock_irqrestore(&ipc_shm_lock, sflags);
         return IPO_IPC_ERR_PERMISSION;
     }
     region->destroyed = true;
     if (!ipc_shm_has_clients(region))
         ipc_shm_clear_locked(region);
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
     return IPO_IPC_OK;
 }
 
@@ -426,7 +444,7 @@ bool ipc_shared_memory_init(void) {
 void ipc_shared_memory_process_terminated(uint32_t pid) {
     if (!ipc_shm_ready || pid == 0u) return;
     process_t *proc = process_find_by_pid(pid);
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     for (uint32_t i = 0u; i < ipc_shm_capacity; i++) {
         ipc_shm_region_t *region = &ipc_shm_regions[i];
         if (!region->active) continue;
@@ -445,7 +463,7 @@ void ipc_shared_memory_process_terminated(uint32_t pid) {
             ipc_shm_clear_locked(region);
         }
     }
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
 }
 
 bool ipc_shared_memory_user_range(ipo_id_t pid, const void *ptr,
@@ -455,7 +473,7 @@ bool ipc_shared_memory_user_range(ipo_id_t pid, const void *ptr,
     if (start > UINTPTR_MAX - length) return false;
     uintptr_t end = start + length;
 
-    spin_lock(&ipc_shm_lock);
+    ipo_reg_t sflags = spin_lock_irqsave(&ipc_shm_lock);
     for (uint32_t i = 0u; i < ipc_shm_capacity; i++) {
         ipc_shm_region_t *region = &ipc_shm_regions[i];
         if (!region->active || region->virtual_base == 0u) continue;
@@ -464,19 +482,17 @@ bool ipc_shared_memory_user_range(ipo_id_t pid, const void *ptr,
             uintptr_t r_start = region->virtual_base;
             uintptr_t r_end = r_start + region->size;
             if (start >= r_start && end <= r_end) {
-                spin_unlock(&ipc_shm_lock);
+                spin_unlock_irqrestore(&ipc_shm_lock, sflags);
                 return true;
             }
         }
     }
-    spin_unlock(&ipc_shm_lock);
+    spin_unlock_irqrestore(&ipc_shm_lock, sflags);
     return false;
 }
 
-ipo_uarg_t ipc_shared_memory_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
-                                             ipo_uarg_t *argv) {
-    if (!ipc_shm_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    ipo_uarg_t args[3] = {0};
+static ipo_uarg_t ipc_shm_syscall_dispatch(ipo_uarg_t num, ipo_uarg_t argc,
+                                           ipo_uarg_t *argv, ipo_uarg_t *args) {
     switch (num) {
         case IPO_SYSCALL_SHM_CREATE:
             if (!ipc_copy_syscall_args(argc, argv, 3u, args))
@@ -505,4 +521,16 @@ ipo_uarg_t ipc_shared_memory_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         default:
             return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_INVALID;
     }
+}
+
+ipo_uarg_t ipc_shared_memory_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
+                                             ipo_uarg_t *argv) {
+    if (!ipc_shm_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
+    size_t args_cnt = (argc > 3u) ? (size_t)argc : 3u;
+    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
+    if (!args) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
+    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
+    ipo_uarg_t res = ipc_shm_syscall_dispatch(num, argc, argv, args);
+    kfree(args);
+    return res;
 }

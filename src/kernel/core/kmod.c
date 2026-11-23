@@ -19,8 +19,17 @@ typedef struct kmod_format_entry {
     struct kmod_format_entry *next;
 } kmod_format_entry_t;
 
+typedef struct kmod_fmt_frame {
+    uint32_t cpu_id;
+    const void *buf;
+    size_t size;
+    kmod_format_loader_fn_t loader;
+    struct kmod_fmt_frame *prev;
+} kmod_fmt_frame_t;
+
 static kmod_t              *s_kmod_head = NULL;
 static kmod_format_entry_t *s_kmod_formats = NULL;
+static kmod_fmt_frame_t    *s_kmod_fmt_frames = NULL;
 static spinlock_t           s_kmod_lock = {0};
 static uint32_t             s_next_kmod_id = 1;
 static bool                 s_kmod_initialized = false;
@@ -172,16 +181,44 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
     if (!buf || size == 0u) return -1;
     if (!s_kmod_initialized) kmod_init();
 
-    /* Try registered format loaders before falling back to flat binary */
-    static int s_kmod_fmt_depth = 0;
-    if (s_kmod_fmt_depth < 16) {
-        kmod_format_loader_fn_t fmt_loader = kmod_find_format_loader((const uint8_t *)buf, size);
-        if (fmt_loader) {
-            s_kmod_fmt_depth++;
-            int fmt_rc = fmt_loader(default_name, buf, size, out_mod);
-            s_kmod_fmt_depth--;
-            return fmt_rc;
+    /* Try registered format loaders before falling back to flat binary (cycle-safe, uncapped) */
+    kmod_format_loader_fn_t fmt_loader = kmod_find_format_loader((const uint8_t *)buf, size);
+    if (fmt_loader) {
+        uint32_t cpu_id = smp_get_current_cpu_id();
+        bool cycle = false;
+        spin_lock(&s_kmod_lock);
+        for (kmod_fmt_frame_t *f = s_kmod_fmt_frames; f != NULL; f = f->prev) {
+            if (f->cpu_id == cpu_id && f->loader == fmt_loader &&
+                f->buf == buf && f->size == size) {
+                cycle = true;
+                break;
+            }
         }
+        kmod_fmt_frame_t frame = {
+            .cpu_id = cpu_id,
+            .buf = buf,
+            .size = size,
+            .loader = fmt_loader,
+            .prev = s_kmod_fmt_frames
+        };
+        if (!cycle) {
+            s_kmod_fmt_frames = &frame;
+        }
+        spin_unlock(&s_kmod_lock);
+        if (cycle) {
+            serial_printf("[kmod] Recursive format loader cycle aborted.\n");
+            return -5;
+        }
+        int fmt_rc = fmt_loader(default_name, buf, size, out_mod);
+        spin_lock(&s_kmod_lock);
+        for (kmod_fmt_frame_t **pp = &s_kmod_fmt_frames; *pp != NULL; pp = &(*pp)->prev) {
+            if (*pp == &frame) {
+                *pp = frame.prev;
+                break;
+            }
+        }
+        spin_unlock(&s_kmod_lock);
+        return fmt_rc;
     }
 
     if (default_name && default_name[0] && kmod_find_by_name(default_name) != NULL) {
@@ -208,14 +245,15 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
         return init_ret;
     }
 
+    uint32_t mod_id = __atomic_fetch_add(&s_next_kmod_id, 1u, __ATOMIC_SEQ_CST);
     char *fallback_buf = NULL;
     const char *mod_name = (meta.name && meta.name[0]) ? meta.name : default_name;
     if (!mod_name || !mod_name[0]) {
-        int need = snprintf(NULL, 0, "kmod_%u", s_next_kmod_id);
+        int need = snprintf(NULL, 0, "kmod_%u", mod_id);
         if (need >= 0) {
             fallback_buf = (char *)kmalloc((size_t)need + 1u);
             if (fallback_buf) {
-                snprintf(fallback_buf, (size_t)need + 1u, "kmod_%u", s_next_kmod_id);
+                snprintf(fallback_buf, (size_t)need + 1u, "kmod_%u", mod_id);
                 mod_name = fallback_buf;
             }
         }
@@ -253,7 +291,7 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
         return -6;
     }
 
-    mod->id         = s_next_kmod_id++;
+    mod->id         = mod_id;
     mod->flags      = KMOD_FLAG_LOADED | KMOD_FLAG_ACTIVE;
     mod->image_base = image;
     mod->image_size = size;
@@ -288,25 +326,30 @@ int kmod_load_buffer(const void *buf, size_t size, kmod_t **out_mod) {
 int kmod_load_file(const char *path, kmod_t **out_mod) {
     if (!path || !*path) return -1;
 
+    ipo_fs_lock();
     struct ipo_inode st;
     if (!ipo_fs_stat(path, &st)) {
+        ipo_fs_unlock();
         serial_printf("[kmod] File not found: '%s'\n", path);
         return -2;
     }
 
     if ((st.mode & IPO_INODE_TYPE_DIR) != 0) {
+        ipo_fs_unlock();
         serial_printf("[kmod] Cannot load '%s': is a directory\n", path);
         return -3;
     }
 
     uint32_t file_sz = (uint32_t)st.size;
     if (file_sz == 0u) {
+        ipo_fs_unlock();
         serial_printf("[kmod] Invalid module file size: %u bytes\n", file_sz);
         return -3;
     }
 
     int fd = ipo_fs_open(path);
     if (fd < 0) {
+        ipo_fs_unlock();
         serial_printf("[kmod] Failed to open module file: '%s'\n", path);
         return -2;
     }
@@ -314,11 +357,13 @@ int kmod_load_file(const char *path, kmod_t **out_mod) {
     uint8_t *buf = (uint8_t *)kmalloc(file_sz);
     if (!buf) {
         ipo_fs_close(fd);
+        ipo_fs_unlock();
         return -4;
     }
 
     int read_bytes = ipo_fs_read(fd, buf, file_sz, 0);
     ipo_fs_close(fd);
+    ipo_fs_unlock();
 
     if (read_bytes != (int)file_sz) {
         kfree(buf);

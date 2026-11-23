@@ -108,9 +108,30 @@ endif
 CPU ?= qemu64,+rdrand
 SMP ?= 4
 MEM ?= 8192
+GPU ?= auto
+
+ifeq ($(GPU),auto)
+  ifneq ($(DISPLAY),)
+    QEMU_GPU_FLAGS := -device virtio-vga-gl -display sdl,gl=on
+  else
+    QEMU_GPU_FLAGS := -device virtio-vga
+  endif
+else ifeq ($(GPU),virgl)
+  QEMU_GPU_FLAGS := -device virtio-vga-gl -display sdl,gl=on
+else ifeq ($(GPU),vga-gl)
+  QEMU_GPU_FLAGS := -device virtio-vga-gl -display sdl,gl=on
+else ifeq ($(GPU),virgl-pci)
+  QEMU_GPU_FLAGS := -vga none -device virtio-gpu-gl-pci -display sdl,gl=on
+else ifeq ($(GPU),virtio2d)
+  QEMU_GPU_FLAGS := -device virtio-vga
+else
+  QEMU_GPU_FLAGS := -vga std
+endif
 
 QEMU_FLAGS := 	-M pc -cpu $(CPU) -smp $(SMP) -m $(MEM) \
 				$(QEMU_BIOS_FLAGS) \
+				$(QEMU_GPU_FLAGS) \
+				-device virtio-tablet-pci \
 				-drive format=raw,file=$(DISK_IMG),if=ide,index=0,file.locking=off \
                	-device sb16,audiodev=snd \
                	-audiodev $(AUDIODEV),id=snd -machine pcspk-audiodev=snd \

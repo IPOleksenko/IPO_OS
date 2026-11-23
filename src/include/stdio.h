@@ -15,6 +15,8 @@ bool putchar_is_locked(void);
 void putchar_unlock(void);
 
 void serial_init(void);
+ipo_reg_t serial_lock_acquire(void);
+void serial_lock_release(ipo_reg_t prev_flags);
 void serial_putc_raw(char c);
 void serial_putc(char c);
 int serial_getc(void);

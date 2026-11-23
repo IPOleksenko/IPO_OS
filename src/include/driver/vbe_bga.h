@@ -18,6 +18,7 @@
 #define VBE_DISPI_INDEX_VIRT_HEIGHT     7
 #define VBE_DISPI_INDEX_X_OFFSET        8
 #define VBE_DISPI_INDEX_Y_OFFSET        9
+#define VBE_DISPI_INDEX_VIDEO_MEMORY_64K 10
 
 #define VBE_DISPI_DISABLED              0x00
 #define VBE_DISPI_ENABLED               0x01
@@ -58,5 +59,8 @@ void    *vbe_bga_get_framebuffer(void);
 int      vbe_bga_get_width(void);
 int      vbe_bga_get_height(void);
 int      vbe_bga_get_bpp(void);
+uint32_t vbe_bga_get_vram_bytes(void);
+uint32_t vbe_bga_get_supported_bpp_mask(void);
+bool     vbe_bga_is_wc_enabled(void);
 
 #endif

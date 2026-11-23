@@ -14,6 +14,7 @@
 #include <vga.h>
 #include <vga_gfx.h>
 #include <driver/vbe_bga.h>
+#include <driver/virtio_gpu.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -24,6 +25,7 @@
 #include <ioport.h>
 #include <kernel/driver.h>
 #include <kernel/input_ext.h>
+#include <kernel/irq.h>
 #include <kernel/smp.h>
 #include <kernel/dynmod.h>
 #include <arch/context.h>
@@ -39,12 +41,62 @@ static int last_exit_code = 0;
 static process_return_value_t last_return_val;
 static process_return_value_t *last_batch_return_vals = NULL;
 static int last_batch_return_vals_cap = 0;
-static process_t *current_process = NULL;
+
+typedef struct {
+    process_t *cur_proc;
+    process_thread_t *current_thread;
+    ipo_vaddr_t scheduler_esp;
+    bool in_process_context;
+} cpu_sched_t;
+
+static cpu_sched_t s_boot_cpu_sched = {0};
+static cpu_sched_t *s_cpu_sched = NULL;
+static uint32_t s_cpu_sched_cap = 0u;
+static spinlock_t s_sched_lock = {0};
+static spinlock_t s_proc_lock = {0};
+static spinlock_t s_demand_lock = {0};
+static spinlock_t s_binfmt_lock = {0};
+static spinlock_t s_mmap_lock = {0};
+static volatile uint32_t s_ap_active_workers = 0u;
+static int s_global_rr_cursor = 0;
+
+static inline cpu_sched_t *get_cpu_sched_for(uint32_t cpu_id) {
+    cpu_sched_t *arr = __atomic_load_n(&s_cpu_sched, __ATOMIC_ACQUIRE);
+    uint32_t cap = __atomic_load_n(&s_cpu_sched_cap, __ATOMIC_ACQUIRE);
+    if (arr && cpu_id < cap) {
+        return &arr[cpu_id];
+    }
+    return &s_boot_cpu_sched;
+}
+
+static inline cpu_sched_t *get_cpu_sched(void) {
+    return get_cpu_sched_for(smp_get_current_cpu_id());
+}
+
+static void process_ensure_cpu_sched(void) {
+    uint32_t needed = smp_get_cpu_count();
+    if (needed == 0u) needed = 1u;
+    if (s_cpu_sched && s_cpu_sched_cap >= needed) return;
+    cpu_sched_t *arr = (cpu_sched_t *)kmalloc((size_t)needed * sizeof(cpu_sched_t));
+    if (!arr) return;
+    memset(arr, 0, (size_t)needed * sizeof(cpu_sched_t));
+    arr[0] = s_boot_cpu_sched;
+    __atomic_store_n(&s_cpu_sched_cap, needed, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cpu_sched, arr, __ATOMIC_RELEASE);
+}
+
+static inline process_t *process_cur_slot(void) {
+    return get_cpu_sched()->cur_proc;
+}
 
 uintptr_t process_current_context_token(void) {
-    return current_process ? (uintptr_t)current_process : (uintptr_t)1u;
+    process_t *cur = process_get_current();
+    return cur ? (uintptr_t)cur : (uintptr_t)1u;
 }
 static process_t *process_list = NULL;
+
+static uint64_t get_process_heap_capacity(void);
+static ipo_vaddr_t get_user_heap_start(uint64_t total_ram);
 
 bool process_update_memory_mappings(process_t *proc, ipo_vaddr_t address,
                                     ipo_size_t length, bool allocated) {
@@ -59,6 +111,11 @@ bool process_update_memory_mappings(process_t *proc, ipo_vaddr_t address,
                                               length, allocated)) {
             return false;
         }
+    }
+
+    /* User heap ranges stay unmapped in sibling processes until they allocate them. */
+    if (!allocated && address >= (ipo_vaddr_t)KMALLOC_HEAP_START) {
+        return true;
     }
 
     for (process_t *other = process_list; other; other = other->next) {
@@ -83,6 +140,20 @@ bool process_update_memory_mappings(process_t *proc, ipo_vaddr_t address,
 
 static bool process_address_space_initialize(process_t *proc) {
     if (!proc || !proc->address_space) return false;
+
+    uint64_t total_ram = get_process_heap_capacity();
+    ipo_vaddr_t unalloc_start = get_user_heap_start(total_ram);
+    unalloc_start = (unalloc_start + 0x1FFFFFu) & ~(ipo_vaddr_t)0x1FFFFFu;
+    if (unalloc_start >= 0x09000000u && unalloc_start < (ipo_vaddr_t)0xC0000000u) {
+        if (!address_space_set_identity_range(
+                proc->address_space,
+                unalloc_start,
+                (ipo_size_t)((ipo_vaddr_t)0xC0000000u - unalloc_start),
+                false)) {
+            return false;
+        }
+    }
+
     for (process_t *other = process_list; other; other = other->next) {
         if (other == proc) continue;
         if (other->heap_chunks && other->heap_chunk_count > 0) {
@@ -90,22 +161,26 @@ static bool process_address_space_initialize(process_t *proc) {
                 if (other->heap_chunks[i].limit > other->heap_chunks[i].base) {
                     ipo_vaddr_t start = ipo_vaddr_align_down(other->heap_chunks[i].base, 4096u);
                     ipo_vaddr_t end = 0u;
-                    if (!ipo_vaddr_align_up_ok(other->heap_chunks[i].limit, 4096u, &end) ||
-                        (end > start &&
-                         !address_space_set_identity_range(
-                             proc->address_space, start,
-                             (ipo_size_t)(end - start), false)))
+                    if (!ipo_vaddr_align_up_ok(other->heap_chunks[i].limit, 4096u, &end))
+                        return false;
+                    if (end > start &&
+                        (start < unalloc_start || end > (ipo_vaddr_t)0xC0000000u) &&
+                        !address_space_set_identity_range(
+                            proc->address_space, start,
+                            (ipo_size_t)(end - start), false))
                         return false;
                 }
             }
         } else if (other->user_heap_limit > other->user_heap_base) {
             ipo_vaddr_t start = ipo_vaddr_align_down(other->user_heap_base, 4096u);
             ipo_vaddr_t end = 0u;
-            if (!ipo_vaddr_align_up_ok(other->user_heap_limit, 4096u, &end) ||
-                (end > start &&
-                 !address_space_set_identity_range(
-                     proc->address_space, start,
-                     (ipo_size_t)(end - start), false)))
+            if (!ipo_vaddr_align_up_ok(other->user_heap_limit, 4096u, &end))
+                return false;
+            if (end > start &&
+                (start < unalloc_start || end > (ipo_vaddr_t)0xC0000000u) &&
+                !address_space_set_identity_range(
+                    proc->address_space, start,
+                    (ipo_size_t)(end - start), false))
                 return false;
         }
         if (other->binary_base && other->binary_size &&
@@ -136,6 +211,18 @@ static bool process_address_space_initialize(process_t *proc) {
                         (ipo_vaddr_t)(uintptr_t)proc->binary_base,
                         proc->binary_size, false);
                 }
+            }
+        }
+        /* Hide any tail of a PROCESS_HEAP_START resident binary beyond proc->binary_size. */
+        for (process_t *other = process_list; other; other = other->next) {
+            if (other != proc &&
+                other->binary_base && other->binary_size &&
+                (ipo_vaddr_t)(uintptr_t)other->binary_base == PROCESS_HEAP_START &&
+                other->binary_size > proc->binary_size) {
+                address_space_set_identity_range(
+                    proc->address_space,
+                    (ipo_vaddr_t)PROCESS_HEAP_START + (ipo_vaddr_t)proc->binary_size,
+                    other->binary_size - proc->binary_size, false);
             }
         }
         if (!address_space_range_mapped(
@@ -317,11 +404,10 @@ void process_return_val_copy(process_return_value_t *dst, const process_return_v
     }
 }
 
-/* Cooperative multitasking scheduler state */
+/* Cooperative and preemptive SMP scheduler state */
 static process_t **batch_procs = NULL;
 static int batch_proc_count = 0;
 static int batch_current_idx = 0;
-static ipo_vaddr_t scheduler_esp = 0;
 static bool batch_active = false;
 static bool batch_separate_windows = false;
 static bool batch_shared_console_view = false;
@@ -331,9 +417,10 @@ static process_t *batch_displayed_fg = NULL;
 static process_t *currently_mapped_app = NULL;
 
 static void process_sync_shared_context(void) {
+    if (smp_get_current_cpu_id() != 0u) return;
     process_shared_ctx_t *ctx = process_get_shared_context();
     ctx->magic = PROCESS_SHARED_MAGIC;
-    ctx->current_process = current_process;
+    ctx->current_process = get_cpu_sched_for(0u)->cur_proc;
     ctx->batch_foreground_proc = batch_foreground_proc;
     ctx->batch_displayed_fg = batch_displayed_fg;
     ctx->batch_active = batch_active;
@@ -352,44 +439,59 @@ static void process_switch_context(ipo_vaddr_t *old_esp, ipo_vaddr_t new_esp) {
     arch_context_switch_raw(old_esp, new_esp);
 }
 
-static bool in_process_context = false;
-
 bool process_in_process_context(void) {
-    return in_process_context;
+    return get_cpu_sched()->in_process_context;
+}
+
+process_thread_t *process_get_current_thread(void) {
+    cpu_sched_t *cs = get_cpu_sched();
+    if (cs->current_thread) return cs->current_thread;
+    return cs->cur_proc ? cs->cur_proc->current_thread : NULL;
 }
 
 void process_yield_kernel(void) {
-    if (current_process && current_process->demand_loading) {
-        process_demand_load_step(current_process);
+    cpu_sched_t *cs = get_cpu_sched();
+    process_t *cur = cs->cur_proc;
+    if (cur && cur->demand_loading) {
+        process_demand_load_step(cur);
     }
 
-    if (!batch_active || !in_process_context || !current_process) {
+    ipo_reg_t yflags = irq_save();
+    if (!cs->in_process_context || cs->scheduler_esp == 0u || !cur) {
+        irq_restore(yflags);
         return;
     }
 
-    if (!current_process->is_running) {
-        ipc_process_terminated(current_process->pid);
+    if (!cur->is_running) {
+        ipc_process_terminated(cur->pid);
     }
 
     process_t *fg = process_get_foreground();
-    if (current_process != fg && !wm_session_active()) {
+    if (smp_get_current_cpu_id() == 0u && cur != fg && !wm_session_active()) {
+        irq_restore(yflags);
         io_wait();
+        yflags = irq_save();
+        if (!cs->in_process_context || cs->scheduler_esp == 0u || !cur) {
+            irq_restore(yflags);
+            return;
+        }
     }
 
-    in_process_context = false;
-    if (current_process->current_thread) {
-        process_switch_context(&current_process->current_thread->context_sp,
-                               scheduler_esp);
+    cs->in_process_context = false;
+    process_thread_t *th = cs->current_thread ? cs->current_thread : cur->current_thread;
+    if (th) {
+        process_switch_context(&th->context_sp, cs->scheduler_esp);
     } else {
-        process_switch_context(&current_process->stack_ptr, scheduler_esp);
+        process_switch_context(&cur->stack_ptr, cs->scheduler_esp);
     }
-    in_process_context = true;
+    cs->in_process_context = true;
+    irq_restore(yflags);
 }
 
 void process_ipc_set_waiting(process_t *proc, uint32_t endpoint_id, uint8_t wait_kind) {
     if (!proc || !batch_active || !proc->is_running) return;
-    if (proc->current_thread && in_process_context) {
-        process_thread_t *thread = proc->current_thread;
+    process_thread_t *thread = process_get_current_thread();
+    if (thread && process_in_process_context()) {
         thread->ipc_wait_endpoint = endpoint_id;
         thread->ipc_wait_kind = wait_kind;
         thread->ipc_wait_cancelled = false;
@@ -456,7 +558,7 @@ void process_ipc_cancel_batch_waiters(void) {
 }
 
 bool process_ipc_consume_wait_cancelled(void) {
-    process_t *proc = current_process;
+    process_t *proc = process_cur_slot();
     if (!proc) return false;
     if (proc->current_thread && proc->current_thread->ipc_wait_cancelled) {
         proc->current_thread->ipc_wait_cancelled = false;
@@ -564,7 +666,8 @@ int process_workspace_get_proc_count(int wid) {
         }
         return cnt;
     }
-    if (current_process && current_process->window_id == wid && current_process->is_running) {
+    process_t *curp = process_cur_slot();
+    if (curp && curp->window_id == wid && curp->is_running) {
         return 1;
     }
     return 0;
@@ -606,7 +709,7 @@ process_t *process_get_foreground(void) {
     process_shared_ctx_t *ctx = process_get_shared_context();
     if (ctx && ctx->magic == PROCESS_SHARED_MAGIC) {
         if (!ctx->batch_active) {
-            return ctx->current_process ? ctx->current_process : current_process;
+            return ctx->current_process ? ctx->current_process : process_cur_slot();
         }
         if (ctx->batch_foreground_proc && process_is_active_or_has_windows(ctx->batch_foreground_proc)) {
             if (!ctx->batch_foreground_proc->is_running && !ctx->batch_foreground_proc->is_wm_app) {
@@ -621,7 +724,7 @@ process_t *process_get_foreground(void) {
         }
     }
     if (!batch_active) {
-        return current_process;
+        return process_cur_slot();
     }
     if (batch_foreground_proc && process_is_active_or_has_windows(batch_foreground_proc)) {
         if (!batch_foreground_proc->is_running && !batch_foreground_proc->is_wm_app) {
@@ -764,16 +867,7 @@ static void process_switch_workspace_screen(process_t *old_fg, process_t *new_fg
             wm_compositor_tick();
         } else if (raw_gfx_view) {
             vga_set_mode_13h_hardware();
-            if (new_fg->gfx_palette_backup) {
-                for (int i = 0; i < 256; i++) {
-                    outb(0x3C8, (uint8_t)i);
-                    outb(0x3C9, new_fg->gfx_palette_backup[i * 3 + 0]);
-                    outb(0x3C9, new_fg->gfx_palette_backup[i * 3 + 1]);
-                    outb(0x3C9, new_fg->gfx_palette_backup[i * 3 + 2]);
-                }
-            } else {
-                vga_gfx_init_default_palette();
-            }
+            vga_gfx_restore_palette(new_fg->gfx_palette_backup);
             mouse_set_bounds_from_display();
             if (new_fg->gfx_vram_backup &&
                 new_fg->gfx_vram_backup_w > 0 &&
@@ -1159,23 +1253,20 @@ void process_append_text_output(process_t *proc, const char *str, uint32_t len) 
     if (!proc || !str || len == 0u) {
         return;
     }
-    const uint32_t max_buf_cap = 65536u;
-    if (proc->text_output_len >= max_buf_cap - 1u) {
+    if (len > UINT32_MAX - 1u - proc->text_output_len) {
         return;
     }
-    uint32_t avail = (max_buf_cap - 1u) - proc->text_output_len;
-    if (len > avail) {
-        len = avail;
-    }
-    if (proc->text_output_len + len + 1u > proc->text_output_cap) {
+    uint32_t needed = proc->text_output_len + len + 1u;
+    if (needed > proc->text_output_cap) {
         uint32_t ncap = proc->text_output_cap ? proc->text_output_cap : 256u;
-        while (ncap < proc->text_output_len + len + 1u && ncap < max_buf_cap) {
-            ncap = (ncap <= max_buf_cap / 2u) ? (ncap * 2u) : max_buf_cap;
+        while (ncap < needed) {
+            if (ncap > UINT32_MAX / 2u) {
+                ncap = needed;
+                break;
+            }
+            ncap *= 2u;
         }
-        if (ncap > max_buf_cap) {
-            ncap = max_buf_cap;
-        }
-        char *nb = (char *)krealloc(proc->text_output_buf, ncap);
+        char *nb = (char *)krealloc(proc->text_output_buf, (size_t)ncap);
         if (!nb) {
             return;
         }
@@ -1190,7 +1281,7 @@ void process_append_text_output(process_t *proc, const char *str, uint32_t len) 
 }
 
 bool process_is_foreground(void) {
-    if (!batch_active || !in_process_context) {
+    if (!batch_active || !process_in_process_context()) {
         return true;
     }
     process_t *cur = process_get_current();
@@ -1213,8 +1304,9 @@ bool process_is_foreground(void) {
 }
 
 void process_yield(void) {
-    if (current_process && current_process->demand_loading) {
-        process_demand_load_step(current_process);
+    process_t *curp = process_cur_slot();
+    if (curp && curp->demand_loading) {
+        process_demand_load_step(curp);
     }
     process_yield_kernel();
 }
@@ -1335,8 +1427,10 @@ static bool is_valid_string_pointer(const void *ptr, uint32_t *out_len) {
     }
 
     uint32_t len = 0;
-    const uint32_t MAX_STR_LEN = 4096;
-    while (len < MAX_STR_LEN) {
+    for (;;) {
+        if (addr > UINT32_MAX - len) {
+            return false;
+        }
         /* Re-check RAM validity on each 4 KiB page crossing */
         if (len > 0 && ((addr + len) & 0xFFF) == 0) {
             if (!memory_map_is_valid_ram(addr + len, 1)) {
@@ -1350,6 +1444,9 @@ static bool is_valid_string_pointer(const void *ptr, uint32_t *out_len) {
         }
 
         if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t' || c >= 0x80) {
+            if (len == UINT32_MAX) {
+                return false;
+            }
             len++;
             continue;
         }
@@ -1357,7 +1454,7 @@ static bool is_valid_string_pointer(const void *ptr, uint32_t *out_len) {
         return false;
     }
 
-    if (len > 0 && len < MAX_STR_LEN && s[len] == '\0') {
+    if (len > 0 && s[len] == '\0') {
         if (out_len) *out_len = len;
         return true;
     }
@@ -2326,7 +2423,7 @@ static void format_struct_fields_universal(process_return_value_t *ret_val, cons
 }
 
 static void process_trampoline(void) {
-    process_t *proc = current_process;
+    process_t *proc = process_cur_slot();
     char **argv = (char**)proc->argv_kernel;
 
     serial_printf("[process] pid=%u start trampoline\n", proc->pid);
@@ -2340,6 +2437,12 @@ static void process_trampoline(void) {
     ipo_reg_t ret_edx = 0;
 
     if (proc->entry_point != 0) {
+        process_thread_t *cur_th = process_get_current_thread();
+        trap_set_user_tls_base(cur_th ? cur_th->tls_base : 0u);
+        {
+            uint16_t tls_sel = 0x40u;
+            __asm__ volatile("movw %0, %%fs" : : "r"(tls_sel));
+        }
         ipo_vaddr_t saved_sp = arch_stack_get_sp();
         serial_printf("[process] pid=%u calling entry=0x%llx sp=0x%llx is_struct=%d\n",
                       proc->pid, (unsigned long long)proc->entry_point,
@@ -2608,7 +2711,6 @@ static void process_trampoline(void) {
     }
 
     process_thread_main_exit(proc);
-    proc->is_running = 0;
     if (!process_get_separate_windows() ||
         (proc->is_wm_app && !wm_has_windows_for_pid(proc->pid)) ||
         (proc->wants_graphics && !proc->is_wm_app)) {
@@ -2625,6 +2727,7 @@ static void process_trampoline(void) {
                   proc->pid, (int)proc->return_val.type, proc->exit_code,
                   proc->return_val.str_val ? proc->return_val.str_val : "");
 
+    __atomic_store_n(&proc->is_running, 0, __ATOMIC_RELEASE);
     process_yield();
 
     while (1) {
@@ -2668,6 +2771,7 @@ static uint64_t get_process_heap_capacity(void) {
 
 static uint64_t get_active_process_memory_used(void) {
     uint64_t used = 0;
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     for (int i = 0; i < block_count; i++) {
         if (allocated_blocks[i].pid != 0) {
             used += allocated_blocks[i].size;
@@ -2684,8 +2788,14 @@ static uint64_t get_active_process_memory_used(void) {
         } else if (curr->user_heap_base > 0 && curr->user_heap_limit > curr->user_heap_base) {
             used += (uint64_t)(curr->user_heap_limit - curr->user_heap_base);
         }
+        if (curr->mmap_regions && curr->mmap_count > 0u) {
+            for (uint32_t i = 0u; i < curr->mmap_count; i++) {
+                used += (uint64_t)curr->mmap_regions[i].length;
+            }
+        }
         curr = curr->next;
     }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
     return used;
 }
 
@@ -2752,18 +2862,120 @@ bool process_heap_ensure_capacity(process_t *proc, uint32_t min_chunks) {
 static ipo_vaddr_t get_user_heap_start(uint64_t total_ram) {
     ipo_vaddr_t heap_start = (ipo_vaddr_t)USER_HEAP_START;
     if (total_ram > 0 && total_ram <= heap_start) {
-        /* On low-RAM systems (<= 256 MiB), start user heap at 144 MiB (0x09000000),
-         * reserving 128..144 MiB (0x08000000..0x09000000) for kernel page tables. */
+        /* On low-RAM systems (<= 256 MiB), reserve 128..144 MiB for kernel
+         * page tables / frame pool before user identity heaps begin. */
         heap_start = (ipo_vaddr_t)0x09000000u;
     }
-    const memory_region_t *reg0 = memory_map_get_region(0);
-    if (reg0 && reg0->is_usable && reg0->used > 0) {
-        ipo_vaddr_t min_start = (ipo_vaddr_t)((reg0->base + reg0->used + 0x00FFFFFFu) & ~0x003FFFFFu);
-        if (min_start > heap_start) {
-            heap_start = min_start;
+    uint32_t rc = memory_map_get_region_count();
+    for (uint32_t i = 0u; i < rc; i++) {
+        const memory_region_t *reg = memory_map_get_region(i);
+        if (reg && reg->is_usable && reg->used > 0u && reg->base < (ipo_paddr_t)0x40000000ULL) {
+            ipo_vaddr_t reg_used_end = (ipo_vaddr_t)(reg->base + reg->used);
+            ipo_vaddr_t min_start = (ipo_vaddr_t)((reg_used_end + 0x00FFFFFFu) & ~0x003FFFFFu);
+            if (min_start > heap_start && min_start < (ipo_vaddr_t)0x70000000u) {
+                heap_start = min_start;
+            }
         }
     }
     return heap_start;
+}
+
+static void process_push_clamped_interval(mem_interval_t **arr, int *count, int *cap,
+                                          uint64_t s, uint64_t e,
+                                          ipo_vaddr_t win_start, ipo_vaddr_t win_end) {
+    if (e <= s) return;
+    if (e <= (uint64_t)win_start || s >= (uint64_t)win_end) return;
+    ipo_vaddr_t cs = (s < (uint64_t)win_start) ? win_start : (ipo_vaddr_t)s;
+    ipo_vaddr_t ce = (e > (uint64_t)win_end) ? win_end : (ipo_vaddr_t)e;
+    if (ce > cs) mem_interval_push(arr, count, cap, cs, ce);
+}
+
+static void process_collect_occupied_intervals(process_t *skip_proc,
+                                               process_t *self_proc,
+                                               bool skip_empty_active,
+                                               uint32_t empty_active_idx,
+                                               ipo_vaddr_t win_start,
+                                               ipo_vaddr_t win_end,
+                                               mem_interval_t **out_arr,
+                                               int *out_count) {
+    int count = 0;
+    int cap = 0;
+    mem_interval_t *arr = NULL;
+
+    uint32_t rc = memory_map_get_region_count();
+    for (uint32_t i = 0u; i < rc; i++) {
+        const memory_region_t *reg = memory_map_get_region(i);
+        if (!reg) continue;
+        if (reg->is_usable && reg->used > 0u) {
+            process_push_clamped_interval(&arr, &count, &cap,
+                                          reg->base, reg->base + reg->used,
+                                          win_start, win_end);
+        } else if (!reg->is_usable && reg->size > 0u) {
+            process_push_clamped_interval(&arr, &count, &cap,
+                                          reg->base, reg->base + reg->size,
+                                          win_start, win_end);
+        }
+    }
+    uint32_t e820_cnt = memory_map_get_raw_e820_count();
+    for (uint32_t i = 0u; i < e820_cnt; i++) {
+        const e820_entry_t *e = memory_map_get_raw_e820_entry(i);
+        if (!e || e->length == 0u || e->type == E820_TYPE_USABLE) continue;
+        process_push_clamped_interval(&arr, &count, &cap,
+                                      e->base, e->base + e->length,
+                                      win_start, win_end);
+    }
+
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
+    for (process_t *curr = process_list; curr; curr = curr->next) {
+        if (curr == skip_proc) continue;
+        if (curr->binary_base && curr->binary_size) {
+            ipo_vaddr_t b_start = (ipo_vaddr_t)(uintptr_t)curr->binary_base;
+            ipo_vaddr_t b_end = 0u;
+            if (ipo_vaddr_add_ok(b_start, curr->binary_size, &b_end) &&
+                ipo_vaddr_align_up_ok(b_end, 4096u, &b_end)) {
+                process_push_clamped_interval(&arr, &count, &cap, b_start, b_end, win_start, win_end);
+            }
+        }
+        if (curr->heap_chunks && curr->heap_chunk_count > 0) {
+            for (uint32_t i = 0; i < curr->heap_chunk_count; i++) {
+                if (curr == self_proc && skip_empty_active && i == empty_active_idx) continue;
+                ipo_vaddr_t b = curr->heap_chunks[i].base;
+                ipo_vaddr_t lim = curr->heap_chunks[i].limit > b ? curr->heap_chunks[i].limit : (b + 4096u);
+                if (b > 0u) process_push_clamped_interval(&arr, &count, &cap, b, lim, win_start, win_end);
+            }
+        } else if (curr->user_heap_base > 0 && !(curr == self_proc && skip_empty_active)) {
+            ipo_vaddr_t b = curr->user_heap_base;
+            ipo_vaddr_t lim = curr->user_heap_limit > b ? curr->user_heap_limit : (b + 4096u);
+            process_push_clamped_interval(&arr, &count, &cap, b, lim, win_start, win_end);
+        }
+        if (curr->mmap_regions && curr->mmap_count > 0u) {
+            for (uint32_t i = 0u; i < curr->mmap_count; i++) {
+                process_push_clamped_interval(&arr, &count, &cap,
+                                              curr->mmap_regions[i].base,
+                                              curr->mmap_regions[i].base + curr->mmap_regions[i].length,
+                                              win_start, win_end);
+            }
+        }
+        for (process_thread_t *th = curr->threads; th; th = th->next) {
+            if (th->stack_virtual_top > th->stack_virtual_bottom) {
+                ipo_vaddr_t sb = (th->stack_virtual_bottom >= 4096u) ? (th->stack_virtual_bottom - 4096u) : 0u;
+                process_push_clamped_interval(&arr, &count, &cap, sb, th->stack_virtual_top, win_start, win_end);
+            }
+        }
+    }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
+
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (arr[j].start < arr[i].start) {
+                mem_interval_t tmp = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
+            }
+        }
+    }
+    *out_arr = arr;
+    *out_count = count;
 }
 
 bool process_heap_init(process_t *proc) {
@@ -2787,48 +2999,8 @@ bool process_heap_init(process_t *proc) {
 
     mem_interval_t *active = NULL;
     int count = 0;
-    int cap = 0;
-
-    process_t *curr = process_list;
-    while (curr) {
-        if (curr != proc) {
-            if (curr->binary_base && curr->binary_size) {
-                uint32_t b_start = (uint32_t)(uintptr_t)curr->binary_base;
-                uint32_t b_end = (b_start + curr->binary_size + 0xFFFu) & ~0xFFFu;
-                if (b_end > heap_start && b_start < heap_end) {
-                    uint32_t s = b_start < heap_start ? heap_start : b_start;
-                    uint32_t e = b_end > heap_end ? heap_end : b_end;
-                    mem_interval_push(&active, &count, &cap, s, e);
-                }
-            }
-            if (curr->heap_chunks && curr->heap_chunk_count > 0) {
-                for (uint32_t i = 0; i < curr->heap_chunk_count; i++) {
-                    uint32_t b = curr->heap_chunks[i].base;
-                    uint32_t lim = curr->heap_chunks[i].limit > curr->heap_chunks[i].base ?
-                                   curr->heap_chunks[i].limit : curr->heap_chunks[i].base;
-                    if (b > 0) {
-                        mem_interval_push(&active, &count, &cap, b, lim);
-                    }
-                }
-            } else if (curr->user_heap_base > 0) {
-                uint32_t b = curr->user_heap_base;
-                uint32_t lim = curr->user_heap_limit > curr->user_heap_base ?
-                               curr->user_heap_limit : curr->user_heap_base;
-                mem_interval_push(&active, &count, &cap, b, lim);
-            }
-        }
-        curr = curr->next;
-    }
-
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
-            if (active[j].start < active[i].start) {
-                mem_interval_t tmp = active[i];
-                active[i] = active[j];
-                active[j] = tmp;
-            }
-        }
-    }
+    process_collect_occupied_intervals(proc, NULL, false, 0u,
+                                       heap_start, heap_end, &active, &count);
 
     if (count == 0) {
         if (active) kfree(active);
@@ -2919,6 +3091,349 @@ bool process_heap_init(process_t *proc) {
     return true;
 }
 
+void process_mmap_cleanup(process_t *proc) {
+    if (!proc) return;
+    ipo_reg_t mflags = spin_lock_irqsave(&s_mmap_lock);
+    process_mmap_region_t *regs = proc->mmap_regions;
+    uint32_t count = proc->mmap_count;
+    proc->mmap_regions = NULL;
+    proc->mmap_count = 0u;
+    proc->mmap_cap = 0u;
+    spin_unlock_irqrestore(&s_mmap_lock, mflags);
+
+    if (regs) {
+        if (proc->address_space) {
+            for (uint32_t i = 0u; i < count; i++) {
+                ipo_vaddr_t start = regs[i].base;
+                ipo_vaddr_t end = start + (ipo_vaddr_t)regs[i].length;
+                for (ipo_vaddr_t p = start; p < end; p += 4096u) {
+                    ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
+                    if (phys) {
+                        address_space_unmap(proc->address_space, p);
+                        memory_page_free((void *)(uintptr_t)phys);
+                    }
+                }
+            }
+        }
+        kfree(regs);
+    }
+}
+
+static bool process_mmap_ensure_cap_locked(process_t *proc, uint32_t need) {
+    if (proc->mmap_regions && proc->mmap_cap >= need) return true;
+    uint32_t ncap = (proc->mmap_cap == 0u) ? 8u : proc->mmap_cap;
+    while (ncap < need) {
+        if (ncap > UINT32_MAX / 2u) { ncap = need; break; }
+        ncap *= 2u;
+    }
+    process_mmap_region_t *grown = (process_mmap_region_t *)krealloc(
+        proc->mmap_regions, (size_t)ncap * sizeof(process_mmap_region_t));
+    if (!grown) return false;
+    proc->mmap_regions = grown;
+    proc->mmap_cap = ncap;
+    return true;
+}
+
+static bool process_range_free_for_mmap(process_t *proc, ipo_vaddr_t start, ipo_size_t aligned_len) {
+    ipo_vaddr_t end = 0u;
+    if (!ipo_vaddr_add_ok(start, aligned_len, &end)) return false;
+    if (start < 0x100000u || end > (ipo_vaddr_t)0xBF000000u) return false;
+    if (proc->binary_base && proc->binary_size) {
+        ipo_vaddr_t b0 = (ipo_vaddr_t)PROCESS_HEAP_START;
+        ipo_vaddr_t b1 = (b0 + (ipo_vaddr_t)proc->binary_size + 4095u) & ~(ipo_vaddr_t)4095u;
+        if (start < b1 && end > b0) return false;
+    }
+    if (proc->heap_chunks) {
+        for (uint32_t i = 0u; i < proc->heap_chunk_count; i++) {
+            ipo_vaddr_t h0 = proc->heap_chunks[i].base;
+            ipo_vaddr_t h1 = proc->heap_chunks[i].limit > h0 ? proc->heap_chunks[i].limit : (h0 + 4096u);
+            if (start < h1 && end > h0) return false;
+        }
+    }
+    for (process_thread_t *th = proc->threads; th; th = th->next) {
+        if (th->stack_virtual_top > th->stack_virtual_bottom) {
+            ipo_vaddr_t s0 = th->stack_virtual_top > 0x00100000u ? (th->stack_virtual_top - 0x00100000u) : 0u;
+            if (th->stack_virtual_bottom >= 4096u && th->stack_virtual_bottom - 4096u < s0) {
+                s0 = th->stack_virtual_bottom - 4096u;
+            }
+            if (start < th->stack_virtual_top && end > s0) return false;
+        }
+    }
+    if (proc->mmap_regions) {
+        for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+            ipo_vaddr_t m0 = proc->mmap_regions[i].base;
+            ipo_vaddr_t m1 = m0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+            if (start < m1 && end > m0) return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t process_mmap_pte_flags(uint32_t prot) {
+    uint32_t pte = ADDRESS_SPACE_PAGE_PRESENT | ADDRESS_SPACE_PAGE_USER;
+    if (prot & IPO_PROT_WRITE) pte |= ADDRESS_SPACE_PAGE_WRITABLE;
+    return pte;
+}
+
+ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint32_t prot, uint32_t flags) {
+    if (!proc || !proc->address_space || len == 0u) return (ipo_vaddr_t)-1;
+    ipo_size_t aligned_len = 0u;
+    if (len > SIZE_MAX - 4095u) return (ipo_vaddr_t)-1;
+    aligned_len = (len + 4095u) & ~(ipo_size_t)4095u;
+    if (aligned_len == 0u) return (ipo_vaddr_t)-1;
+
+    if ((flags & IPO_MAP_FIXED) != 0u) {
+        if ((hint & 4095u) != 0u) return (ipo_vaddr_t)-1;
+        if (process_munmap(proc, hint, aligned_len) < 0) {
+            /* If not inside an existing mmap, ensure free below */
+        }
+    }
+
+    ipo_reg_t mflags = spin_lock_irqsave(&s_mmap_lock);
+    ipo_vaddr_t chosen = 0u;
+    if ((flags & IPO_MAP_FIXED) != 0u) {
+        if (process_range_free_for_mmap(proc, hint, aligned_len)) chosen = hint;
+    } else {
+        if (hint >= 0x40000000u && (hint & 4095u) == 0u &&
+            process_range_free_for_mmap(proc, hint, aligned_len)) {
+            chosen = hint;
+        }
+        if (chosen == 0u) {
+            ipo_vaddr_t cur = 0x40000000u;
+            while (cur < (ipo_vaddr_t)0xBF000000u) {
+                ipo_vaddr_t end = 0u;
+                if (!ipo_vaddr_add_ok(cur, aligned_len, &end) || end > (ipo_vaddr_t)0xBF000000u) break;
+                if (process_range_free_for_mmap(proc, cur, aligned_len)) {
+                    chosen = cur;
+                    break;
+                }
+                ipo_vaddr_t jump = cur + 4096u;
+                for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+                    ipo_vaddr_t m0 = proc->mmap_regions[i].base;
+                    ipo_vaddr_t m1 = m0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+                    if (cur < m1 && end > m0 && m1 > jump) jump = m1;
+                }
+                if (proc->heap_chunks) {
+                    for (uint32_t i = 0u; i < proc->heap_chunk_count; i++) {
+                        ipo_vaddr_t h0 = proc->heap_chunks[i].base;
+                        ipo_vaddr_t h1 = proc->heap_chunks[i].limit > h0 ? proc->heap_chunks[i].limit : (h0 + 4096u);
+                        if (cur < h1 && end > h0 && h1 > jump) jump = h1;
+                    }
+                }
+                cur = (jump + 4095u) & ~(ipo_vaddr_t)4095u;
+            }
+        }
+    }
+
+    if (chosen == 0u || !process_mmap_ensure_cap_locked(proc, proc->mmap_count + 1u)) {
+        spin_unlock_irqrestore(&s_mmap_lock, mflags);
+        return (ipo_vaddr_t)-1;
+    }
+
+    uint32_t slot_idx = proc->mmap_count++;
+    proc->mmap_regions[slot_idx].base = chosen;
+    proc->mmap_regions[slot_idx].length = aligned_len;
+    proc->mmap_regions[slot_idx].prot = prot;
+    spin_unlock_irqrestore(&s_mmap_lock, mflags);
+
+    if (prot != IPO_PROT_NONE) {
+        uint32_t pte_flags = process_mmap_pte_flags(prot);
+        for (ipo_size_t off = 0u; off < aligned_len; off += 4096u) {
+            void *frame = memory_page_alloc();
+            if (frame) {
+                memset(frame, 0, 4096u);
+            }
+            if (!frame ||
+                !address_space_map(proc->address_space, chosen + (ipo_vaddr_t)off,
+                                   (ipo_paddr_t)(uintptr_t)frame, pte_flags)) {
+                if (frame) memory_page_free(frame);
+                for (ipo_size_t r = 0u; r < off; r += 4096u) {
+                    ipo_paddr_t p = address_space_get_physical(proc->address_space, chosen + (ipo_vaddr_t)r);
+                    address_space_unmap(proc->address_space, chosen + (ipo_vaddr_t)r);
+                    if (p) memory_page_free((void *)(uintptr_t)p);
+                }
+                mflags = spin_lock_irqsave(&s_mmap_lock);
+                for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+                    if (proc->mmap_regions[i].base == chosen) {
+                        proc->mmap_regions[i] = proc->mmap_regions[--proc->mmap_count];
+                        break;
+                    }
+                }
+                spin_unlock_irqrestore(&s_mmap_lock, mflags);
+                return (ipo_vaddr_t)-1;
+            }
+        }
+    }
+    return chosen;
+}
+
+int process_munmap(process_t *proc, ipo_vaddr_t addr, ipo_size_t len) {
+    if (!proc || !proc->address_space || (addr & 4095u) != 0u || len == 0u) return -1;
+    if (len > SIZE_MAX - 4095u) return -1;
+    ipo_size_t aligned_len = (len + 4095u) & ~(ipo_size_t)4095u;
+    ipo_vaddr_t un_end = 0u;
+    if (!ipo_vaddr_add_ok(addr, aligned_len, &un_end)) return -1;
+
+    ipo_reg_t mflags = spin_lock_irqsave(&s_mmap_lock);
+    bool changed = false;
+    for (uint32_t i = 0u; i < proc->mmap_count; ) {
+        ipo_vaddr_t r0 = proc->mmap_regions[i].base;
+        ipo_vaddr_t r1 = r0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+        uint32_t rprot = proc->mmap_regions[i].prot;
+        if (un_end <= r0 || addr >= r1) {
+            i++;
+            continue;
+        }
+        changed = true;
+        if (addr <= r0 && un_end >= r1) {
+            proc->mmap_regions[i] = proc->mmap_regions[--proc->mmap_count];
+            continue;
+        } else if (addr > r0 && un_end < r1) {
+            if (!process_mmap_ensure_cap_locked(proc, proc->mmap_count + 1u)) {
+                spin_unlock_irqrestore(&s_mmap_lock, mflags);
+                return -1;
+            }
+            proc->mmap_regions[i].length = (ipo_size_t)(addr - r0);
+            uint32_t ns = proc->mmap_count++;
+            proc->mmap_regions[ns].base = un_end;
+            proc->mmap_regions[ns].length = (ipo_size_t)(r1 - un_end);
+            proc->mmap_regions[ns].prot = rprot;
+            i++;
+        } else if (addr <= r0) {
+            proc->mmap_regions[i].base = un_end;
+            proc->mmap_regions[i].length = (ipo_size_t)(r1 - un_end);
+            i++;
+        } else {
+            proc->mmap_regions[i].length = (ipo_size_t)(addr - r0);
+            i++;
+        }
+    }
+    spin_unlock_irqrestore(&s_mmap_lock, mflags);
+
+    if (changed) {
+        for (ipo_vaddr_t p = addr; p < un_end; p += 4096u) {
+            ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
+            if (phys) {
+                address_space_unmap(proc->address_space, p);
+                memory_page_free((void *)(uintptr_t)phys);
+            }
+        }
+    }
+    return 0;
+}
+
+static bool process_page_owned_by_proc_locked(const process_t *proc, ipo_vaddr_t page) {
+    if (proc->binary_base && proc->binary_size) {
+        ipo_vaddr_t b0 = (ipo_vaddr_t)PROCESS_HEAP_START;
+        ipo_vaddr_t b1 = (b0 + (ipo_vaddr_t)proc->binary_size + 4095u) & ~(ipo_vaddr_t)4095u;
+        if (page >= b0 && page < b1) return true;
+    }
+    if (proc->heap_chunks && proc->heap_chunk_count > 0u) {
+        for (uint32_t i = 0u; i < proc->heap_chunk_count; i++) {
+            ipo_vaddr_t h0 = proc->heap_chunks[i].base & ~(ipo_vaddr_t)4095u;
+            ipo_vaddr_t h1 = (proc->heap_chunks[i].limit + 4095u) & ~(ipo_vaddr_t)4095u;
+            if (page >= h0 && page < h1) return true;
+        }
+    } else if (proc->user_heap_base && proc->user_heap_limit > proc->user_heap_base) {
+        ipo_vaddr_t h0 = proc->user_heap_base & ~(ipo_vaddr_t)4095u;
+        ipo_vaddr_t h1 = (proc->user_heap_limit + 4095u) & ~(ipo_vaddr_t)4095u;
+        if (page >= h0 && page < h1) return true;
+    }
+    if (proc->mmap_regions) {
+        for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+            ipo_vaddr_t m0 = proc->mmap_regions[i].base;
+            ipo_vaddr_t m1 = m0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+            if (page >= m0 && page < m1) return true;
+        }
+    }
+    return false;
+}
+
+int process_mprotect(process_t *proc, ipo_vaddr_t addr, ipo_size_t len, uint32_t prot) {
+    if (!proc || !proc->address_space || (addr & 4095u) != 0u || len == 0u) return -1;
+    if (len > SIZE_MAX - 4095u) return -1;
+    ipo_size_t aligned_len = (len + 4095u) & ~(ipo_size_t)4095u;
+    ipo_vaddr_t end = 0u;
+    if (!ipo_vaddr_add_ok(addr, aligned_len, &end)) return -1;
+    if (addr < 0x100000u || end > (ipo_vaddr_t)0xC0000000u) return -1;
+
+    ipo_reg_t mflags = spin_lock_irqsave(&s_mmap_lock);
+    for (ipo_vaddr_t p = addr; p < end; p += 4096u) {
+        if (!process_page_owned_by_proc_locked(proc, p)) {
+            spin_unlock_irqrestore(&s_mmap_lock, mflags);
+            return -1;
+        }
+    }
+
+    uint32_t extra = 0u;
+    for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+        ipo_vaddr_t r0 = proc->mmap_regions[i].base;
+        ipo_vaddr_t r1 = r0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+        if (end <= r0 || addr >= r1) continue;
+        if (addr > r0 && end < r1) extra += 2u;
+        else if (addr > r0 || end < r1) extra += 1u;
+    }
+    if (extra > 0u && !process_mmap_ensure_cap_locked(proc, proc->mmap_count + extra)) {
+        spin_unlock_irqrestore(&s_mmap_lock, mflags);
+        return -1;
+    }
+
+    uint32_t orig_count = proc->mmap_count;
+    for (uint32_t i = 0u; i < orig_count; i++) {
+        ipo_vaddr_t r0 = proc->mmap_regions[i].base;
+        ipo_vaddr_t r1 = r0 + (ipo_vaddr_t)proc->mmap_regions[i].length;
+        uint32_t rprot = proc->mmap_regions[i].prot;
+        if (end <= r0 || addr >= r1) continue;
+        if (addr <= r0 && end >= r1) {
+            proc->mmap_regions[i].prot = prot;
+        } else if (addr > r0 && end < r1) {
+            proc->mmap_regions[i].length = (ipo_size_t)(addr - r0);
+            uint32_t mid = proc->mmap_count++;
+            proc->mmap_regions[mid].base = addr;
+            proc->mmap_regions[mid].length = (ipo_size_t)(end - addr);
+            proc->mmap_regions[mid].prot = prot;
+            uint32_t right = proc->mmap_count++;
+            proc->mmap_regions[right].base = end;
+            proc->mmap_regions[right].length = (ipo_size_t)(r1 - end);
+            proc->mmap_regions[right].prot = rprot;
+        } else if (addr <= r0) {
+            proc->mmap_regions[i].base = end;
+            proc->mmap_regions[i].length = (ipo_size_t)(r1 - end);
+            uint32_t left = proc->mmap_count++;
+            proc->mmap_regions[left].base = r0;
+            proc->mmap_regions[left].length = (ipo_size_t)(end - r0);
+            proc->mmap_regions[left].prot = prot;
+        } else {
+            proc->mmap_regions[i].length = (ipo_size_t)(addr - r0);
+            uint32_t right = proc->mmap_count++;
+            proc->mmap_regions[right].base = addr;
+            proc->mmap_regions[right].length = (ipo_size_t)(r1 - addr);
+            proc->mmap_regions[right].prot = prot;
+        }
+    }
+    spin_unlock_irqrestore(&s_mmap_lock, mflags);
+
+    for (ipo_vaddr_t p = addr; p < end; p += 4096u) {
+        ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
+        if (prot == IPO_PROT_NONE) {
+            /* Keep physical frame intact while stripping PTE_USER so Ring-3 faults. */
+            if (phys && !address_space_map(proc->address_space, p, phys, ADDRESS_SPACE_PAGE_PRESENT)) {
+                return -1;
+            }
+        } else {
+            uint32_t pte_flags = process_mmap_pte_flags(prot);
+            void *frame = phys ? (void *)(uintptr_t)phys : memory_page_alloc();
+            if (!frame) return -1;
+            if (!phys) memset(frame, 0, 4096u);
+            if (!address_space_map(proc->address_space, p, (ipo_paddr_t)(uintptr_t)frame, pte_flags)) {
+                if (!phys) memory_page_free(frame);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 void process_heap_cleanup(process_t *proc) {
     if (!proc) return;
     if (proc->heap_chunk_count > 0) {
@@ -2949,6 +3464,37 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
     uint64_t total_ram = get_process_heap_capacity();
     if (total_ram > 0 && (uint64_t)new_limit > total_ram) return false;
     if ((uint64_t)new_limit > 0xB0000000ULL) return false;
+    if (new_limit > cur_limit && !memory_map_is_valid_ram(cur_limit, (ipo_size_t)(new_limit - cur_limit))) {
+        return false;
+    }
+
+    uint32_t rc = memory_map_get_region_count();
+    for (uint32_t i = 0u; i < rc; i++) {
+        const memory_region_t *reg = memory_map_get_region(i);
+        if (reg && reg->is_usable && reg->used > 0u) {
+            if (cur_limit < reg->base + reg->used && new_limit > reg->base) {
+                return false;
+            }
+        }
+    }
+
+    for (process_thread_t *th = proc->threads; th; th = th->next) {
+        if (th->stack_virtual_top > th->stack_virtual_bottom) {
+            ipo_vaddr_t sb = (th->stack_virtual_bottom >= 4096u) ? (th->stack_virtual_bottom - 4096u) : 0u;
+            if (cur_limit < th->stack_virtual_top && new_limit > sb) {
+                return false;
+            }
+        }
+    }
+    if (proc->mmap_regions && proc->mmap_count > 0u) {
+        for (uint32_t m = 0u; m < proc->mmap_count; m++) {
+            ipo_vaddr_t mb = proc->mmap_regions[m].base;
+            ipo_vaddr_t me = mb + (ipo_vaddr_t)proc->mmap_regions[m].length;
+            if (cur_limit < me && new_limit > mb) {
+                return false;
+            }
+        }
+    }
 
     for (uint32_t i = 0; i < proc->heap_chunk_count; i++) {
         if (i == chunk_idx) continue;
@@ -2960,6 +3506,7 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
         }
     }
 
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     for (process_t *curr = process_list; curr; curr = curr->next) {
         if (curr == proc) continue;
         if (curr->binary_base && curr->binary_size) {
@@ -2967,9 +3514,13 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
             ipo_vaddr_t b_end = 0u;
             if (!ipo_vaddr_add_ok(b_start, curr->binary_size, &b_end) ||
                 !ipo_vaddr_align_up_ok(b_end, 4096u, &b_end)) {
+                spin_unlock_irqrestore(&s_proc_lock, pflags);
                 return false;
             }
-            if (cur_limit < b_end && new_limit > b_start) return false;
+            if (cur_limit < b_end && new_limit > b_start) {
+                spin_unlock_irqrestore(&s_proc_lock, pflags);
+                return false;
+            }
         }
         if (curr->heap_chunks && curr->heap_chunk_count > 0) {
             for (uint32_t i = 0; i < curr->heap_chunk_count; i++) {
@@ -2977,6 +3528,7 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
                 ipo_vaddr_t o_end = curr->heap_chunks[i].limit > o_base ?
                                     curr->heap_chunks[i].limit : (o_base + 4096u);
                 if (cur_limit < o_end && new_limit > o_base) {
+                    spin_unlock_irqrestore(&s_proc_lock, pflags);
                     return false;
                 }
             }
@@ -2985,10 +3537,12 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
             ipo_vaddr_t o_end = curr->user_heap_limit > curr->user_heap_base ?
                                 curr->user_heap_limit : (o_base + 4096u);
             if (cur_limit < o_end && new_limit > o_base) {
+                spin_unlock_irqrestore(&s_proc_lock, pflags);
                 return false;
             }
         }
     }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
     return true;
 }
 
@@ -3025,51 +3579,8 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
 
     mem_interval_t *occupied = NULL;
     int occ_count = 0;
-    int occ_cap = 0;
-
-    for (process_t *curr = process_list; curr; curr = curr->next) {
-        if (curr->binary_base && curr->binary_size) {
-            ipo_vaddr_t b_start = (ipo_vaddr_t)(uintptr_t)curr->binary_base;
-            ipo_vaddr_t b_end = 0u;
-            if (ipo_vaddr_add_ok(b_start, curr->binary_size, &b_end) &&
-                ipo_vaddr_align_up_ok(b_end, 4096u, &b_end) &&
-                b_end > heap_start && b_start < heap_end) {
-                ipo_vaddr_t s = b_start < heap_start ? heap_start : b_start;
-                ipo_vaddr_t e = b_end > heap_end ? heap_end : b_end;
-                mem_interval_push(&occupied, &occ_count, &occ_cap, s, e);
-            }
-        }
-        if (curr->heap_chunks && curr->heap_chunk_count > 0) {
-            for (uint32_t i = 0; i < curr->heap_chunk_count; i++) {
-                if (curr == proc && reuse_empty_active && i == active_idx) {
-                    continue;
-                }
-                ipo_vaddr_t c_base = curr->heap_chunks[i].base;
-                ipo_vaddr_t c_end = curr->heap_chunks[i].limit > c_base ?
-                                    curr->heap_chunks[i].limit : (c_base + 4096u);
-                if (c_base > 0) {
-                    mem_interval_push(&occupied, &occ_count, &occ_cap, c_base, c_end);
-                }
-            }
-        } else if (curr->user_heap_base > 0 && !(curr == proc && reuse_empty_active)) {
-            ipo_vaddr_t c_base = curr->user_heap_base;
-            ipo_vaddr_t c_end = curr->user_heap_limit > curr->user_heap_base ?
-                                curr->user_heap_limit : (c_base + 4096u);
-            if (c_base > 0) {
-                mem_interval_push(&occupied, &occ_count, &occ_cap, c_base, c_end);
-            }
-        }
-    }
-
-    for (int i = 0; i < occ_count - 1; i++) {
-        for (int j = i + 1; j < occ_count; j++) {
-            if (occupied[j].start < occupied[i].start) {
-                mem_interval_t tmp = occupied[i];
-                occupied[i] = occupied[j];
-                occupied[j] = tmp;
-            }
-        }
-    }
+    process_collect_occupied_intervals(NULL, proc, reuse_empty_active, active_idx,
+                                       heap_start, heap_end, &occupied, &occ_count);
 
     mem_interval_t *merged = NULL;
     int merged_count = 0;
@@ -3192,8 +3703,14 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
 
 void process_demand_load_step(process_t *proc) {
     if (!proc || !proc->demand_loading) return;
+    ipo_reg_t dflags = spin_lock_irqsave(&s_demand_lock);
+    if (!proc->demand_loading) {
+        spin_unlock_irqrestore(&s_demand_lock, dflags);
+        return;
+    }
     if (proc->demand_loaded_bytes >= proc->demand_total_bytes) {
         proc->demand_loading = false;
+        spin_unlock_irqrestore(&s_demand_lock, dflags);
         return;
     }
 
@@ -3204,15 +3721,32 @@ void process_demand_load_step(process_t *proc) {
     if (proc->demand_mem_offset + chunk > proc->binary_size) {
         chunk = proc->binary_size > proc->demand_mem_offset ? proc->binary_size - proc->demand_mem_offset : 0;
     }
+    ipo_size_t file_off = proc->demand_file_offset;
+    ipo_size_t mem_off = proc->demand_mem_offset;
+    struct ipo_inode inode_copy = proc->exec_inode;
+    void *storage = proc->binary_storage;
+    spin_unlock_irqrestore(&s_demand_lock, dflags);
 
-    if (chunk > 0 && proc->binary_storage != NULL) {
-        int bytes = inode_read_bytes(&proc->exec_inode,
-                                     (uint8_t *)proc->binary_storage + proc->demand_mem_offset,
-                                     chunk, proc->demand_file_offset);
-        if (bytes > 0) {
-            if (currently_mapped_app == proc) {
-                memcpy((uint8_t *)PROCESS_HEAP_START + proc->demand_mem_offset,
-                       (uint8_t *)proc->binary_storage + proc->demand_mem_offset, (size_t)bytes);
+    if (chunk > 0 && storage != NULL) {
+        uint8_t *scratch = (uint8_t *)kmalloc(chunk);
+        int bytes = -1;
+        if (scratch) {
+            ipo_fs_lock();
+            bytes = inode_read_bytes(&inode_copy, scratch, chunk, file_off);
+            ipo_fs_unlock();
+        }
+        dflags = spin_lock_irqsave(&s_demand_lock);
+        if (!proc->demand_loading || proc->binary_storage != storage ||
+            proc->demand_file_offset != file_off || proc->demand_mem_offset != mem_off) {
+            spin_unlock_irqrestore(&s_demand_lock, dflags);
+            if (scratch) kfree(scratch);
+            return;
+        }
+        if (bytes > 0 && scratch) {
+            memcpy((uint8_t *)storage + mem_off, scratch, (size_t)bytes);
+            bool cur_space = (proc->address_space && get_cpu_sched()->cur_proc == proc);
+            if (cur_space || currently_mapped_app == proc) {
+                memcpy((uint8_t *)PROCESS_HEAP_START + mem_off, scratch, (size_t)bytes);
             }
             proc->demand_loaded_bytes += (uint32_t)bytes;
             proc->demand_file_offset += (uint32_t)bytes;
@@ -3220,14 +3754,17 @@ void process_demand_load_step(process_t *proc) {
         } else {
             proc->demand_loading = false;
         }
+        if (proc->demand_loaded_bytes >= proc->demand_total_bytes) {
+            proc->demand_loading = false;
+            serial_printf("[demand_loader] pid=%u: complete (%u bytes loaded)\n",
+                          proc->pid, proc->demand_total_bytes);
+        }
+        spin_unlock_irqrestore(&s_demand_lock, dflags);
+        if (scratch) kfree(scratch);
     } else {
+        dflags = spin_lock_irqsave(&s_demand_lock);
         proc->demand_loading = false;
-    }
-
-    if (proc->demand_loaded_bytes >= proc->demand_total_bytes) {
-        proc->demand_loading = false;
-        serial_printf("[demand_loader] pid=%u: complete (%u bytes loaded)\n",
-                      proc->pid, proc->demand_total_bytes);
+        spin_unlock_irqrestore(&s_demand_lock, dflags);
     }
 }
 
@@ -3415,10 +3952,55 @@ static void free_process_memory(process_t *proc, void *addr, ipo_size_t size) {
                   (unsigned long long)(uintptr_t)addr);
 }
 
+static bool process_any_thread_on_other_cpu(process_t *proc, uint32_t self_cpu) {
+    if (!proc) return false;
+    for (process_thread_t *th = proc->threads; th; th = th->next) {
+        uint32_t cpu = __atomic_load_n(&th->on_cpu, __ATOMIC_ACQUIRE);
+        if (cpu != 0xFFFFFFFFu && cpu != self_cpu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void process_thread_wake_sleepers(void) {
+    uint64_t now_ns = timer_nanos64();
+    if (batch_active && batch_procs && batch_proc_count > 0) {
+        for (int i = 0; i < batch_proc_count; i++) {
+            if (batch_procs[i]) {
+                process_thread_wake_sleepers_for_proc(batch_procs[i], now_ns);
+            }
+        }
+    } else {
+        ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
+        for (process_t *curr = process_list; curr; curr = curr->next) {
+            process_thread_wake_sleepers_for_proc(curr, now_ns);
+        }
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
+    }
+}
+
+static void process_wait_other_cpus_off_proc(process_t *proc) {
+    if (!proc) return;
+    uint32_t self = smp_get_current_cpu_id();
+    while (process_any_thread_on_other_cpu(proc, self)) {
+        smp_send_broadcast_ipi(0xE0u);
+        io_wait();
+    }
+}
+
 static void process_release_execution_memory(process_t *proc) {
     if (!proc || proc->is_running) return;
     if (proc->async_task_count > 0) return;
     if (proc->pid != 0 && wm_has_windows_for_pid(proc->pid)) return;
+    process_wait_other_cpus_off_proc(proc);
+    ipo_fs_cleanup_pid(proc->pid);
+    audio_cleanup_streams_for_owner(proc);
+    driver_unregister_by_owner(proc);
+    input_ext_cleanup_pid(proc->pid);
+    irq_cleanup_pid(proc->pid);
+    virtio_gpu_destroy_owner_resources(proc->pid);
+    dynmod_revoke(proc->pid);
 
     if (currently_mapped_app == proc) {
         currently_mapped_app = NULL;
@@ -3449,6 +4031,7 @@ static void process_release_execution_memory(process_t *proc) {
                           proc->pid);
         }
     }
+    process_mmap_cleanup(proc);
     process_thread_cleanup(proc);
 
     if (!proc->threads && proc->address_space && proc->stack_start) {
@@ -3562,11 +4145,56 @@ static ipo_vaddr_t setup_stack(process_t *proc) {
 }
 
 int process_adjust_stack_size(process_t *proc, int32_t delta) {
-    if (proc == NULL) {
-        return -1;
+    if (proc == NULL) return -1;
+    process_thread_t *th = process_get_current_thread();
+    if (!th || th->stack_virtual_top == 0u || !proc->address_space) {
+        return (int32_t)proc->stack_size;
     }
-    (void)delta;
-    return (int32_t)proc->stack_size;
+    if (delta == 0) {
+        return (int32_t)th->stack_size;
+    }
+    if (delta > 0) {
+        ipo_size_t add_bytes = ((ipo_size_t)delta + 4095u) & ~(ipo_size_t)4095u;
+        if (add_bytes == 0u || add_bytes > th->stack_virtual_bottom) return -1;
+        ipo_vaddr_t target_bottom = th->stack_virtual_bottom - (ipo_vaddr_t)add_bytes;
+        ipo_size_t max_stack = th->is_main ? 0x00800000u : (0x00100000u - 4096u);
+        if (th->stack_virtual_top - target_bottom > max_stack || target_bottom < 0x00100000u) {
+            return -1;
+        }
+        return process_thread_handle_stack_fault(proc, th, target_bottom, 0u, target_bottom)
+            ? (int32_t)th->stack_size : -1;
+    } else {
+        if (delta == INT32_MIN) return -1;
+        ipo_size_t sub_bytes = ((ipo_size_t)(-delta)) & ~(ipo_size_t)4095u;
+        ipo_size_t cur_size = (ipo_size_t)(th->stack_virtual_top - th->stack_virtual_bottom);
+        if (sub_bytes >= cur_size) return (int32_t)th->stack_size;
+        ipo_vaddr_t new_bottom = th->stack_virtual_bottom + (ipo_vaddr_t)sub_bytes;
+        ipo_vaddr_t cur_sp = (ipo_vaddr_t)(uintptr_t)&delta;
+        if (cur_sp >= th->stack_virtual_bottom && cur_sp < th->stack_virtual_top &&
+            new_bottom >= (cur_sp & ~(ipo_vaddr_t)4095u)) {
+            new_bottom = cur_sp & ~(ipo_vaddr_t)4095u;
+            if (new_bottom >= 4096u) new_bottom -= 4096u;
+        }
+        if (new_bottom <= th->stack_virtual_bottom) {
+            return (int32_t)th->stack_size;
+        }
+        for (ipo_vaddr_t p = th->stack_virtual_bottom; p < new_bottom; p += 4096u) {
+            ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
+            if (phys) {
+                address_space_unmap(proc->address_space, p);
+                memory_page_free((void *)(uintptr_t)phys);
+                if (th->stack_allocated_pages > 0u) th->stack_allocated_pages--;
+            }
+        }
+        th->stack_virtual_bottom = new_bottom;
+        th->guard_page_addr = (new_bottom >= 4096u) ? (new_bottom - 4096u) : 0u;
+        th->stack_size = (ipo_size_t)(th->stack_virtual_top - th->stack_virtual_bottom);
+        if (th->is_main) {
+            proc->stack_start = th->stack_virtual_bottom;
+            proc->stack_size = th->stack_size;
+        }
+        return (int32_t)th->stack_size;
+    }
 }
 
 void process_cleanup(process_t *proc) {
@@ -3585,11 +4213,16 @@ void process_cleanup(process_t *proc) {
         proc->is_running = 0;
         return;
     }
+    process_wait_other_cpus_off_proc(proc);
+    ipo_fs_cleanup_pid(proc->pid);
     wm_destroy_windows_for_pid(proc->pid);
     utf_stream_free(&proc->utf_stream);
     driver_unregister_by_owner(proc);
     input_ext_cleanup_pid(proc->pid);
+    irq_cleanup_pid(proc->pid);
+    virtio_gpu_destroy_owner_resources(proc->pid);
     dynmod_revoke(proc->pid);
+    process_mmap_cleanup(proc);
     process_thread_cleanup(proc);
     arch_context_destroy(&proc->arch_ctx);
 
@@ -3670,6 +4303,7 @@ void process_cleanup(process_t *proc) {
         proc->return_format = NULL;
     }
 
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     if (!proc->text_screen_shared) {
         bool ownership_transferred = false;
         if (proc->text_vram_backup) {
@@ -3694,6 +4328,7 @@ void process_cleanup(process_t *proc) {
             }
         }
     }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
     if (proc->gfx_vram_backup) {
         kfree(proc->gfx_vram_backup);
     }
@@ -3728,6 +4363,7 @@ void process_cleanup(process_t *proc) {
         proc->argv_kernel = NULL;
     }
     
+    ipo_reg_t uflags = spin_lock_irqsave(&s_proc_lock);
     if (process_list == proc) {
         process_list = proc->next;
     } else {
@@ -3739,9 +4375,11 @@ void process_cleanup(process_t *proc) {
             prev->next = proc->next;
         }
     }
+    bool list_empty = (process_list == NULL);
+    spin_unlock_irqrestore(&s_proc_lock, uflags);
 
-    if (current_process == proc) {
-        current_process = NULL;
+    if (get_cpu_sched()->cur_proc == proc) {
+        get_cpu_sched()->cur_proc = NULL;
     }
 
     process_heap_cleanup(proc);
@@ -3749,7 +4387,7 @@ void process_cleanup(process_t *proc) {
     process_return_val_free_fields(&proc->return_val);
     kfree(proc);
 
-    if (process_list == NULL) {
+    if (list_empty) {
         global_process_heap_used = 0;
         block_count = 0;
         syscall_reset_user_heap();
@@ -3765,19 +4403,28 @@ void process_crash_exit(void) {
 
 void process_emergency_crash_exit(void) {
     arch_irq_disable();
-    extern uint8_t exception_stack_top[];
-    arch_stack_set_sp((ipo_vaddr_t)(uintptr_t)exception_stack_top);
+    arch_stack_set_sp(trap_get_current_cpu_exception_stack_top());
     address_space_force_unlock();
-    process_t *proc = current_process;
+    ipc_force_unlock();
+    ipo_fs_force_unlock_self();
+    audio_force_unlock();
+    wm_force_unlock_self();
+    virtio_gpu_force_unlock_self();
+    process_t *proc = process_cur_slot();
     if (proc != NULL) {
 
         audio_cleanup_streams_for_owner(proc);
         wm_destroy_windows_for_pid(proc->pid);
         async_stop_tasks_by_owner(proc);
         proc->async_task_count = 0;
+        driver_unregister_by_owner(proc);
+        input_ext_cleanup_pid(proc->pid);
+        irq_cleanup_pid(proc->pid);
+        (void)virtio_gpu_try_destroy_owner_resources(proc->pid);
+        dynmod_revoke(proc->pid);
 
         process_thread_main_exit(proc);
-        proc->is_running = 0;
+        __atomic_store_n(&proc->is_running, 0, __ATOMIC_RELEASE);
         ipc_process_terminated(proc->pid);
         proc->completed_and_acknowledged = true;
         proc->exit_code = 139;
@@ -3798,12 +4445,14 @@ void process_emergency_crash_exit(void) {
 
         serial_printf("[process] pid=%u emergency terminated by CPU exception\n", proc->pid);
 
-        if (scheduler_esp != 0) {
-            in_process_context = false;
-            if (proc->current_thread) {
-                process_switch_context(&proc->current_thread->context_sp, scheduler_esp);
+        cpu_sched_t *cs = get_cpu_sched();
+        if (cs->in_process_context && cs->scheduler_esp != 0u) {
+            cs->in_process_context = false;
+            process_thread_t *th = cs->current_thread ? cs->current_thread : proc->current_thread;
+            if (th) {
+                process_switch_context(&th->context_sp, cs->scheduler_esp);
             } else {
-                process_switch_context(&proc->stack_ptr, scheduler_esp);
+                process_switch_context(&proc->stack_ptr, cs->scheduler_esp);
             }
         }
     }
@@ -3852,8 +4501,10 @@ int binfmt_register(const char *name, const uint8_t *magic, uint32_t magic_len,
     entry->magic_len = magic_len;
     entry->offset = offset;
 
+    ipo_reg_t bflags = spin_lock_irqsave(&s_binfmt_lock);
     entry->next = g_binfmt_list;
     g_binfmt_list = entry;
+    spin_unlock_irqrestore(&s_binfmt_lock, bflags);
 
     serial_printf("[binfmt] Registered format '%s': magic_len=%u offset=%u runner='%s'\n",
                   entry->name, magic_len, offset, entry->runner_path);
@@ -3862,11 +4513,13 @@ int binfmt_register(const char *name, const uint8_t *magic, uint32_t magic_len,
 
 int binfmt_unregister(const char *name) {
     if (!name) return -1;
+    ipo_reg_t bflags = spin_lock_irqsave(&s_binfmt_lock);
     custom_binfmt_t **curr = &g_binfmt_list;
     while (*curr) {
         custom_binfmt_t *entry = *curr;
         if (strcmp(entry->name, name) == 0) {
             *curr = entry->next;
+            spin_unlock_irqrestore(&s_binfmt_lock, bflags);
             if (entry->name) kfree(entry->name);
             if (entry->runner_path) kfree(entry->runner_path);
             if (entry->magic) kfree(entry->magic);
@@ -3876,31 +4529,72 @@ int binfmt_unregister(const char *name) {
         }
         curr = &entry->next;
     }
+    spin_unlock_irqrestore(&s_binfmt_lock, bflags);
     return -1;
 }
 
 void binfmt_list(void) {
-    if (!g_binfmt_list) {
+    ipo_reg_t bflags = spin_lock_irqsave(&s_binfmt_lock);
+    size_t cnt = 0u;
+    for (custom_binfmt_t *f = g_binfmt_list; f != NULL; f = f->next) cnt++;
+    if (cnt == 0u) {
+        spin_unlock_irqrestore(&s_binfmt_lock, bflags);
         printf("No custom executable formats registered (bare-metal default only).\n");
         return;
     }
-    printf("Registered executable formats:\n");
-    for (custom_binfmt_t *f = g_binfmt_list; f != NULL; f = f->next) {
-        printf(" - [%s] offset=%u magic_len=%u -> runner='%s'\n",
-               f->name, f->offset, f->magic_len, f->runner_path);
+    char **names = (char **)kmalloc(cnt * sizeof(char *));
+    char **runners = (char **)kmalloc(cnt * sizeof(char *));
+    uint32_t *offsets = (uint32_t *)kmalloc(cnt * sizeof(uint32_t));
+    uint32_t *mlens = (uint32_t *)kmalloc(cnt * sizeof(uint32_t));
+    size_t i = 0u;
+    for (custom_binfmt_t *f = g_binfmt_list; f != NULL && i < cnt; f = f->next) {
+        if (names) names[i] = f->name ? kstrdup(f->name) : NULL;
+        if (runners) runners[i] = f->runner_path ? kstrdup(f->runner_path) : NULL;
+        if (offsets) offsets[i] = f->offset;
+        if (mlens) mlens[i] = f->magic_len;
+        i++;
     }
+    spin_unlock_irqrestore(&s_binfmt_lock, bflags);
+
+    printf("Registered executable formats:\n");
+    for (size_t j = 0u; j < i; j++) {
+        printf(" - [%s] offset=%u magic_len=%u -> runner='%s'\n",
+               (names && names[j]) ? names[j] : "?",
+               offsets ? offsets[j] : 0u,
+               mlens ? mlens[j] : 0u,
+               (runners && runners[j]) ? runners[j] : "?");
+        if (names && names[j]) kfree(names[j]);
+        if (runners && runners[j]) kfree(runners[j]);
+    }
+    if (names) kfree(names);
+    if (runners) kfree(runners);
+    if (offsets) kfree(offsets);
+    if (mlens) kfree(mlens);
 }
 
-static custom_binfmt_t *binfmt_find_match(const uint8_t *hdr, uint32_t hdr_len) {
-    if (!hdr || hdr_len == 0) return NULL;
+static bool binfmt_find_match_copy(const uint8_t *hdr, uint32_t hdr_len,
+                                   const char *actual_path,
+                                   char **out_name, char **out_runner) {
+    if (out_name) *out_name = NULL;
+    if (out_runner) *out_runner = NULL;
+    if (!hdr || hdr_len == 0) return false;
+    ipo_reg_t bflags = spin_lock_irqsave(&s_binfmt_lock);
+    bool matched = false;
     for (custom_binfmt_t *f = g_binfmt_list; f != NULL; f = f->next) {
-        if (hdr_len >= f->offset + f->magic_len) {
-            if (memcmp(hdr + f->offset, f->magic, f->magic_len) == 0) {
-                return f;
+        if (hdr_len >= f->offset + f->magic_len &&
+            memcmp(hdr + f->offset, f->magic, f->magic_len) == 0) {
+            if (actual_path && (strcmp(actual_path, f->runner_path) == 0 ||
+                                strstr(f->runner_path, actual_path) != NULL)) {
+                continue;
             }
+            if (out_name) *out_name = f->name ? kstrdup(f->name) : NULL;
+            if (out_runner) *out_runner = f->runner_path ? kstrdup(f->runner_path) : NULL;
+            matched = true;
+            break;
         }
     }
-    return NULL;
+    spin_unlock_irqrestore(&s_binfmt_lock, bflags);
+    return matched;
 }
 
 static char **binfmt_split_cmd(const char *cmd, int *out_count) {
@@ -3953,12 +4647,14 @@ static char **binfmt_split_cmd(const char *cmd, int *out_count) {
 
 static uint32_t binfmt_max_header_needed(void) {
     uint32_t max_needed = 0;
+    ipo_reg_t bflags = spin_lock_irqsave(&s_binfmt_lock);
     for (custom_binfmt_t *f = g_binfmt_list; f != NULL; f = f->next) {
         uint32_t needed = f->offset + f->magic_len;
         if (needed > max_needed) {
             max_needed = needed;
         }
     }
+    spin_unlock_irqrestore(&s_binfmt_lock, bflags);
     return max_needed;
 }
 
@@ -4022,7 +4718,10 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
     serial_printf("process_spawn: %s (actual=%s), argc=%d\n", path, actual_path, argc);
  
     struct ipo_inode stat;
-    if (!ipo_fs_stat(actual_path, &stat)) {
+    ipo_fs_lock();
+    bool stat_ok = ipo_fs_stat(actual_path, &stat);
+    ipo_fs_unlock();
+    if (!stat_ok) {
         printf("File not found: %s\n", actual_path);
         process_set_last_exit_code(127);
         if (resolved != NULL) kfree(resolved);
@@ -4051,21 +4750,17 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
         if (hdr_buf != NULL) {
             int n = inode_read_bytes(&stat, hdr_buf, to_read, 0);
             if (n > 0) {
-                static int spawn_depth = 0;
-                custom_binfmt_t *matched_fmt = (spawn_depth < 16) ? binfmt_find_match(hdr_buf, (uint32_t)n) : NULL;
-                if (matched_fmt != NULL) {
-                    /* Avoid recursion if the runner matches its own format magic */
-                    if (strcmp(actual_path, matched_fmt->runner_path) == 0 ||
-                        strstr(matched_fmt->runner_path, actual_path) != NULL) {
-                        matched_fmt = NULL;
-                    }
-                }
-                if (matched_fmt != NULL) {
+                static volatile int spawn_depth = 0;
+                char *fmt_name = NULL;
+                char *fmt_runner = NULL;
+                bool matched_fmt = binfmt_find_match_copy(hdr_buf, (uint32_t)n, actual_path,
+                                                          &fmt_name, &fmt_runner);
+                if (matched_fmt && fmt_runner) {
                     serial_printf("[process_spawn] Matching format '%s', launching runner '%s' for '%s'\n",
-                                  matched_fmt->name, matched_fmt->runner_path, actual_path);
+                                  fmt_name ? fmt_name : "?", fmt_runner, actual_path);
 
                     int runner_argc = 0;
-                    char **runner_argv = binfmt_split_cmd(matched_fmt->runner_path, &runner_argc);
+                    char **runner_argv = binfmt_split_cmd(fmt_runner, &runner_argc);
                     if (runner_argv && runner_argc > 0) {
                         int extra_args = (argc > 1) ? (argc - 1) : 0;
                         int total_argc = runner_argc + 1 + extra_args;
@@ -4081,15 +4776,17 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
                             }
                             new_argv[out_idx] = NULL;
 
-                            spawn_depth++;
+                            __atomic_fetch_add(&spawn_depth, 1, __ATOMIC_SEQ_CST);
                             process_t *child = process_spawn(runner_argv[0], total_argc, new_argv);
-                            spawn_depth--;
+                            __atomic_fetch_sub(&spawn_depth, 1, __ATOMIC_SEQ_CST);
 
                             kfree(new_argv);
                             for (int i = 0; i < runner_argc; i++) {
                                 kfree(runner_argv[i]);
                             }
                             kfree(runner_argv);
+                            if (fmt_name) kfree(fmt_name);
+                            if (fmt_runner) kfree(fmt_runner);
                             kfree(hdr_buf);
                             if (resolved != NULL) kfree(resolved);
                             return child;
@@ -4099,6 +4796,11 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
                         }
                         kfree(runner_argv);
                     }
+                    if (fmt_name) kfree(fmt_name);
+                    if (fmt_runner) kfree(fmt_runner);
+                } else {
+                    if (fmt_name) kfree(fmt_name);
+                    if (fmt_runner) kfree(fmt_runner);
                 }
             }
             kfree(hdr_buf);
@@ -4133,8 +4835,10 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
         return NULL;
     }
 
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     proc->next = process_list;
     process_list = proc;
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
 
     int load_res = exec_load(proc, &stat);
     if (resolved != NULL) kfree(resolved);
@@ -4202,12 +4906,12 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
             process_cleanup(proc);
             return NULL;
         }
-    }
-    if (!process_address_space_initialize(proc)) {
-        printf("Failed to isolate process memory mappings\n");
-        process_set_last_exit_code(126);
-        process_cleanup(proc);
-        return NULL;
+        if (!process_address_space_initialize(proc)) {
+            printf("Failed to isolate process memory mappings\n");
+            process_set_last_exit_code(126);
+            process_cleanup(proc);
+            return NULL;
+        }
     }
     serial_printf("[paging] pid=%u address_space=%p\n", proc->pid,
                   (void *)proc->address_space);
@@ -4394,7 +5098,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         }
     }
 
-    process_t *old_process = current_process;
+    process_ensure_cpu_sched();
+    cpu_sched_t *bsp_cs = get_cpu_sched_for(0u);
+    process_t *old_process = bsp_cs->cur_proc;
     address_space_t *old_address_space =
         old_process ? old_process->address_space : NULL;
     process_t **old_batch_procs = batch_procs;
@@ -4405,10 +5111,10 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     bool old_batch_shared_console_view = batch_shared_console_view;
     bool old_batch_wm_was_active = batch_wm_was_active;
     process_t *old_batch_foreground_proc = batch_foreground_proc;
-    ipo_vaddr_t old_scheduler_esp = scheduler_esp;
-    bool old_in_process_context = in_process_context;
+    ipo_vaddr_t old_scheduler_esp = bsp_cs->scheduler_esp;
+    bool old_in_process_context = bsp_cs->in_process_context;
     ipo_reg_t entry_flags = irq_save();
-    in_process_context = false;
+    bsp_cs->in_process_context = false;
 
     batch_procs = procs;
     batch_proc_count = count;
@@ -4419,7 +5125,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     batch_wm_was_active = wm_session_active();
     batch_foreground_proc = NULL;
     batch_displayed_fg = NULL;
+    process_ensure_cpu_sched();
     process_sync_shared_context();
+    process_signal_ap_work_available();
     bool had_graphics = false;
     for (int i = 0; i < count; i++) {
         if (procs[i] && procs[i]->wants_graphics) {
@@ -4460,6 +5168,15 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
 
     batch_displayed_fg = NULL;
     process_t *fg_init = process_get_foreground();
+    if (batch_wm_was_active && fg_init && !fg_init->is_wm_app && !fg_init->wants_graphics) {
+        for (int i = 0; i < count; i++) {
+            if (procs[i] && procs[i]->is_running &&
+                (procs[i]->is_wm_app || procs[i]->wants_graphics)) {
+                fg_init = procs[i];
+                break;
+            }
+        }
+    }
     if (fg_init != NULL) {
         for (int i = 0; i < count; i++) {
             if (procs[i] == fg_init) {
@@ -4476,6 +5193,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
 
     while (1) {
         keyboard_poll();
+        if (wm_session_active() && process_wm_has_focus() && vga_is_graphics_mode()) {
+            wm_close_button_service_loop();
+        }
         process_t *fg = process_get_foreground();
         bool fg_ws_has_wm = fg ? (workspace_has_wm_or_bridge(fg->window_id) ||
                                   (fg->is_wm_app && process_proc_wants_active_gfx(fg))) : false;
@@ -4595,16 +5315,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
                 wm_invalidate_all();
                 wm_compositor_tick();
             } else if (!fg->is_wm_app) {
-                if (fg->gfx_palette_backup) {
-                    for (int i = 0; i < 256; i++) {
-                        outb(0x3C8, (uint8_t)i);
-                        outb(0x3C9, fg->gfx_palette_backup[i * 3 + 0]);
-                        outb(0x3C9, fg->gfx_palette_backup[i * 3 + 1]);
-                        outb(0x3C9, fg->gfx_palette_backup[i * 3 + 2]);
-                    }
-                } else {
-                    vga_gfx_init_default_palette();
-                }
+                vga_gfx_restore_palette(fg->gfx_palette_backup);
                 mouse_set_bounds_from_display();
                 if (fg->gfx_vram_backup &&
                     fg->gfx_vram_backup_w > 0 &&
@@ -4631,7 +5342,8 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
             }
         }
 
-        if (active_count == 0) {
+        if (active_count == 0 &&
+            __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) == 0u) {
             break;
         }
 
@@ -4687,90 +5399,168 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         }
 
         async_scheduler_tick();
+        audio_service_pending();
+        process_thread_wake_sleepers();
         if (process_wm_has_focus() && vga_is_graphics_mode()) {
             wm_compositor_tick();
         }
 
+        if (process_ap_has_pending_work()) {
+            process_signal_ap_work_available();
+        }
+
         int found = -1;
-        for (int step = 0; step < count; step++) {
-            int idx = (batch_current_idx + step) % count;
-            process_t *p = procs[idx];
-            if (p && p->is_running && !p->signal_stopped && !p->ipc_waiting &&
-                process_thread_has_runnable(p)) {
-                if (p->waiting_for_input && p != fg && (separate_windows || process_wm_has_focus()) && fg && fg->is_running) {
-                    continue;
+        process_t *selected_proc = NULL;
+        process_thread_t *selected_thread = NULL;
+
+        ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+        if (keyboard_consume_wakeup() && fg && fg->is_running && !fg->signal_stopped &&
+            !fg->ipc_waiting && process_thread_has_runnable(fg)) {
+            for (int i = 0; i < count; i++) {
+                if (procs[i] == fg) {
+                    process_thread_t *th = process_thread_pick_next(procs[i]);
+                    if (th) {
+                        found = i;
+                        selected_proc = procs[i];
+                        selected_thread = th;
+                    }
+                    break;
                 }
-                found = idx;
-                break;
             }
         }
-
         if (found == -1) {
-            if (fg && fg->is_running) {
-                for (int i = 0; i < count; i++) {
-                    if (procs[i] == fg && !fg->signal_stopped &&
-                        !fg->ipc_waiting && process_thread_has_runnable(fg)) {
-                        found = i;
-                        break;
+            for (int step = 0; step < count; step++) {
+                int idx = (batch_current_idx + step) % count;
+                process_t *p = procs[idx];
+                if (p && p->is_running && !p->signal_stopped && !p->ipc_waiting &&
+                    process_thread_has_runnable(p)) {
+                    if (p->waiting_for_input && p != fg && (separate_windows || process_wm_has_focus()) && fg && fg->is_running) {
+                        continue;
                     }
-                }
-                io_wait();
-            }
-            if (found == -1) {
-                for (int i = 0; i < count; i++) {
-                    if (procs[i] && procs[i]->is_running &&
-                        !procs[i]->signal_stopped &&
-                        !procs[i]->ipc_waiting &&
-                        process_thread_has_runnable(procs[i])) {
-                        found = i;
+                    process_thread_t *th = process_thread_pick_next(p);
+                    if (th) {
+                        found = idx;
+                        selected_proc = p;
+                        selected_thread = th;
                         break;
                     }
                 }
             }
-            if (found == -1) {
-                if (fg) {
-                    current_process = fg;
-                    process_sync_shared_context();
+        }
+
+        if (found == -1 && fg && fg->is_running) {
+            for (int i = 0; i < count; i++) {
+                if (procs[i] == fg && !fg->signal_stopped &&
+                    !fg->ipc_waiting && process_thread_has_runnable(fg)) {
+                    process_thread_t *th = process_thread_pick_next(fg);
+                    if (th) {
+                        found = i;
+                        selected_proc = fg;
+                        selected_thread = th;
+                    }
+                    break;
                 }
+            }
+        }
+        if (found == -1) {
+            for (int i = 0; i < count; i++) {
+                if (procs[i] && procs[i]->is_running &&
+                    !procs[i]->signal_stopped &&
+                    !procs[i]->ipc_waiting &&
+                    process_thread_has_runnable(procs[i])) {
+                    process_thread_t *th = process_thread_pick_next(procs[i]);
+                    if (th) {
+                        found = i;
+                        selected_proc = procs[i];
+                        selected_thread = th;
+                    }
+                    break;
+                }
+            }
+        }
+        if (selected_proc && selected_thread) {
+            batch_current_idx = (found + 1) % count;
+        }
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+
+        if (!selected_proc || !selected_thread) {
+            bool any_on_cpu = (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u);
+            if (!any_on_cpu) {
+                for (int i = 0; i < count; i++) {
+                    if (procs[i] && process_any_thread_on_other_cpu(procs[i], 0u)) {
+                        any_on_cpu = true;
+                        break;
+                    }
+                }
+            }
+            bool any_sleeping = false;
+            for (int i = 0; i < count; i++) {
+                if (procs[i] && process_thread_has_sleeper(procs[i])) {
+                    any_sleeping = true;
+                    break;
+                }
+            }
+            if (fg) {
+                bsp_cs->cur_proc = fg;
+                process_sync_shared_context();
+            }
+            if (!any_on_cpu && !any_sleeping) {
                 process_ipc_cancel_batch_waiters();
-                io_wait();
-                continue;
             }
-        }
-
-        batch_current_idx = (found + 1) % count;
-        current_process = procs[found];
-        process_thread_t *selected_thread =
-            process_thread_pick_next(current_process);
-        if (!selected_thread) {
-            in_process_context = false;
+            if (!audio_has_pending_work()) {
+                __asm__ volatile("sti; hlt; cli");
+            } else {
+                io_wait();
+            }
             continue;
         }
-        if (!current_process->address_space ||
-            !address_space_activate(current_process->address_space)) {
+
+        bsp_cs->cur_proc = selected_proc;
+        bsp_cs->current_thread = selected_thread;
+        if (!selected_proc->address_space ||
+            !address_space_activate(selected_proc->address_space)) {
             serial_printf("[process] cannot activate address space for pid=%u\n",
-                          current_process->pid);
-            current_process->is_running = 0u;
+                          selected_proc->pid);
+            __atomic_store_n(&selected_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            bsp_cs->current_thread = NULL;
+            bsp_cs->cur_proc = NULL;
+            selected_proc->is_running = 0u;
             continue;
         }
         process_sync_shared_context();
 
-        process_map_app(current_process);
+        process_map_app(selected_proc);
 
-        in_process_context = true;
-        process_switch_context(&scheduler_esp, selected_thread->context_sp);
-        in_process_context = false;
-        process_t *ran_proc = current_process;
-        current_process = NULL;
-        process_sync_shared_context();
-        if (old_address_space) {
-            (void)address_space_activate(old_address_space);
-        } else {
-            (void)address_space_activate_kernel();
+        if (process_ap_has_pending_work()) {
+            process_signal_ap_work_available();
         }
+
+        {
+            ipo_reg_t sw_flags = irq_save();
+            trap_set_user_tls_base(selected_thread->tls_base);
+            bsp_cs->in_process_context = true;
+            process_switch_context(&bsp_cs->scheduler_esp, selected_thread->context_sp);
+            bsp_cs->in_process_context = false;
+            bsp_cs->scheduler_esp = 0u;
+            irq_restore(sw_flags);
+        }
+        bsp_cs->current_thread = NULL;
+        __atomic_store_n(&selected_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        process_thread_reap_detached(selected_proc);
+        audio_service_pending();
+        process_t *ran_proc = bsp_cs->cur_proc;
+        bsp_cs->cur_proc = NULL;
+        process_sync_shared_context();
         if (ran_proc && !ran_proc->is_running) {
+            if (old_address_space) {
+                (void)address_space_activate(old_address_space);
+            } else {
+                (void)address_space_activate_kernel();
+            }
             ipc_process_terminated(ran_proc->pid);
             process_release_execution_memory(ran_proc);
+        } else if (old_address_space) {
+            (void)address_space_activate(old_address_space);
         }
     }
 
@@ -4802,19 +5592,35 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         wm_session_stop();
     }
 
-    batch_active = old_batch_active;
-    batch_separate_windows = old_batch_separate_windows;
-    batch_shared_console_view = old_batch_shared_console_view;
-    batch_wm_was_active = old_batch_wm_was_active;
-    batch_foreground_proc = old_batch_foreground_proc;
-    batch_procs = old_batch_procs;
-    batch_proc_count = old_batch_proc_count;
-    batch_current_idx = old_batch_current_idx;
-    scheduler_esp = old_scheduler_esp;
-    in_process_context = old_in_process_context;
-    current_process = old_process;
+    {
+        ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+        __atomic_store_n(&batch_active, old_batch_active, __ATOMIC_RELEASE);
+        batch_separate_windows = old_batch_separate_windows;
+        batch_shared_console_view = old_batch_shared_console_view;
+        batch_wm_was_active = old_batch_wm_was_active;
+        batch_foreground_proc = old_batch_foreground_proc;
+        batch_procs = old_batch_procs;
+        batch_proc_count = old_batch_proc_count;
+        batch_current_idx = old_batch_current_idx;
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+    }
+    if (!old_batch_active) {
+        while (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u) {
+            smp_send_broadcast_ipi(0xE0u);
+            io_wait();
+        }
+    }
+    bsp_cs->scheduler_esp = old_scheduler_esp;
+    bsp_cs->in_process_context = old_in_process_context;
+    bsp_cs->cur_proc = old_process;
     batch_displayed_fg = NULL;
     process_sync_shared_context();
+
+    /* Flush residual keystrokes before returning to console input */
+    keyboard_flush_hardware();
+    keyboard_flush_queue();
+    keyboard_flush_app_queue();
+    keyboard_clear_key_state();
 
     if (!old_batch_active) {
         keyboard_set_app_input_mode(false);
@@ -4822,12 +5628,6 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         terminal_unlock_input();
         system_set_state(SYSTEM_STATE_TERMINAL_IDLE);
     }
-
-    /* Flush residual keystrokes before returning to console */
-    keyboard_flush_hardware();
-    keyboard_flush_queue();
-    keyboard_flush_app_queue();
-    keyboard_clear_key_state();
 
     bool interrupted = (was_interrupted || system_is_interrupted());
     /* Restore text mode and saved screen if returning outside WM */
@@ -4885,6 +5685,17 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         if (interrupted) {
             printf("Application stopped.\n");
         }
+    } else if (!old_batch_active) {
+        /* Returning to an active WM session: ensure hardware graphics mode + desktop are restored. */
+        if (!vga_is_graphics_mode()) {
+            vga_set_mode_13h_hardware();
+            vga_gfx_init_default_palette();
+            int sw = 320, sh = 200;
+            wm_get_screen_bounds(&sw, &sh);
+            mouse_set_bounds(sw, sh);
+        }
+        wm_invalidate_all();
+        wm_compositor_tick();
     }
     if (interrupted) {
         system_clear_interrupt();
@@ -5027,7 +5838,7 @@ const char *process_get_return_format(const process_t *proc) {
 }
 
 void process_set_current_return_value(process_return_type_t type, const char *type_name, const char *str_val, int32_t int_val, const void *data, uint32_t size) {
-    process_t *proc = current_process;
+    process_t *proc = process_cur_slot();
     if (!proc) return;
 
     process_return_val_reset(&proc->return_val);
@@ -5115,55 +5926,222 @@ void process_set_current_return_value(process_return_type_t type, const char *ty
 }
 
 process_t *process_get_current(void) {
-    process_shared_ctx_t *ctx = process_get_shared_context();
-    if (ctx && ctx->magic == PROCESS_SHARED_MAGIC && ctx->current_process != NULL) {
-        return ctx->current_process;
+    uint32_t cpu = smp_get_current_cpu_id();
+    cpu_sched_t *cs = get_cpu_sched_for(cpu);
+    if (cs->cur_proc != NULL) {
+        return cs->cur_proc;
     }
-    return current_process;
+    if (cpu == 0u) {
+        process_shared_ctx_t *ctx = process_get_shared_context();
+        if (ctx && ctx->magic == PROCESS_SHARED_MAGIC && ctx->current_process != NULL) {
+            return ctx->current_process;
+        }
+    }
+    return NULL;
 }
 
 void process_set_current(process_t *proc) {
-    current_process = proc;
-    process_sync_shared_context();
+    get_cpu_sched()->cur_proc = proc;
+    if (smp_get_current_cpu_id() == 0u) {
+        process_sync_shared_context();
+    }
+}
+
+uint32_t process_get_active_hotkey_mode(void) {
+    if (wm_session_active() && process_wm_has_focus()) {
+        wm_window_t *fw = wm_get_focused();
+        if (fw) {
+            if (fw->owner_pid == 0u) {
+                return 0u;
+            }
+            process_t *owner = process_find_by_pid(fw->owner_pid);
+            return owner ? owner->hotkey_mode : 0u;
+        }
+    }
+    process_t *cur = process_get_current();
+    if (cur) {
+        return cur->hotkey_mode;
+    }
+    process_t *fg = process_get_foreground();
+    return fg ? fg->hotkey_mode : 0u;
+}
+
+bool process_hotkey_os_suppressed(uint32_t check_flags) {
+    return (process_get_active_hotkey_mode() & check_flags) != 0u;
+}
+
+bool process_ap_has_pending_work(void) {
+    if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+    bool pending = false;
+    if (batch_active && batch_procs && batch_proc_count > 0) {
+        process_t *fg = process_get_foreground();
+        for (int i = 0; i < batch_proc_count; i++) {
+            process_t *p = batch_procs[i];
+            if (!p || !p->is_running || p->signal_stopped ||
+                p->ipc_waiting || !p->address_space) {
+                continue;
+            }
+            if (p->waiting_for_input && p != fg &&
+                (batch_separate_windows || process_wm_has_focus()) &&
+                fg && fg->is_running) {
+                continue;
+            }
+            if (process_thread_has_runnable(p)) {
+                pending = true;
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&s_sched_lock, sflags);
+    return pending;
+}
+
+void process_signal_ap_work_available(void) {
+    if (smp_get_active_cpu_count() > 1u &&
+        __atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
+        smp_send_broadcast_ipi(0xE0u);
+    }
+}
+
+void process_ap_schedule_loop(uint32_t cpu_id) {
+    if (cpu_id == 0u) return;
+    if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) return;
+
+    process_ensure_cpu_sched();
+    cpu_sched_t *cs = get_cpu_sched_for(cpu_id);
+
+    for (;;) {
+        if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        process_thread_wake_sleepers();
+
+        process_t *picked_proc = NULL;
+        process_thread_t *picked_thread = NULL;
+
+        ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+        if (batch_active && batch_procs && batch_proc_count > 0) {
+            process_t *fg = process_get_foreground();
+            int start = s_global_rr_cursor;
+            if (start < 0 || start >= batch_proc_count) start = 0;
+            for (int step = 0; step < batch_proc_count; step++) {
+                int idx = (start + step) % batch_proc_count;
+                process_t *p = batch_procs[idx];
+                if (!p || !p->is_running || p->signal_stopped ||
+                    p->ipc_waiting || !p->address_space) {
+                    continue;
+                }
+                if (p->waiting_for_input && p != fg &&
+                    (batch_separate_windows || process_wm_has_focus()) &&
+                    fg && fg->is_running) {
+                    continue;
+                }
+                process_thread_t *th = process_thread_pick_next(p);
+                if (th) {
+                    s_global_rr_cursor = (idx + 1) % batch_proc_count;
+                    picked_proc = p;
+                    picked_thread = th;
+                    __atomic_fetch_add(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
+                    break;
+                }
+            }
+        }
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+
+        if (!picked_proc || !picked_thread) {
+            break;
+        }
+
+        cs->cur_proc = picked_proc;
+        cs->current_thread = picked_thread;
+        if (!address_space_activate(picked_proc->address_space)) {
+            __atomic_store_n(&picked_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            cs->current_thread = NULL;
+            cs->cur_proc = NULL;
+            __atomic_fetch_sub(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
+            break;
+        }
+
+        {
+            ipo_reg_t sw_flags = irq_save();
+            trap_set_user_tls_base(picked_thread->tls_base);
+            cs->in_process_context = true;
+            process_switch_context(&cs->scheduler_esp, picked_thread->context_sp);
+            cs->in_process_context = false;
+            cs->scheduler_esp = 0u;
+            irq_restore(sw_flags);
+        }
+        (void)address_space_activate_kernel();
+        cs->current_thread = NULL;
+        __atomic_store_n(&picked_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        process_thread_reap_detached(picked_proc);
+        cs->cur_proc = NULL;
+        __atomic_fetch_sub(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
+
+        wm_independent_service_tick_from_ap();
+    }
 }
 
 bool process_is_valid(process_t *proc) {
     if (!proc) return false;
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     process_t *curr = process_list;
+    bool found = false;
     while (curr != NULL) {
-        if (curr == proc) return true;
+        if (curr == proc) {
+            found = true;
+            break;
+        }
         curr = curr->next;
     }
-    return false;
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
+    return found;
 }
 
 void process_list_print(void) {
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     if (process_list == NULL) {
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
         printf("No active or background processes running.\n");
         return;
     }
 
+    size_t n = 0u;
+    for (process_t *c = process_list; c != NULL; c = c->next) n++;
+    typedef struct { uint32_t pid, async_cnt, mem_kb; bool running; char *name; } ps_snap_t;
+    ps_snap_t *snap = (ps_snap_t *)kmalloc(n * sizeof(ps_snap_t));
+    size_t idx = 0u;
+    for (process_t *c = process_list; c != NULL && snap && idx < n; c = c->next) {
+        snap[idx].pid = c->pid;
+        snap[idx].running = (c->is_running != 0u);
+        snap[idx].async_cnt = c->async_task_count;
+        snap[idx].mem_kb = (c->binary_size + c->stack_size + 1023u) / 1024u;
+        snap[idx].name = c->name ? kstrdup(c->name) : NULL;
+        idx++;
+    }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
+
     printf("  PID  STATE         ASYNC    MEMORY      NAME\n");
     printf("  ------------------------------------------------------------\n");
+    for (size_t i = 0u; i < idx; i++) {
+        const char *state = snap[i].running ? "RUNNING" : "BACKGROUND";
+        uint32_t mem_kb = snap[i].mem_kb;
 
-    process_t *curr = process_list;
-    uint32_t count = 0;
-    while (curr != NULL) {
-        const char *state = curr->is_running ? "RUNNING" : "BACKGROUND";
-        uint32_t mem_kb = (curr->binary_size + curr->stack_size + 1023) / 1024;
-
-        printf("  %u", curr->pid);
-        if (curr->pid < 10) printf("   ");
-        else if (curr->pid < 100) printf("  ");
+        printf("  %u", snap[i].pid);
+        if (snap[i].pid < 10) printf("   ");
+        else if (snap[i].pid < 100) printf("  ");
         else printf(" ");
 
         printf("%s", state);
         size_t slen = strlen(state);
         for (size_t s = slen; s < 14; s++) putchar(' ');
 
-        printf("%u", curr->async_task_count);
-        if (curr->async_task_count < 10) printf("        ");
-        else if (curr->async_task_count < 100) printf("       ");
+        printf("%u", snap[i].async_cnt);
+        if (snap[i].async_cnt < 10) printf("        ");
+        else if (snap[i].async_cnt < 100) printf("       ");
         else printf("      ");
 
         printf("%u KiB", mem_kb);
@@ -5173,44 +6151,75 @@ void process_list_print(void) {
         else if (mem_kb < 10000) printf("   ");
         else printf("  ");
 
-        printf("%s\n", (curr->name && curr->name[0]) ? curr->name : "unnamed");
-
-        count++;
-        curr = curr->next;
+        printf("%s\n", (snap[i].name && snap[i].name[0]) ? snap[i].name : "unnamed");
+        if (snap[i].name) kfree(snap[i].name);
     }
+    if (snap) kfree(snap);
     printf("  ------------------------------------------------------------\n");
-    printf("  Total processes: %u\n", count);
+    printf("  Total processes: %u\n", (uint32_t)idx);
 }
 
 int process_kill_by_pid(uint32_t pid) {
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     process_t *curr = process_list;
-    while (curr != NULL) {
-        if (curr->pid == pid) {
-            char *name_copy = curr->name ? kstrdup(curr->name) : NULL;
-
-            async_stop_tasks_by_owner(curr);
-            curr->async_task_count = 0;
-
-            process_cleanup(curr);
-            printf("[process] pid=%u (%s) killed and memory freed.\n",
-                   pid, name_copy ? name_copy : "unnamed");
-            if (name_copy) kfree(name_copy);
-            return 0;
-        }
+    while (curr != NULL && curr->pid != pid) {
         curr = curr->next;
     }
+    if (!curr) {
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
+        printf("kill: no process found with PID %u\n", pid);
+        return -1;
+    }
+    bool in_live_batch = false;
+    if (batch_active && batch_procs) {
+        for (int i = 0; i < batch_proc_count; i++) {
+            if (batch_procs[i] == curr) {
+                in_live_batch = true;
+                break;
+            }
+        }
+    }
+    char *name_copy = curr->name ? kstrdup(curr->name) : NULL;
+    if (in_live_batch) {
+        curr->async_task_count = 0;
+        __atomic_store_n(&curr->is_running, 0, __ATOMIC_RELEASE);
+        curr->exit_code = 137;
+        curr->completed_and_acknowledged = true;
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
+        process_thread_main_exit(curr);
+        ipc_process_terminated(pid);
+        async_stop_tasks_by_owner(curr);
+        wm_destroy_windows_for_pid(pid);
+        printf("[process] pid=%u (%s) signaled for termination.\n",
+               pid, name_copy ? name_copy : "unnamed");
+        if (name_copy) kfree(name_copy);
+        return 0;
+    }
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
 
-    printf("kill: no process found with PID %u\n", pid);
-    return -1;
+    async_stop_tasks_by_owner(curr);
+    curr->async_task_count = 0;
+
+    process_cleanup(curr);
+    printf("[process] pid=%u (%s) killed and memory freed.\n",
+           pid, name_copy ? name_copy : "unnamed");
+    if (name_copy) kfree(name_copy);
+    return 0;
 }
 
 process_t *process_find_by_pid(uint32_t pid) {
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     process_t *curr = process_list;
+    process_t *found = NULL;
     while (curr != NULL) {
-        if (curr->pid == pid) return curr;
+        if (curr->pid == pid) {
+            found = curr;
+            break;
+        }
         curr = curr->next;
     }
-    return NULL;
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
+    return found;
 }
 
 /* True while process stays in process_list (including keep-alive). */
@@ -5218,8 +6227,19 @@ bool process_is_alive(uint32_t pid) {
     return process_find_by_pid(pid) != NULL;
 }
 
+static bool process_is_in_live_batch_locked(const process_t *proc) {
+    if (!proc || !batch_active || !batch_procs) return false;
+    for (int i = 0; i < batch_proc_count; i++) {
+        if (batch_procs[i] == proc) return true;
+    }
+    return false;
+}
+
 int process_kill_all(void) {
-    if (process_list == NULL) {
+    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
+    bool empty = (process_list == NULL);
+    spin_unlock_irqrestore(&s_proc_lock, pflags);
+    if (empty) {
         printf("No active processes to kill.\n");
         return 0;
     }
@@ -5227,8 +6247,17 @@ int process_kill_all(void) {
     async_stop_all_tasks();
 
     uint32_t killed = 0;
-    while (process_list != NULL) {
-        process_t *proc = process_list;
+    for (;;) {
+        pflags = spin_lock_irqsave(&s_proc_lock);
+        process_t *proc = NULL;
+        for (process_t *c = process_list; c != NULL; c = c->next) {
+            if (!process_is_in_live_batch_locked(c)) {
+                proc = c;
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
+        if (!proc) break;
         proc->async_task_count = 0;
         char *name_copy = proc->name ? kstrdup(proc->name) : NULL;
         uint32_t pid = proc->pid;
@@ -5237,6 +6266,32 @@ int process_kill_all(void) {
         printf("[process] killed pid=%u (%s)\n", pid, name_copy ? name_copy : "unnamed");
         if (name_copy) kfree(name_copy);
         killed++;
+    }
+
+    if (batch_active && batch_procs && batch_proc_count > 0) {
+        int bcnt = batch_proc_count;
+        for (int i = 0; i < bcnt; i++) {
+            pflags = spin_lock_irqsave(&s_proc_lock);
+            process_t *bp = (batch_active && batch_procs && i < batch_proc_count) ? batch_procs[i] : NULL;
+            if (!bp) {
+                spin_unlock_irqrestore(&s_proc_lock, pflags);
+                continue;
+            }
+            uint32_t pid = bp->pid;
+            char *name_copy = bp->name ? kstrdup(bp->name) : NULL;
+            bp->async_task_count = 0;
+            __atomic_store_n(&bp->is_running, 0, __ATOMIC_RELEASE);
+            bp->exit_code = 137;
+            bp->completed_and_acknowledged = true;
+            spin_unlock_irqrestore(&s_proc_lock, pflags);
+
+            process_thread_main_exit(bp);
+            ipc_process_terminated(pid);
+            wm_destroy_windows_for_pid(pid);
+            printf("[process] killed pid=%u (%s)\n", pid, name_copy ? name_copy : "unnamed");
+            if (name_copy) kfree(name_copy);
+            killed++;
+        }
     }
 
     printf("[process] Terminated %u process(es).\n", killed);
