@@ -23,6 +23,13 @@ int memcmp(const void *a, const void *b, size_t n);
 void print_padded(const char *s, int width);
 int format_size(uint64_t bytes, char *buf, size_t buf_size);
 char *format_size_dynamic(uint64_t bytes);
+/* Exact decimal MiB / KiB (no rounding or truncation), dynamically sized */
+int format_size_mib_exact(uint64_t bytes, char *buf, size_t buf_size);
+char *format_size_mib_exact_dynamic(uint64_t bytes);
+int format_size_kib_exact(uint64_t bytes, char *buf, size_t buf_size);
+char *format_size_kib_exact_dynamic(uint64_t bytes);
+int format_pct_exact(uint64_t used, uint64_t total, char *buf, size_t buf_size);
+char *format_pct_dynamic(uint64_t used, uint64_t total);
 
 int cmdline_split(const char *cmdline, int *out_argc, char ***out_argv);
 void cmdline_free_args(int argc, char **argv);

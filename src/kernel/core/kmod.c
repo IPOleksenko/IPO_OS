@@ -79,7 +79,7 @@ int kmod_init(void) {
     s_kmod_formats = NULL;
     s_next_kmod_id = 1;
     s_kmod_initialized = true;
-    printf("[kmod] Driver Subsystem initialized (%u kernel symbols exported, bare-metal format).\n",
+    printf("[kmod] Driver Subsystem initialized (%u kernel symbols exported).\n",
            &s_kernel_syms_count ? (uint32_t)s_kernel_syms_count : 0);
     return 0;
 }

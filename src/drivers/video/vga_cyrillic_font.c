@@ -23,8 +23,7 @@ static size_t s_active_glyph_h = 0;
 
 size_t vga_font_get_glyph_width(void) {
     if (s_active_glyph_w > 0u) return s_active_glyph_w;
-    uint8_t hw_w = vga_get_char_width();
-    return (hw_w > 0u) ? (size_t)hw_w : 8u;
+    return 8u;
 }
 
 size_t vga_font_get_glyph_height(void) {
@@ -159,39 +158,42 @@ void vga_init_font_cache(void) {
 
     size_t gw = vga_font_get_glyph_width();
     size_t gh = vga_font_get_glyph_height();
+    size_t def_bytes = vga_font_get_glyph_bytes();
     for (uint32_t c = 0; c < 256u; c++) {
         const uint8_t *def = vga_default_font_get_glyph((uint8_t)c);
-        (void)vga_slot_set_bitmap(c, gw, gh, def, 16u);
+        (void)vga_slot_set_bitmap(c, gw, gh, def, def ? 16u : def_bytes);
     }
 
-    ipo_reg_t flags = vga_plane2_font_enter();
+    if (!vga_is_graphics_mode()) {
+        ipo_reg_t flags = vga_plane2_font_enter();
 
-    /* Verify Plane 2 font memory is populated by checking 'A' (0x41). */
-    volatile uint8_t *test_ptr = (volatile uint8_t *)(ipo_vaddr_t)(0xA0000u + ((uint32_t)'A' * 32u));
-    bool readable = false;
-    size_t hw_h = (gh <= 32u) ? gh : 32u;
-    for (size_t r = 0; r < hw_h; r++) {
-        if (test_ptr[r] != 0) {
-            readable = true;
-            break;
-        }
-    }
-
-    if (readable) {
-        uint8_t *tmp = (uint8_t *)kmalloc(hw_h);
-        if (tmp) {
-            for (uint32_t c = 0; c < 256u; c++) {
-                volatile uint8_t *src = (volatile uint8_t *)(ipo_vaddr_t)(0xA0000u + (c * 32u));
-                for (size_t r = 0; r < hw_h; r++) {
-                    tmp[r] = src[r];
-                }
-                (void)vga_slot_set_bitmap(c, gw, gh, tmp, hw_h);
+        /* Verify Plane 2 font memory is populated by checking 'A' (0x41). */
+        volatile uint8_t *test_ptr = (volatile uint8_t *)(ipo_vaddr_t)(0xA0000u + ((uint32_t)'A' * 32u));
+        bool readable = false;
+        size_t hw_h = (gh <= 32u) ? gh : 32u;
+        for (size_t r = 0; r < hw_h; r++) {
+            if (test_ptr[r] != 0) {
+                readable = true;
+                break;
             }
-            kfree(tmp);
         }
-    }
 
-    vga_plane2_font_exit(flags);
+        if (readable) {
+            uint8_t *tmp = (uint8_t *)kmalloc(hw_h);
+            if (tmp) {
+                for (uint32_t c = 0; c < 256u; c++) {
+                    volatile uint8_t *src = (volatile uint8_t *)(ipo_vaddr_t)(0xA0000u + (c * 32u));
+                    for (size_t r = 0; r < hw_h; r++) {
+                        tmp[r] = src[r];
+                    }
+                    (void)vga_slot_set_bitmap(c, gw, gh, tmp, hw_h);
+                }
+                kfree(tmp);
+            }
+        }
+
+        vga_plane2_font_exit(flags);
+    }
 
     vga_font_cache_initialized = true;
 }
@@ -237,6 +239,7 @@ void vga_load_font_sized(uint32_t start_code, uint32_t count, size_t glyph_w, si
                 (void)vga_slot_set_bitmap(code, glyph_w, glyph_h,
                                           glyphs + ((size_t)c * glyph_bytes),
                                           glyph_bytes);
+                vga_invalidate_cursor_glyph_cache();
             }
         }
     }
@@ -310,12 +313,12 @@ static void font_record_free(font_record_t *rec) {
 }
 
 static font_record_t *font_db = NULL;
-static uint32_t font_db_count = 0;
-static uint32_t font_db_capacity = 0;
+static size_t font_db_count = 0;
+static size_t font_db_capacity = 0;
 
 static void vga_font_db_clear(void) {
     if (font_db) {
-        for (uint32_t i = 0; i < font_db_count; i++) {
+        for (size_t i = 0; i < font_db_count; i++) {
             font_record_free(&font_db[i]);
         }
         kfree(font_db);
@@ -327,10 +330,16 @@ static void vga_font_db_clear(void) {
 
 static bool vga_font_db_add(uint32_t codepoint, const uint8_t *bitmap, size_t len) {
     if (font_db_count >= font_db_capacity) {
-        if (font_db_capacity > UINT32_MAX / 2u) return false;
-        uint32_t new_cap = (font_db_capacity == 0) ? 32u : (font_db_capacity * 2u);
-        if (!ipo_size_mul_ok((ipo_size_t)new_cap, sizeof(font_record_t), NULL)) return false;
-        font_record_t *new_db = (font_record_t *)krealloc(font_db, (size_t)new_cap * sizeof(font_record_t));
+        size_t new_cap = (font_db_capacity == 0u) ? 32u : font_db_capacity;
+        if (new_cap > SIZE_MAX / 2u) {
+            if (font_db_count >= SIZE_MAX) return false;
+            new_cap = font_db_count + 1u;
+        } else {
+            new_cap *= 2u;
+        }
+        size_t alloc_bytes = 0u;
+        if (!ipo_size_mul_ok(new_cap, sizeof(font_record_t), &alloc_bytes)) return false;
+        font_record_t *new_db = (font_record_t *)krealloc(font_db, alloc_bytes);
         if (!new_db) return false;
         font_db = new_db;
         font_db_capacity = new_cap;
@@ -391,12 +400,26 @@ static bool vga_font_file_stat(const char *path, struct ipo_inode *st) {
     return r;
 }
 
-static int vga_font_file_read(int fd, void *buf, uint32_t size, uint32_t offset) {
-    if (font_app_mode) return ipo_read(fd, buf, size, offset);
-    ipo_fs_lock();
-    int r = ipo_fs_read(fd, buf, size, offset);
-    ipo_fs_unlock();
-    return r;
+static bool vga_font_file_read_exact64(int fd, void *buf, size_t size, uint64_t offset) {
+    uint8_t *dst = (uint8_t *)buf;
+    size_t done = 0u;
+    while (done < size) {
+        size_t rem = size - done;
+        uint32_t chunk = (rem > 0x40000000u) ? 0x40000000u : (uint32_t)rem;
+        uint64_t cur_off = offset + (uint64_t)done;
+        int r = -1;
+        if (font_app_mode) {
+            if (cur_off > 0xFFFFFFFFULL) return false;
+            r = ipo_read(fd, dst + done, chunk, (uint32_t)cur_off);
+        } else {
+            ipo_fs_lock();
+            r = ipo_fs_read64(fd, dst + done, chunk, cur_off);
+            ipo_fs_unlock();
+        }
+        if (r <= 0) return false;
+        done += (size_t)r;
+    }
+    return true;
 }
 
 static void vga_font_file_close(int fd) {
@@ -418,55 +441,116 @@ int vga_font_load_database(const char *path) {
     if (fd < 0) return -1;
 
     struct ipo_inode st;
-    if (!vga_font_file_stat(path, &st) || st.size < 8u || st.size > 0xFFFFFFFFULL) {
+    if (!vga_font_file_stat(path, &st) || st.size < 8u) {
         vga_font_file_close(fd);
         return -2;
     }
 
     uint32_t magic = 0;
-    uint32_t count = 0;
-    if (vga_font_file_read(fd, &magic, 4u, 0u) != 4 ||
-        vga_font_file_read(fd, &count, 4u, 4u) != 4) {
+    if (!vga_font_file_read_exact64(fd, &magic, 4u, 0ULL)) {
         vga_font_file_close(fd);
         return -3;
     }
 
-    if (memcmp(&magic, "IFNT", 4) != 0 || count == 0u) {
+    uint64_t count64 = 0ULL;
+    uint64_t header_len = 8ULL;
+    size_t rec_bmp_len = 16u;
+
+    if (memcmp(&magic, "IFNT", 4) == 0) {
+        uint32_t count32 = 0u;
+        if (!vga_font_file_read_exact64(fd, &count32, 4u, 4ULL) || count32 == 0u) {
+            vga_font_file_close(fd);
+            return -4;
+        }
+        count64 = (uint64_t)count32;
+        uint64_t payload64 = st.size - 8ULL;
+        /* Support arbitrary-sized glyph bitmaps in IFNT when evenly divisible */
+        if (count32 > 0u && payload64 >= (uint64_t)count32 * 5ULL) {
+            uint64_t per_rec = 0ULL;
+            if (payload64 <= 0xFFFFFFFFULL) {
+                uint32_t p32 = (uint32_t)payload64;
+                if ((p32 % count32) == 0u && (p32 / count32) > 4u) {
+                    per_rec = (uint64_t)(p32 / count32);
+                }
+            }
+            if (per_rec > 4ULL && (per_rec - 4ULL) <= (uint64_t)SIZE_MAX) {
+                rec_bmp_len = (size_t)(per_rec - 4ULL);
+            }
+        }
+    } else if (memcmp(&magic, "IFNS", 4) == 0) {
+        /* Extended 64-bit sized font container: ["IFNS"][w64][h64][count64][records...] */
+        if (st.size < 28ULL) {
+            vga_font_file_close(fd);
+            return -4;
+        }
+        uint64_t gw64 = 0ULL, gh64 = 0ULL;
+        if (!vga_font_file_read_exact64(fd, &gw64, 8u, 4ULL) ||
+            !vga_font_file_read_exact64(fd, &gh64, 8u, 12ULL) ||
+            !vga_font_file_read_exact64(fd, &count64, 8u, 20ULL) ||
+            gw64 == 0ULL || gh64 == 0ULL || count64 == 0ULL ||
+            gw64 > (uint64_t)SIZE_MAX || gh64 > (uint64_t)SIZE_MAX) {
+            vga_font_file_close(fd);
+            return -4;
+        }
+        size_t rb = ((size_t)gw64 + 7u) / 8u;
+        if (!ipo_size_mul_ok(rb, (size_t)gh64, &rec_bmp_len) || rec_bmp_len == 0u) {
+            vga_font_file_close(fd);
+            return -4;
+        }
+        (void)vga_font_set_glyph_dimensions((size_t)gw64, (size_t)gh64);
+        header_len = 28ULL;
+    } else {
         vga_font_file_close(fd);
         return -4;
     }
 
-    uint32_t payload_len = (uint32_t)(st.size - 8u);
-    uint8_t *raw_buf = (payload_len > 0u) ? (uint8_t *)kmalloc(payload_len) : NULL;
-    if (raw_buf != NULL) {
-        int bytes_read = vga_font_file_read(fd, raw_buf, payload_len, 8u);
+    size_t rec_stride = 0u;
+    if (rec_bmp_len > SIZE_MAX - 4u) {
         vga_font_file_close(fd);
-        if (bytes_read < (int)payload_len) {
+        return -4;
+    }
+    rec_stride = 4u + rec_bmp_len;
+
+    uint64_t payload_len64 = (st.size > header_len) ? (st.size - header_len) : 0ULL;
+    uint8_t *raw_buf = NULL;
+    if (payload_len64 > 0ULL && payload_len64 <= (uint64_t)SIZE_MAX) {
+        raw_buf = (uint8_t *)kmalloc((size_t)payload_len64);
+    }
+
+    if (raw_buf != NULL) {
+        bool ok = vga_font_file_read_exact64(fd, raw_buf, (size_t)payload_len64, header_len);
+        vga_font_file_close(fd);
+        if (!ok) {
             kfree(raw_buf);
             return -6;
         }
         vga_font_db_clear();
-        uint32_t num_rec = (uint32_t)bytes_read / 20u;
-        if (num_rec > count) num_rec = count;
-        for (uint32_t i = 0; i < num_rec; i++) {
-            uint32_t cp;
-            memcpy(&cp, raw_buf + i * 20u, sizeof(cp));
-            if (!vga_font_db_add(cp, raw_buf + i * 20u + 4u, 16u)) {
+        size_t num_rec = ((size_t)payload_len64) / rec_stride;
+        if ((uint64_t)num_rec > count64) num_rec = (size_t)count64;
+        for (size_t i = 0u; i < num_rec; i++) {
+            uint32_t cp = 0u;
+            const uint8_t *entry = raw_buf + i * rec_stride;
+            memcpy(&cp, entry, sizeof(cp));
+            if (!vga_font_db_add(cp, entry + 4u, rec_bmp_len)) {
                 break;
             }
         }
         kfree(raw_buf);
     } else {
+        /* Stream record-by-record using 64-bit file offsets so font files of ANY size load */
         vga_font_db_clear();
-        uint8_t *rec = (uint8_t *)kmalloc(20u);
+        uint8_t *rec = (uint8_t *)kmalloc(rec_stride);
         if (rec) {
-            for (uint32_t i = 0; i < count; i++) {
-                if (vga_font_file_read(fd, rec, 20u, 8u + i * 20u) != 20) break;
-                uint32_t cp;
+            uint64_t cur_off = header_len;
+            for (uint64_t i = 0ULL; i < count64; i++) {
+                if (cur_off + (uint64_t)rec_stride > st.size) break;
+                if (!vga_font_file_read_exact64(fd, rec, rec_stride, cur_off)) break;
+                uint32_t cp = 0u;
                 memcpy(&cp, rec, sizeof(cp));
-                if (!vga_font_db_add(cp, rec + 4, 16u)) {
+                if (!vga_font_db_add(cp, rec + 4u, rec_bmp_len)) {
                     break;
                 }
+                cur_off += (uint64_t)rec_stride;
             }
             kfree(rec);
         }
@@ -492,18 +576,19 @@ int vga_font_load_database(const char *path) {
         vga_font_set_str(&current_font_name, &current_font_name_cap, name_start);
     }
 
-    uint8_t *all_glyphs = (uint8_t *)kmalloc(256u * 16u);
+    size_t slot_bytes = vga_font_get_glyph_bytes();
+    size_t table_bytes = 0u;
+    uint8_t *all_glyphs = ipo_size_mul_ok(256u, slot_bytes, &table_bytes)
+        ? (uint8_t *)kmalloc(table_bytes) : NULL;
     bool *has_glyph = (bool *)kmalloc(256u * sizeof(bool));
     if (all_glyphs && has_glyph) {
+        memset(all_glyphs, 0, table_bytes);
         memset(has_glyph, 0, 256u * sizeof(bool));
-        for (uint32_t i = 0; i < font_db_count; i++) {
+        for (size_t i = 0u; i < font_db_count; i++) {
             if (font_db[i].codepoint < 256u && font_db[i].bitmap) {
                 uint8_t cp = (uint8_t)font_db[i].codepoint;
-                size_t cpy_len = (font_db[i].bitmap_len >= 16u) ? 16u : font_db[i].bitmap_len;
-                memcpy(&all_glyphs[(size_t)cp * 16u], font_db[i].bitmap, cpy_len);
-                if (cpy_len < 16u) {
-                    memset(&all_glyphs[(size_t)cp * 16u + cpy_len], 0, 16u - cpy_len);
-                }
+                size_t cpy_len = (font_db[i].bitmap_len < slot_bytes) ? font_db[i].bitmap_len : slot_bytes;
+                memcpy(&all_glyphs[(size_t)cp * slot_bytes], font_db[i].bitmap, cpy_len);
                 has_glyph[cp] = true;
             }
         }
@@ -511,9 +596,8 @@ int vga_font_load_database(const char *path) {
             if (!has_glyph[i]) {
                 const uint8_t *def_glyph = vga_default_font_get_glyph((uint8_t)i);
                 if (def_glyph) {
-                    memcpy(&all_glyphs[(size_t)i * 16u], def_glyph, 16u);
-                } else {
-                    memset(&all_glyphs[(size_t)i * 16u], 0, 16u);
+                    size_t cpy_len = (16u < slot_bytes) ? 16u : slot_bytes;
+                    memcpy(&all_glyphs[(size_t)i * slot_bytes], def_glyph, cpy_len);
                 }
             }
         }
@@ -540,7 +624,7 @@ uint32_t vga_font_get_glyph_count(void) {
         ipo_font_get_info(NULL, 0, &count);
         return count;
     }
-    return font_db_count;
+    return (font_db_count > UINT32_MAX) ? UINT32_MAX : (uint32_t)font_db_count;
 }
 
 int vga_font_get_info(char *name_buf, size_t name_size, uint32_t *out_count) {
@@ -550,7 +634,7 @@ int vga_font_get_info(char *name_buf, size_t name_size, uint32_t *out_count) {
         name_buf[name_size - 1] = '\0';
     }
     if (out_count) {
-        *out_count = font_db_count;
+        *out_count = (font_db_count > UINT32_MAX) ? UINT32_MAX : (uint32_t)font_db_count;
     }
     return 0;
 }
