@@ -74,6 +74,7 @@ void vga_cursor_blink_tick(void);
 void vga_cursor_reset_blink(void);
 
 void vga_cursor_reset(void);
+void vga_invalidate_cursor_glyph_cache(void);
 
 const uint8_t *vga_default_font_get_glyph(uint8_t char_code);
 void vga_default_font_copy_all(uint8_t *dst_4096);

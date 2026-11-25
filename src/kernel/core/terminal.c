@@ -268,6 +268,7 @@ static uint32_t lang_bar_offset = 0;
 static uint32_t lang_bar_last_tick_ms = 0;
 
 static void render_bar_string_to_vga(uint16_t row_start, const char *str, size_t str_len) {
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
     size_t col = 0;
     size_t i = 0;
@@ -289,7 +290,8 @@ void terminal_render_language_bar(void) {
     uint16_t row1_start = VGA_WIDTH;
 
     if (count <= 1) {
-        volatile uint16_t *vga = VGA_MEMORY;
+        vga_cursor_erase();
+    volatile uint16_t *vga = VGA_MEMORY;
         for (size_t col = 0; col < (size_t)VGA_WIDTH; col++) {
             vga[row1_start + col] = vga_entry(' ', VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
         }
@@ -441,6 +443,7 @@ void terminal_render_text_line(int32_t *start_cursor_ptr,
         }
     }
 
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
     size_t vcol = 0;
     size_t i = 0;
@@ -502,10 +505,9 @@ void terminal_render_text_line(int32_t *start_cursor_ptr,
 static void render_input_line(size_t previous_len) {
     (void)previous_len;
 
-    terminal_render_text_line(&input_start_cursor, input_buf, input_len,
-                              INPUT_FG, &previous_rendered_vis_len,
-                              cursor_pos, NULL, false);
-
+    /* Draw prompt BEFORE rendering input text & placing the cursor so cursor_pos == 0
+     * (which places VGA_CURSOR_GLYPH_SLOT on input_start_cursor - 1) is not overwritten. */
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
     size_t cwd_len = strlen(terminal_cwd);
     int32_t p_cur = prompt_start_cursor;
@@ -522,6 +524,10 @@ static void render_input_line(size_t previous_len) {
     if (p_cur >= VGA_START_CURSOR_POSITION && p_cur < VGA_WIDTH * VGA_HEIGHT) {
         vga[p_cur] = vga_entry(' ', PROMPT_FG, VGA_COLOR_BLACK);
     }
+
+    terminal_render_text_line(&input_start_cursor, input_buf, input_len,
+                              INPUT_FG, &previous_rendered_vis_len,
+                              cursor_pos, NULL, false);
 }
 
 void terminal_on_external_output(void) {
@@ -529,6 +535,7 @@ void terminal_on_external_output(void) {
         return;
     }
 
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
     uint16_t blank = vga_entry(' ', VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
 
@@ -707,6 +714,7 @@ void terminal_scroll_down(void) {
         return;
     }
 
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
 
     vga_cursor_erase();
@@ -786,6 +794,7 @@ void terminal_scroll_up(void) {
         return;
     }
 
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
 
     vga_cursor_erase();
@@ -1985,29 +1994,50 @@ static void builtin_meminfo(void) {
                          ? st.heap_total - st.heap_used : 0;
     size_t real_free   = st.free_bytes + heap_avail;
     size_t header_overhead = (st.alloc_blocks + st.free_blocks) * st.block_header;
-    size_t used_pct = st.heap_total
-                      ? (st.heap_used * 100u) / st.heap_total : 0;
 
-    printf("=== Memory (Kernel Heap) ===\n");
+    char *tot_kib   = format_size_kib_exact_dynamic((uint64_t)st.heap_total);
+    char *tot_mib   = format_size_mib_exact_dynamic((uint64_t)st.heap_total);
+    char *used_kib  = format_size_kib_exact_dynamic((uint64_t)st.heap_used);
+    char *used_pct  = format_pct_dynamic((uint64_t)st.heap_used, (uint64_t)st.heap_total);
+    char *avail_kib = format_size_kib_exact_dynamic((uint64_t)heap_avail);
+    char *alloc_kib = format_size_kib_exact_dynamic((uint64_t)st.alloc_bytes);
+    char *freed_kib = format_size_kib_exact_dynamic((uint64_t)st.free_bytes);
+    char *free_kib  = format_size_kib_exact_dynamic((uint64_t)real_free);
+
+    uint64_t phys_ram = memory_map_get_total_ram();
+    char *phys_mib  = format_size_mib_exact_dynamic(phys_ram);
+
+    printf("=== Memory (Physical RAM & Kernel Heap) ===\n");
+    printf("Usable RAM : %s  (%llu bytes)\n",
+           phys_mib ? phys_mib : "0 MiB", (unsigned long long)phys_ram);
     printf("Heap start : 0x%x\n", (uint32_t)KMALLOC_HEAP_START);
-    printf("Heap total : %u KiB  (%u MiB)\n",
-           (uint32_t)(st.heap_total / 1024),
-           (uint32_t)(st.heap_total / 1024 / 1024));
-    printf("Heap used  : %u KiB  (watermark, %u%% of capacity)\n",
-           (uint32_t)(st.heap_used / 1024), (uint32_t)used_pct);
-    printf("Heap avail : %u KiB  (never-touched tail)\n",
-           (uint32_t)(heap_avail / 1024));
+    printf("Heap total : %s  (%s)\n",
+           tot_kib ? tot_kib : "0 KiB", tot_mib ? tot_mib : "0 MiB");
+    printf("Heap used  : %s  (watermark, %s of capacity)\n",
+           used_kib ? used_kib : "0 KiB", used_pct ? used_pct : "0%");
+    printf("Heap avail : %s  (never-touched tail)\n",
+           avail_kib ? avail_kib : "0 KiB");
     printf("\n");
-    printf("Alloc'd    : %u KiB  in %u block(s)\n",
-           (uint32_t)(st.alloc_bytes / 1024), (uint32_t)st.alloc_blocks);
-    printf("Freed      : %u KiB  in %u block(s)\n",
-           (uint32_t)(st.free_bytes / 1024), (uint32_t)st.free_blocks);
-    printf("Total free : %u KiB  (freed blocks + untouched tail)\n",
-           (uint32_t)(real_free / 1024));
+    printf("Alloc'd    : %s  in %u block(s)\n",
+           alloc_kib ? alloc_kib : "0 KiB", (uint32_t)st.alloc_blocks);
+    printf("Freed      : %s  in %u block(s)\n",
+           freed_kib ? freed_kib : "0 KiB", (uint32_t)st.free_blocks);
+    printf("Total free : %s  (freed blocks + untouched tail)\n",
+           free_kib ? free_kib : "0 KiB");
     printf("Overhead   : %u bytes  (%u block headers)\n",
            (uint32_t)header_overhead,
            (uint32_t)(st.alloc_blocks + st.free_blocks));
     printf("Block hdr  : %u bytes\n", (uint32_t)st.block_header);
+
+    if (phys_mib)  kfree(phys_mib);
+    if (tot_kib)   kfree(tot_kib);
+    if (tot_mib)   kfree(tot_mib);
+    if (used_kib)  kfree(used_kib);
+    if (used_pct)  kfree(used_pct);
+    if (avail_kib) kfree(avail_kib);
+    if (alloc_kib) kfree(alloc_kib);
+    if (freed_kib) kfree(freed_kib);
+    if (free_kib)  kfree(free_kib);
 }
 
 static bool terminal_show_return_value = true;
@@ -2361,6 +2391,7 @@ static void print_prompt(void) {
     previous_rendered_vis_len = 0;
 
     /* Clear trailing cells on prompt line */
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
     int32_t line_end = ((input_start_cursor / VGA_WIDTH) + 1) * VGA_WIDTH;
     if (line_end > VGA_WIDTH * VGA_HEIGHT) {
@@ -2469,14 +2500,16 @@ static void builtin_hardware(int argc, char **argv) {
         if (brand) kfree(brand);
 
         uint64_t total_ram = memory_map_get_total_ram();
-        char *size_buf = format_size_dynamic(total_ram);
+        char *size_buf = format_size_mib_exact_dynamic(total_ram);
         printf("  Memory:    Total RAM: %s (%u usable regions)\n",
                size_buf ? size_buf : "Unknown", memory_map_get_region_count());
         if (size_buf) kfree(size_buf);
 
+        char *pool_mib = format_size_mib_exact_dynamic(ata_get_pool_capacity() * 512ULL);
         printf("  PCI:       %u PCI device(s) detected on bus\n", pci_get_count());
-        printf("  Storage:   %u ATA/IDE drive(s) present, pool capacity: %u MiB\n",
-               ata_get_device_count(), (uint32_t)(ata_get_pool_capacity() / 2048ull));
+        printf("  Storage:   %u ATA/IDE drive(s) present, pool capacity: %s\n",
+               ata_get_device_count(), pool_mib ? pool_mib : "0 MiB");
+        if (pool_mib) kfree(pool_mib);
 
         uint32_t active_net = 0;
         for (const device_node_t *dn = device_get_list(); dn; dn = dn->next) {
@@ -2590,7 +2623,7 @@ static void builtin_hardware(int argc, char **argv) {
     if (strcmp(argv[1], "memory") == 0) {
         printf("=== Physical Memory & Address Map (BIOS E820) ===\n");
         uint64_t total = memory_map_get_total_ram();
-        char *size_buf = format_size_dynamic(total);
+        char *size_buf = format_size_mib_exact_dynamic(total);
         printf("  Total Detected RAM: %s (%llu bytes)\n", size_buf ? size_buf : "Unknown", total);
         if (size_buf) kfree(size_buf);
 
@@ -3616,6 +3649,7 @@ void terminal_console(void){
 }
 
 void terminal_auto_scroll(void) {
+    vga_cursor_erase();
     volatile uint16_t *vga = VGA_MEMORY;
 
     vga_cursor_erase();

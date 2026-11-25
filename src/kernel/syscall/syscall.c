@@ -1919,10 +1919,12 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                     }
                     proc->heap_chunks[active_idx].limit = aligned_limit;
                     proc->user_heap_limit = aligned_limit;
-                    serial_printf("[process] Dynamic on-demand heap expanded for pid=%u chunk %u: limit=0x%llx (+%llu KiB)\n",
+                    char *inc_kib = format_size_kib_exact_dynamic((uint64_t)inc_sz);
+                    serial_printf("[process] Dynamic on-demand heap expanded for pid=%u chunk %u: limit=0x%llx (+%s)\n",
                                   proc->pid, active_idx,
                                   (unsigned long long)aligned_limit,
-                                  (unsigned long long)(inc_sz / 1024u));
+                                  inc_kib ? inc_kib : "0 KiB");
+                    if (inc_kib) kfree(inc_kib);
                 }
                 memset((void *)(uintptr_t)current_brk, 0, inc_sz);
                 proc->heap_chunks[active_idx].brk = needed;
@@ -1932,8 +1934,10 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                 /* Current heap chunk cannot expand here; allocate a new chunk elsewhere */
                 ipo_vaddr_t new_chunk_base = process_heap_allocate_new_chunk(proc, inc_sz);
                 if (new_chunk_base == 0) {
-                    serial_printf("[process] Out of physical RAM for pid=%u heap: failed to allocate %llu KiB\n",
-                                  proc->pid, (unsigned long long)(inc_sz / 1024u));
+                    char *inc_kib = format_size_kib_exact_dynamic((uint64_t)inc_sz);
+                    serial_printf("[process] Out of physical RAM for pid=%u heap: failed to allocate %s\n",
+                                  proc->pid, inc_kib ? inc_kib : "0 KiB");
+                    if (inc_kib) kfree(inc_kib);
                     return (ipo_uarg_t)(ipo_sarg_t)-1;
                 }
                 memset((void *)(uintptr_t)new_chunk_base, 0, inc_sz);

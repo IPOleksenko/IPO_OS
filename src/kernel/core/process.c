@@ -2807,10 +2807,21 @@ static void log_process_heap_state(const char *stage) {
     }
 
     uint64_t remaining = (used < total) ? (total - used) : 0;
-    uint64_t used_pct = (total == 0) ? 0 : ((used * 100ull) / total);
+    char *used_s = format_size_mib_exact_dynamic(used);
+    char *total_s = format_size_mib_exact_dynamic(total);
+    char *rem_s = format_size_mib_exact_dynamic(remaining);
+    char *pct_s = format_pct_dynamic(used, total);
 
-    serial_printf("[process] %s: used=%llu total=%llu used_pct=%llu%% remaining=%llu\n",
-                 stage, used, total, used_pct, remaining);
+    serial_printf("[process] %s: used=%s (%llu B) total=%s (%llu B) used_pct=%s remaining=%s (%llu B)\n",
+                  stage,
+                  used_s ? used_s : "0 MiB", (unsigned long long)used,
+                  total_s ? total_s : "0 MiB", (unsigned long long)total,
+                  pct_s ? pct_s : "0%",
+                  rem_s ? rem_s : "0 MiB", (unsigned long long)remaining);
+    if (used_s) kfree(used_s);
+    if (total_s) kfree(total_s);
+    if (rem_s) kfree(rem_s);
+    if (pct_s) kfree(pct_s);
 }
 
 typedef struct {
@@ -3013,8 +3024,11 @@ bool process_heap_init(process_t *proc) {
         proc->user_heap_base = heap_start;
         proc->user_heap_break = heap_start;
         proc->user_heap_limit = heap_start;
-        serial_printf("[process] Initialized dynamic on-demand heap for pid=%u at base=0x%x (slot=0, single proc, total_ram=%llu MiB)\n",
-                      proc->pid, proc->user_heap_base, total_ram / (1024 * 1024));
+        char *total_ram_str = format_size_mib_exact_dynamic(total_ram);
+        serial_printf("[process] Initialized dynamic on-demand heap for pid=%u at base=0x%x (slot=0, single proc, total_ram=%s)\n",
+                      proc->pid, proc->user_heap_base,
+                      total_ram_str ? total_ram_str : "0 MiB");
+        if (total_ram_str) kfree(total_ram_str);
         return true;
     }
 
@@ -3057,8 +3071,10 @@ bool process_heap_init(process_t *proc) {
 
     if (best_gap_size < 0x01000000u) { /* 16 MiB minimum */
         if (active) kfree(active);
-        serial_printf("[process] Physical RAM exhausted for pid=%u heap (best gap=%u KiB)\n",
-                      proc->pid, best_gap_size / 1024);
+        char *gap_kib = format_size_kib_exact_dynamic((uint64_t)best_gap_size);
+        serial_printf("[process] Physical RAM exhausted for pid=%u heap (best gap=%s)\n",
+                      proc->pid, gap_kib ? gap_kib : "0 KiB");
+        if (gap_kib) kfree(gap_kib);
         return false;
     }
 
@@ -3086,8 +3102,14 @@ bool process_heap_init(process_t *proc) {
     proc->user_heap_break = candidate_base;
     proc->user_heap_limit = candidate_base;
 
-    serial_printf("[process] Initialized dynamic on-demand heap for pid=%u at base=0x%x (gap_size=%u MiB, total_ram=%llu MiB)\n",
-                  proc->pid, proc->user_heap_base, best_gap_size / (1024 * 1024), total_ram / (1024 * 1024));
+    char *gap_mib_str = format_size_mib_exact_dynamic((uint64_t)best_gap_size);
+    char *total_ram_str = format_size_mib_exact_dynamic(total_ram);
+    serial_printf("[process] Initialized dynamic on-demand heap for pid=%u at base=0x%x (gap_size=%s, total_ram=%s)\n",
+                  proc->pid, proc->user_heap_base,
+                  gap_mib_str ? gap_mib_str : "0 MiB",
+                  total_ram_str ? total_ram_str : "0 MiB");
+    if (gap_mib_str) kfree(gap_mib_str);
+    if (total_ram_str) kfree(total_ram_str);
     return true;
 }
 
@@ -3832,7 +3854,10 @@ void process_init(void) {
     allocated_blocks = NULL;
     process_sync_shared_context();
     
-    printf("[process] Process manager initialized (capacity: %llu MiB).\n", get_process_heap_capacity() / (1024 * 1024));
+    char *cap_mib_str = format_size_mib_exact_dynamic(get_process_heap_capacity());
+    printf("[process] Process manager initialized (capacity: %s).\n",
+           cap_mib_str ? cap_mib_str : "0 MiB");
+    if (cap_mib_str) kfree(cap_mib_str);
 }
 
 static void *allocate_process_memory(process_t *proc, ipo_size_t size, uint32_t prot_flags) {

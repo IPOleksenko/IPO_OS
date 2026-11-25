@@ -180,9 +180,11 @@ void memory_map_init(void) {
 
             if (len == 0u) continue;
 
-            printf("[mem]   Entry %u: 0x%llx - 0x%llx (%llu KiB) [%s]\n",
+            char *entry_sz = format_size_kib_exact_dynamic(len);
+            printf("[mem]   Entry %u: 0x%llx - 0x%llx (%s) [%s]\n",
                    i, (unsigned long long)base, (unsigned long long)(base + len),
-                   (unsigned long long)(len / 1024ull), memory_map_e820_type_name(type));
+                   entry_sz ? entry_sz : "0 KiB", memory_map_e820_type_name(type));
+            if (entry_sz) kfree(entry_sz);
 
             if (type == E820_TYPE_USABLE) {
                 total_usable_ram += len;
@@ -215,17 +217,23 @@ void memory_map_init(void) {
         }
     }
 
-    printf("[mem] Total Usable RAM: %llu MiB (%llu bytes) across %u usable allocatable regions\n",
-           (unsigned long long)(total_usable_ram / (1024ull * 1024ull)),
+    char *total_mib_str = format_size_mib_exact_dynamic(total_usable_ram);
+    printf("[mem] Total Usable RAM: %s (%llu bytes) across %u usable allocatable regions\n",
+           total_mib_str ? total_mib_str : "0 MiB",
            (unsigned long long)total_usable_ram,
            region_count);
+    if (total_mib_str) kfree(total_mib_str);
     for (uint32_t r = 0u; r < region_count; r++) {
-        serial_printf("[mem]   Pool %u: 0x%llx - 0x%llx (%llu MiB, used/reserved: %llu MiB)\n",
+        char *pool_sz_str = format_size_mib_exact_dynamic((uint64_t)regions[r].size);
+        char *pool_used_str = format_size_mib_exact_dynamic((uint64_t)regions[r].used);
+        serial_printf("[mem]   Pool %u: 0x%llx - 0x%llx (%s, used/reserved: %s)\n",
                       r,
                       (unsigned long long)regions[r].base,
                       (unsigned long long)(regions[r].base + regions[r].size),
-                      (unsigned long long)(regions[r].size / (1024ull * 1024ull)),
-                      (unsigned long long)(regions[r].used / (1024ull * 1024ull)));
+                      pool_sz_str ? pool_sz_str : "0 MiB",
+                      pool_used_str ? pool_used_str : "0 MiB");
+        if (pool_sz_str) kfree(pool_sz_str);
+        if (pool_used_str) kfree(pool_used_str);
     }
 }
 

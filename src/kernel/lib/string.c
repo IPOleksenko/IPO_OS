@@ -208,28 +208,199 @@ void print_padded(const char *s, int width) {
     }
 }
 
+static void fmt_emit_char(char *buf, size_t buf_size, size_t *pos, char ch) {
+    if (buf && buf_size > 0u && *pos + 1u < buf_size) {
+        buf[*pos] = ch;
+    }
+    (*pos)++;
+}
+
+static void fmt_emit_str(char *buf, size_t buf_size, size_t *pos, const char *s) {
+    if (!s) return;
+    while (*s) {
+        fmt_emit_char(buf, buf_size, pos, *s++);
+    }
+}
+
+static void fmt_emit_u64(char *buf, size_t buf_size, size_t *pos, uint64_t val) {
+    uint64_t div = 1ULL;
+    while (val / div >= 10ULL) {
+        div *= 10ULL;
+    }
+    while (div > 0ULL) {
+        uint64_t digit = (val / div) % 10ULL;
+        fmt_emit_char(buf, buf_size, pos, (char)('0' + digit));
+        div /= 10ULL;
+    }
+}
+
+static void fmt_finish(char *buf, size_t buf_size, size_t pos) {
+    if (buf && buf_size > 0u) {
+        size_t term = (pos < buf_size - 1u) ? pos : (buf_size - 1u);
+        buf[term] = '\0';
+    }
+}
+
+/* Streams exact power-of-two fractional representation (bytes / 2^shift) with no fixed
+ * digit array. Because 10^shift is divisible by 2^shift, the loop always terminates
+ * naturally with zero rounding or truncation. */
+static int format_size_pow2_exact(uint64_t bytes, unsigned shift, const char *unit,
+                                  char *buf, size_t buf_size) {
+    size_t pos = 0u;
+    uint64_t whole = (shift >= 64u) ? 0ULL : (bytes >> shift);
+    uint64_t mask = (shift >= 64u) ? ~0ULL : ((1ULL << shift) - 1ULL);
+    uint64_t rem = bytes & mask;
+
+    fmt_emit_u64(buf, buf_size, &pos, whole);
+    if (rem != 0ULL && shift > 0u && shift < 60u) {
+        fmt_emit_char(buf, buf_size, &pos, '.');
+        while (rem != 0ULL) {
+            rem *= 10ULL;
+            fmt_emit_char(buf, buf_size, &pos, (char)('0' + (rem >> shift)));
+            rem &= mask;
+        }
+    }
+    if (unit && unit[0]) {
+        fmt_emit_char(buf, buf_size, &pos, ' ');
+        fmt_emit_str(buf, buf_size, &pos, unit);
+    }
+    fmt_finish(buf, buf_size, pos);
+    return (int)pos;
+}
+
 int format_size(uint64_t bytes, char *buf, size_t buf_size) {
-    if (!buf || buf_size == 0) return 0;
     if (bytes >= (1024ull * 1024ull * 1024ull)) {
-        uint32_t gb = (uint32_t)(bytes / (1024ull * 1024ull * 1024ull));
-        uint32_t rem_mb = (uint32_t)(((bytes % (1024ull * 1024ull * 1024ull)) * 10ull) / (1024ull * 1024ull * 1024ull));
-        return snprintf(buf, buf_size, "%u.%u GiB", gb, rem_mb);
+        if ((bytes & ((1024ull * 1024ull * 1024ull) - 1ull)) == 0ull) {
+            return format_size_pow2_exact(bytes, 30u, "GiB", buf, buf_size);
+        }
+        return format_size_pow2_exact(bytes, 20u, "MiB", buf, buf_size);
     } else if (bytes >= (1024ull * 1024ull)) {
-        uint32_t mb = (uint32_t)(bytes / (1024ull * 1024ull));
-        return snprintf(buf, buf_size, "%u MiB", mb);
+        return format_size_pow2_exact(bytes, 20u, "MiB", buf, buf_size);
     } else if (bytes >= 1024ull) {
-        uint32_t kb = (uint32_t)(bytes / 1024ull);
-        return snprintf(buf, buf_size, "%u KiB", kb);
+        return format_size_pow2_exact(bytes, 10u, "KiB", buf, buf_size);
     } else {
-        return snprintf(buf, buf_size, "%u B", (uint32_t)bytes);
+        size_t pos = 0u;
+        fmt_emit_u64(buf, buf_size, &pos, bytes);
+        fmt_emit_str(buf, buf_size, &pos, " B");
+        fmt_finish(buf, buf_size, pos);
+        return (int)pos;
     }
 }
 
 char *format_size_dynamic(uint64_t bytes) {
-    size_t sz = 64;
-    char *buf = (char *)kmalloc(sz);
+    int need = format_size(bytes, NULL, 0u);
+    if (need < 0) return NULL;
+    size_t cap = (size_t)need + 1u;
+    char *buf = (char *)kmalloc(cap);
     if (!buf) return NULL;
-    format_size(bytes, buf, sz);
+    format_size(bytes, buf, cap);
+    return buf;
+}
+
+int format_size_mib_exact(uint64_t bytes, char *buf, size_t buf_size) {
+    return format_size_pow2_exact(bytes, 20u, "MiB", buf, buf_size);
+}
+
+char *format_size_mib_exact_dynamic(uint64_t bytes) {
+    int need = format_size_mib_exact(bytes, NULL, 0u);
+    if (need < 0) return NULL;
+    size_t cap = (size_t)need + 1u;
+    char *buf = (char *)kmalloc(cap);
+    if (!buf) return NULL;
+    format_size_mib_exact(bytes, buf, cap);
+    return buf;
+}
+
+int format_size_kib_exact(uint64_t bytes, char *buf, size_t buf_size) {
+    return format_size_pow2_exact(bytes, 10u, "KiB", buf, buf_size);
+}
+
+char *format_size_kib_exact_dynamic(uint64_t bytes) {
+    int need = format_size_kib_exact(bytes, NULL, 0u);
+    if (need < 0) return NULL;
+    size_t cap = (size_t)need + 1u;
+    char *buf = (char *)kmalloc(cap);
+    if (!buf) return NULL;
+    format_size_kib_exact(bytes, buf, cap);
+    return buf;
+}
+
+/* Safe 64-bit remainder multiply by 10 mod total without 128-bit division */
+static uint64_t mul10_div_rem(uint64_t rem, uint64_t total, uint64_t *out_digit) {
+    uint64_t d = 0ULL;
+    uint64_t acc = 0ULL;
+    for (int i = 0; i < 10; i++) {
+        if (total - acc <= rem) {
+            acc = rem - (total - acc);
+            d++;
+        } else {
+            acc += rem;
+        }
+    }
+    if (out_digit) *out_digit = d;
+    return acc;
+}
+
+int format_pct_exact(uint64_t used, uint64_t total, char *buf, size_t buf_size) {
+    size_t pos = 0u;
+    if (total == 0ULL) {
+        fmt_emit_str(buf, buf_size, &pos, "0%");
+        fmt_finish(buf, buf_size, pos);
+        return (int)pos;
+    }
+    if (used >= total) {
+        fmt_emit_str(buf, buf_size, &pos, "100%");
+        fmt_finish(buf, buf_size, pos);
+        return (int)pos;
+    }
+    uint64_t d1 = 0ULL, d2 = 0ULL;
+    uint64_t rem = used;
+    rem = mul10_div_rem(rem, total, &d1);
+    rem = mul10_div_rem(rem, total, &d2);
+    uint64_t whole = d1 * 10ULL + d2;
+    fmt_emit_u64(buf, buf_size, &pos, whole);
+    if (rem != 0ULL) {
+        /* Compute up to 4 fractional decimal digits, trimming trailing zeros */
+        uint64_t frac_digits[4];
+        unsigned count = 0u;
+        unsigned last_nonzero = 0u;
+        while (rem != 0ULL && count < 4u) {
+            uint64_t fd = 0ULL;
+            rem = mul10_div_rem(rem, total, &fd);
+            frac_digits[count++] = fd;
+            if (fd != 0ULL) last_nonzero = count;
+        }
+        if (last_nonzero > 0u) {
+            fmt_emit_char(buf, buf_size, &pos, '.');
+            for (unsigned i = 0u; i < last_nonzero; i++) {
+                fmt_emit_char(buf, buf_size, &pos, (char)('0' + frac_digits[i]));
+            }
+        } else if (used > 0ULL && whole == 0ULL) {
+            /* Non-zero tiny fraction (< 0.0001%): continue until first significant digit */
+            fmt_emit_char(buf, buf_size, &pos, '.');
+            for (unsigned i = 0u; i < count; i++) {
+                fmt_emit_char(buf, buf_size, &pos, '0');
+            }
+            while (rem != 0ULL) {
+                uint64_t fd = 0ULL;
+                rem = mul10_div_rem(rem, total, &fd);
+                fmt_emit_char(buf, buf_size, &pos, (char)('0' + fd));
+                if (fd != 0ULL) break;
+            }
+        }
+    }
+    fmt_emit_char(buf, buf_size, &pos, '%');
+    fmt_finish(buf, buf_size, pos);
+    return (int)pos;
+}
+
+char *format_pct_dynamic(uint64_t used, uint64_t total) {
+    int need = format_pct_exact(used, total, NULL, 0u);
+    if (need < 0) return NULL;
+    size_t cap = (size_t)need + 1u;
+    char *buf = (char *)kmalloc(cap);
+    if (!buf) return NULL;
+    format_pct_exact(used, total, buf, cap);
     return buf;
 }
 
