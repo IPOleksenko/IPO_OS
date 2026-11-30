@@ -19,14 +19,7 @@ start:
     mov [BOOT_DRIVE], dl
 
     mov si, banner
-    mov ah, 0x0E
-.print_loop:
-    lodsb
-    test al, al
-    jz .print_done
-    int 0x10
-    jmp .print_loop
-.print_done:
+    call print
 
     ; Probe 32-bit EFLAGS (NT bit 14) before executing 32-bit ops
     pushf
@@ -38,7 +31,11 @@ start:
     pushf
     pop ax
     xor ax, cx
-    jz halt
+    jnz .cpu32_ok
+    mov si, msg_16bit
+    call print
+    jmp halt
+.cpu32_ok:
 
     ; Require INT 13h LBA extensions
     mov ah, 0x41
@@ -110,12 +107,9 @@ start:
     mov eax, 0x45383230             ; 'E820' magic
     stosd                           ; [0x8FE0]
     xor eax, eax
-    stosd                           ; [0x8FE4] = 0 (count)
-    mov ah, 0x60                    ; eax = 0x6000
-    stosd                           ; [0x8FE8] = 0x6000 (ptr low)
-    xor ax, ax
-    stosd                           ; [0x8FEC] = 0 (ptr high)
-    stosd                           ; [0x8FF0] = 0 (low sum)
+    mov cl, 4
+    rep stosd                       ; [0x8FE4..0x8FF0] = 0
+    mov byte [0x8FE9], 0x60         ; ptr low = 0x6000
     push 0x0600
     pop es
     xor di, di
@@ -161,10 +155,6 @@ start:
     add [0x8FF2], bx
 
 .detect_exit:
-    mov ah, 0x01
-    mov cx, 0x2000
-    int 0x10
-
     cli
     lgdt [gdt_desc]
     mov eax, cr0
@@ -189,7 +179,6 @@ pmode_entry:
     mov ss, ax
     mov esi, 0x00100002
     mov edi, banner
-    cld
     cmpsd
     jne halt
     cmpsw
@@ -197,6 +186,17 @@ pmode_entry:
     jmp 0x00100000
 
 [BITS 16]
+print:
+    mov ah, 0x0E
+.ploop:
+    lodsb
+    test al, al
+    jz .pdone
+    int 0x10
+    jmp .ploop
+.pdone:
+    ret
+
 disk_error:
     mov ax, 0x0E45
     int 0x10
@@ -204,6 +204,7 @@ halt:
     hlt
     jmp halt
 
+msg_16bit: db "16", 0
 BOOT_DRIVE: db 0
 
 dap:
@@ -215,18 +216,18 @@ dap_sectors:
 dap_seg:
     dw 0x1000
 dap_lba:
-    dd 1
+    dd KERNEL_START_LBA
     dd 0
 
 times 446-($-$$) db 0
 
-; MBR partition table (Partition 1 at LBA 2048)
-db 0x80
-db 0x00, 0x20, 0x21
-db 0x83
-db 0xFE, 0xFF, 0xFF
-dd MBR_PARTITION_START_LBA
-dd MBR_PARTITION_SECTORS
+; Protective MBR skeleton (sector count and GPT at LBA 1..33 populated dynamically at boot)
+db 0x00
+db 0x00, 0x02, 0x00
+db 0xEE
+db 0xFF, 0xFF, 0xFF
+dd 1
+dd 0
 
 times 48 db 0
 

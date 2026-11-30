@@ -628,7 +628,7 @@ bool ata_write_drive_sectors(uint32_t drive_idx, uint64_t lba, uint16_t count, c
 }
 
 static inline uint32_t ata_get_default_target_drive(void) {
-    if (ata_device_count > 0 && ata_devices && ata_devices[0].present && ata_devices[0].capacity_sectors >= 2048 + 10) {
+    if (ata_device_count > 0 && ata_devices && ata_devices[0].present && ata_devices[0].capacity_sectors >= 4096 + 10) {
         return 0;
     }
     return (ata_device_count > 1) ? 1 : 0;

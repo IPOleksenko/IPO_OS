@@ -964,18 +964,18 @@ void ipo_fs_wipe_storage(void) {
         }
 
         if (is_boot) {
-            printf("  Wiping storage '%s' (%u sectors, preserving MBR/kernel LBA 0..2047)...\n",
+            printf("  Wiping storage '%s' (%u sectors, preserving boot/kernel LBA 0..4095)...\n",
                    bdev->name ? bdev->name : "disk", (uint32_t)bdev->total_sectors);
 
-            if (bdev->total_sectors >= 2048) {
-                for (uint64_t lba = 2031; lba < 2048; lba += 8) {
-                    uint16_t count = (2048 - lba < 8) ? (uint16_t)(2048 - lba) : 8;
+            if (bdev->total_sectors >= 4096) {
+                for (uint64_t lba = 4079; lba < 4096; lba += 8) {
+                    uint16_t count = (4096 - lba < 8) ? (uint16_t)(4096 - lba) : 8;
                     block_dev_write(bdev, lba, count, zero_buf);
                 }
             }
 
-            uint64_t end_lba = bdev->total_sectors < 4096 ? bdev->total_sectors : 4096;
-            for (uint64_t lba = 2048; lba < end_lba; lba += 8) {
+            uint64_t end_lba = bdev->total_sectors < 8192 ? bdev->total_sectors : 8192;
+            for (uint64_t lba = 4096; lba < end_lba; lba += 8) {
                 uint16_t count = (end_lba - lba < 8) ? (uint16_t)(end_lba - lba) : 8;
                 block_dev_write(bdev, lba, count, zero_buf);
             }
@@ -983,7 +983,7 @@ void ipo_fs_wipe_storage(void) {
             printf("  Wiping data storage '%s' (%u sectors, full data wipe)...\n",
                    bdev->name ? bdev->name : "disk", (uint32_t)bdev->total_sectors);
 
-            uint64_t sectors_to_wipe = bdev->total_sectors < 2048 ? bdev->total_sectors : 2048;
+            uint64_t sectors_to_wipe = bdev->total_sectors < 4096 ? bdev->total_sectors : 4096;
             for (uint64_t lba = 0; lba < sectors_to_wipe; lba += 8) {
                 uint16_t count = (sectors_to_wipe - lba < 8) ? (uint16_t)(sectors_to_wipe - lba) : 8;
                 block_dev_write(bdev, lba, count, zero_buf);
@@ -1003,7 +1003,7 @@ bool ipo_fs_install(void) {
     const char *target_data_dev = NULL;
     block_device_t *bdev = block_dev_get_list();
     while (bdev) {
-        if (!(bdev->flags & BLOCK_DEV_BOOTABLE) && bdev->total_sectors >= 2048 + 10) {
+        if (!(bdev->flags & BLOCK_DEV_BOOTABLE) && bdev->total_sectors >= 4096 + 10) {
             target_data_dev = bdev->name;
             break;
         }
@@ -1017,13 +1017,13 @@ bool ipo_fs_install(void) {
         printf("[ipo_fs] Disk not detected\n");
         return false;
     }
-    if (pool_capacity < 2048 + 10) {
+    if (pool_capacity < 4096 + 10) {
         printf("[ipo_fs] Disk too small\n");
         return false;
     }
 
-    uint64_t start_lba = 2048;
-    uint64_t total_blocks = pool_capacity - 2048;
+    uint64_t start_lba = 4096;
+    uint64_t total_blocks = pool_capacity - 4096;
     uint64_t total_inodes = total_blocks / 16;
     if (total_inodes == 0) total_inodes = 1;
 

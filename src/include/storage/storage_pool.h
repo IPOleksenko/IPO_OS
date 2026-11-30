@@ -8,15 +8,15 @@
 
 #define STORAGE_POOL_MAGIC               0x504F4F4C /* 'POOL' */
 
-/* Pool metadata lives in LBA 2030..2039 and extended members in 2040..2047
- * (MBR gap before FS_START_LBA = 2048). Kernel image starts at LBA 1. */
-#define STORAGE_POOL_PRIMARY_SB_LBA      2030
-#define STORAGE_POOL_JOURNAL_LBA         2031
+/* Pool metadata lives in LBA 4078..4087 and extended members in 4088..4095
+ * (gap before FS_START_LBA = 4096). Kernel image starts at LBA 34. */
+#define STORAGE_POOL_PRIMARY_SB_LBA      4078
+#define STORAGE_POOL_JOURNAL_LBA         4079
 #define STORAGE_POOL_JOURNAL_SECTORS     8
-#define STORAGE_POOL_BACKUP_SB_LBA       2039
-#define STORAGE_POOL_EXT_MEMBERS_LBA     2040
+#define STORAGE_POOL_BACKUP_SB_LBA       4087
+#define STORAGE_POOL_EXT_MEMBERS_LBA     4088
 #define STORAGE_POOL_EXT_MEMBERS_SECTORS 7
-#define STORAGE_POOL_BACKUP_EXT_LBA      2047
+#define STORAGE_POOL_BACKUP_EXT_LBA      4095
 
 #define STORAGE_POOL_EXT_MAGIC           0x58544D42 /* 'XTMB' */
 #define STORAGE_POOL_MEMBERS_PER_EXT_SEC 10

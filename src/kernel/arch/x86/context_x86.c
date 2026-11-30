@@ -271,6 +271,8 @@ int arch_context_prepare(arch_context_t *ctx,
     return 0;
 }
 
+extern volatile uint8_t g_x86_has_fxsr;
+
 __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vaddr_t new_sp) {
     (void)old_sp;
     (void)new_sp;
@@ -311,13 +313,25 @@ __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vad
         "movl %esp, %ecx\n\t"
         "subl $544, %esp\n\t"
         "andl $-16, %esp\n\t"
+        "cmpb $0, g_x86_has_fxsr\n\t"
+        "jz 1f\n\t"
         "fxsave (%esp)\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "fnsave (%esp)\n\t"
+        "2:\n\t"
         "movl %ecx, 512(%esp)\n\t"
         "movl 24(%ecx), %eax\n\t"
         "movl 28(%ecx), %edx\n\t"
         "movl %esp, (%eax)\n\t"
         "movl %edx, %esp\n\t"
+        "cmpb $0, g_x86_has_fxsr\n\t"
+        "jz 3f\n\t"
         "fxrstor (%esp)\n\t"
+        "jmp 4f\n\t"
+        "3:\n\t"
+        "frstor (%esp)\n\t"
+        "4:\n\t"
         "movl 512(%esp), %esp\n\t"
         "popfl\n\t"
         "popl %edi\n\t"

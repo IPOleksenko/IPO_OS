@@ -403,6 +403,8 @@ void arch_cpu_atomic_patch_bytes(ipo_vaddr_t dst_vaddr, const void *src, ipo_siz
     x86_irq_restore(irq_flags);
 }
 
+volatile uint8_t g_x86_has_fxsr = 0u;
+
 void arch_cpu_enable_fpu_simd(void) {
     ipo_reg_t cr0 = x86_read_cr0();
     cr0 &= ~(ipo_reg_t)(X86_CR0_EM | X86_CR0_TS);
@@ -419,6 +421,7 @@ void arch_cpu_enable_fpu_simd(void) {
                 cr4 |= (ipo_reg_t)X86_CR4_OSXMMEXCPT;
             }
             x86_write_cr4(cr4);
+            g_x86_has_fxsr = 1u;
         }
     }
     x86_fninit();
