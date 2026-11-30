@@ -7,6 +7,7 @@
 #include <driver/ata/ata.h>
 #include <driver/storage/ahci.h>
 #include <driver/storage/virtio_blk.h>
+#include <driver/storage/nvme.h>
 #include <file_system/ipo_fs.h>
 #include <kernel/process.h>
 #include <syscall.h>
@@ -33,7 +34,7 @@
 #include <driver/virtio_gpu.h>
 #include <stdio.h>
 
-#define FS_START_LBA (uint32_t)2048
+#define FS_START_LBA (uint32_t)4096
 
 static void ensure_fs_mounted(void) {
     storage_pool_state_t pool_state = storage_pool_get_state();
@@ -102,6 +103,7 @@ void kmain(ipo_paddr_t handover_paddr) {
     ata_init();
     ahci_init();
     virtio_blk_init();
+    nvme_init();
 
     storage_pool_init();
 

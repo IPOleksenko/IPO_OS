@@ -70,7 +70,7 @@ ASM_BIN_FLAGS := -f bin \
 
 ASM_ELF_FLAGS := -f elf32
 
-LIB_CFLAGS := -m32 -O2 -fno-strict-aliasing -fno-omit-frame-pointer \
+LIB_CFLAGS := -m32 -march=i486 -mtune=generic -mno-sse -mno-mmx -Os -fno-strict-aliasing -fno-omit-frame-pointer \
 	-ffreestanding \
 	-fno-pic -fno-pie \
 	-fno-builtin \
@@ -107,7 +107,8 @@ endif
 
 CPU ?= qemu64,+rdrand
 SMP ?= 4
-MEM ?= 8192
+# Auto-size guest RAM from host MemAvailable so QEMU never OOMs on tighter hosts like WSL
+MEM ?= $(shell awk '/^MemAvailable:/ { avail_mb = int($$2 / 1024); target = int((avail_mb * 60) / 100); target = int(target / 256) * 256; if (target > 8192) target = 8192; if (target < 512) target = 512; print target; exit }' /proc/meminfo 2>/dev/null || echo 2048)
 GPU ?= auto
 
 ifeq ($(GPU),auto)

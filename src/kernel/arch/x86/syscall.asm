@@ -190,6 +190,7 @@ isr_common:
 
 extern timer_irq_handler
 extern irq_common_dispatch
+extern g_x86_has_fxsr
 
 irq_common:
     cld
@@ -215,7 +216,13 @@ irq_common:
     mov ebx, esp
     and esp, 0xFFFFFFF0
     sub esp, 512
+    cmp byte [g_x86_has_fxsr], 0
+    jz .fpu_save_legacy
     fxsave [esp]
+    jmp .fpu_save_done
+.fpu_save_legacy:
+    fnsave [esp]
+.fpu_save_done:
     mov esi, esp
     test eax, eax
     jnz .dispatch_irq
@@ -229,7 +236,13 @@ irq_common:
     call irq_common_dispatch
 .restore:
     mov esp, esi
+    cmp byte [g_x86_has_fxsr], 0
+    jz .fpu_rstor_legacy
     fxrstor [esp]
+    jmp .fpu_rstor_done
+.fpu_rstor_legacy:
+    frstor [esp]
+.fpu_rstor_done:
     mov esp, ebx
     pop gs
     pop fs

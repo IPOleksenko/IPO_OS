@@ -17,6 +17,7 @@ global smp_ipi_isr
 global lm64_smp_ipi_isr
 extern smp_ipi_handler
 extern smp_lapic_base
+extern g_x86_has_fxsr
 
 smp_trampoline_start:
 bits 16
@@ -129,7 +130,13 @@ smp_ipi_isr:
     mov ebp, esp
     and esp, 0xFFFFFFF0
     sub esp, 512
+    cmp byte [g_x86_has_fxsr], 0
+    jz .smp_fpu_save_legacy
     fxsave [esp]
+    jmp .smp_fpu_save_done
+.smp_fpu_save_legacy:
+    fnsave [esp]
+.smp_fpu_save_done:
     mov esi, esp
 
     mov eax, [smp_lapic_base]
@@ -141,7 +148,13 @@ smp_ipi_isr:
     call smp_ipi_handler
 
     mov esp, esi
+    cmp byte [g_x86_has_fxsr], 0
+    jz .smp_fpu_rstor_legacy
     fxrstor [esp]
+    jmp .smp_fpu_rstor_done
+.smp_fpu_rstor_legacy:
+    frstor [esp]
+.smp_fpu_rstor_done:
     mov esp, ebp
 
     pop gs

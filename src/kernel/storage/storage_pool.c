@@ -752,8 +752,8 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
             block_device_t *bdev = block_dev_get_list();
             while (bdev) {
                 bool eligible = (pass == 1) || !(bdev->flags & BLOCK_DEV_BOOTABLE);
-                if (eligible && bdev->total_sectors >= 2048 + 10) {
-                    if ((block_dev_read(bdev, 2048, 1, sec_buf) && memcmp(sec_buf, "IPO_FS", 6) == 0) ||
+                if (eligible && bdev->total_sectors >= 4096 + 10) {
+                    if ((block_dev_read(bdev, 4096, 1, sec_buf) && memcmp(sec_buf, "IPO_FS", 6) == 0) ||
                         (block_dev_read(bdev, 0, 1, sec_buf) && memcmp(sec_buf, "IPO_FS", 6) == 0)) {
                         target_bdev = bdev;
                         break;
@@ -768,7 +768,7 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
         block_device_t *bdev = block_dev_get_list();
         while (bdev) {
             bool eligible = (pass == 1) || !(bdev->flags & BLOCK_DEV_BOOTABLE);
-            if (eligible && bdev->total_sectors >= 2048 + 10) {
+            if (eligible && bdev->total_sectors >= 4096 + 10) {
                 target_bdev = bdev;
                 break;
             }

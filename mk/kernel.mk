@@ -11,6 +11,16 @@ $(BUILD)/kernel/kernel.o: $(SRC)/kernel/kernel.c
 	@mkdir -p $(dir $@)
 	$(CC) $(LIB_CFLAGS) -std=gnu11 -c $< -o $@
 
+HOT_OBJS := \
+	$(BUILD)/kernel/drivers/video/wm.o \
+	$(BUILD)/kernel/drivers/video/vga_gfx.o \
+	$(BUILD)/kernel/drivers/video/virtio_gpu.o \
+	$(BUILD)/kernel/drivers/video/gfx_api.o \
+	$(BUILD)/kernel/drivers/video/color.o \
+	$(BUILD)/kernel/kernel/arch/x86/timer.o
+
+$(HOT_OBJS): LIB_CFLAGS += -O2
+
 $(BUILD)/kernel/%.o: $(SRC)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -MD -c $< -o $@ -std=gnu11 $(LIB_CFLAGS)
