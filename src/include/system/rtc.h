@@ -9,6 +9,7 @@
 #define RTC_SET_MS           1u
 #define RTC_SET_SEC          2u
 #define RTC_SET_DAYS         3u
+#define RTC_SET_NS           4u
 
 typedef enum {
     RTC_OK = 0,
@@ -44,6 +45,7 @@ typedef struct {
     uint32_t minute; /* 0..59 */
     uint32_t second; /* 0..59 */
     uint32_t ms;     /* 0..999 */
+    uint32_t ns;     /* 0..999999999 */
 } rtc_datetime_t;
 
 typedef struct {
@@ -114,6 +116,7 @@ int rtc_get_date_format_buf(char *out_buf, size_t cap);
 void rtc_datetime_init(rtc_datetime_t *dt);
 void rtc_datetime_free(rtc_datetime_t *dt);
 bool rtc_read_hw_datetime(rtc_datetime_t *out_dt, rtc_status_t *out_err);
+char *rtc_get_total_ns_alloc(rtc_status_t *out_err);
 char *rtc_get_total_ms_alloc(rtc_status_t *out_err);
 char *rtc_get_total_sec_alloc(rtc_status_t *out_err);
 char *rtc_get_total_days_alloc(rtc_status_t *out_err);

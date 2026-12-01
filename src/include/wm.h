@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <vga_gfx.h>
+#include <udt/udt_runtime.h>
 
 typedef enum {
     WM_DECOR_DEFAULT = 0, /* title bar + border */
@@ -190,10 +191,8 @@ void wm_set_shape(wm_window_t *win, const uint8_t *mask, uint16_t mw, uint16_t m
 /* Show/hide WM software cursor while win is focused and pointer is in client area */
 void wm_set_cursor_visible(wm_window_t *win, bool visible);
 bool wm_get_cursor_visible(const wm_window_t *win);
-bool wm_set_cursor_scale(int width, int height);
-bool wm_set_cursor_scale_str(const char *w_str, const char *h_str);
-void wm_get_cursor_scale(int *out_width, int *out_height);
-bool wm_get_cursor_scale_str(const char **out_w_str, const char **out_h_str);
+bool wm_set_cursor_scale(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_hw_result_t *out_res);
+bool wm_get_cursor_scale(udt_val_t *out_w, udt_val_t *out_h);
 
 /* Driven from terminal_console loop: reads input, composites, and flips */
 void wm_compositor_tick(void);

@@ -1,4 +1,5 @@
 #include <system/rtc.h>
+#include <system/timer.h>
 #include <ioport.h>
 #include <kernel/irq.h>
 #include <kernel/smp.h>
@@ -106,6 +107,7 @@ static rtc_raw_hw_t s_last_raw = {0};
 static rtc_status_t s_last_error = RTC_ERR_NOT_READY;
 static bool s_epoch_offset_active = false;
 static rtc_bigint_t s_epoch_offset_sec = {0};
+static uint64_t s_rtc_sec_start_ns = 0ULL;
 
 static char *s_time_format = NULL;
 static char *s_date_format = NULL;
@@ -720,6 +722,7 @@ void rtc_datetime_init(rtc_datetime_t *dt) {
     dt->minute = 0u;
     dt->second = 0u;
     dt->ms = 0u;
+    dt->ns = 0u;
 }
 
 void rtc_datetime_free(rtc_datetime_t *dt) {
@@ -739,6 +742,7 @@ static bool rtc_datetime_copy(rtc_datetime_t *dst, const rtc_datetime_t *src) {
     dst->minute = src->minute;
     dst->second = src->second;
     dst->ms = src->ms;
+    dst->ns = src->ns;
     return true;
 }
 
@@ -770,7 +774,8 @@ static uint32_t cal_days_in_month(bool leap, uint32_t month) {
 static bool cal_validate_datetime(const rtc_datetime_t *dt) {
     if (!dt) return false;
     if (dt->month < 1u || dt->month > 12u) return false;
-    if (dt->hour > 23u || dt->minute > 59u || dt->second > 59u || dt->ms > 999u) {
+    if (dt->hour > 23u || dt->minute > 59u || dt->second > 59u ||
+        dt->ms > 999u || dt->ns > 999999999u) {
         return false;
     }
     rtc_bigint_t y;
@@ -888,6 +893,45 @@ fail:
     return false;
 }
 
+static bool cal_datetime_to_total_ns(const rtc_datetime_t *dt, rtc_bigint_t *out_ns) {
+    if (!out_ns) return false;
+    rtc_bigint_t sec;
+    rtc_bigint_init(&sec);
+    if (!cal_datetime_to_totals(dt, NULL, NULL, NULL, &sec, NULL) ||
+        !bi_mul_u32(&sec, 1000000000u) ||
+        !bi_add_i64(&sec, (int64_t)dt->ns) ||
+        !bi_copy(out_ns, &sec)) {
+        rtc_bigint_free(&sec);
+        return false;
+    }
+    rtc_bigint_free(&sec);
+    return true;
+}
+
+static bool cal_total_ns_to_datetime(const rtc_bigint_t *in_ns, rtc_datetime_t *out_dt) {
+    rtc_bigint_t q;
+    rtc_bigint_init(&q);
+    uint32_t ns = 0u, s = 0u, m = 0u, h = 0u;
+    if (!bi_copy(&q, in_ns)) goto fail;
+    if (!bi_divmod_floor_u32(&q, 1000000000u, &ns)) goto fail;
+    if (!bi_divmod_floor_u32(&q, 60u, &s)) goto fail;
+    if (!bi_divmod_floor_u32(&q, 60u, &m)) goto fail;
+    if (!bi_divmod_floor_u32(&q, 24u, &h)) goto fail;
+    if (!cal_days_to_date_bigint(&q, out_dt)) goto fail;
+
+    out_dt->hour = h;
+    out_dt->minute = m;
+    out_dt->second = s;
+    out_dt->ns = ns;
+    out_dt->ms = ns / 1000000u;
+    rtc_bigint_free(&q);
+    return cal_validate_datetime(out_dt);
+
+fail:
+    rtc_bigint_free(&q);
+    return false;
+}
+
 static bool cal_total_ms_to_datetime(const rtc_bigint_t *in_ms, rtc_datetime_t *out_dt) {
     rtc_bigint_t q;
     rtc_bigint_init(&q);
@@ -903,6 +947,7 @@ static bool cal_total_ms_to_datetime(const rtc_bigint_t *in_ms, rtc_datetime_t *
     out_dt->minute = m;
     out_dt->second = s;
     out_dt->ms = ms;
+    out_dt->ns = ms * 1000000u;
     rtc_bigint_free(&q);
     return cal_validate_datetime(out_dt);
 
@@ -911,7 +956,7 @@ fail:
     return false;
 }
 
-static bool cal_total_sec_to_datetime(const rtc_bigint_t *in_sec, uint32_t ms, rtc_datetime_t *out_dt) {
+static bool cal_total_sec_to_datetime(const rtc_bigint_t *in_sec, uint32_t ns, rtc_datetime_t *out_dt) {
     rtc_bigint_t q;
     rtc_bigint_init(&q);
     uint32_t s = 0u, m = 0u, h = 0u;
@@ -924,7 +969,8 @@ static bool cal_total_sec_to_datetime(const rtc_bigint_t *in_sec, uint32_t ms, r
     out_dt->hour = h;
     out_dt->minute = m;
     out_dt->second = s;
-    out_dt->ms = (ms < 1000u) ? ms : 0u;
+    out_dt->ns = (ns < 1000000000u) ? ns : 0u;
+    out_dt->ms = out_dt->ns / 1000000u;
     rtc_bigint_free(&q);
     return cal_validate_datetime(out_dt);
 
@@ -1340,7 +1386,7 @@ static void rtc_irq8_handler(uint8_t irq, void *ctx) {
     spin_unlock_irqrestore(&s_rtc_hw_lock, f);
 }
 
-static bool rtc_sync_from_cmos_locked_helper(bool force_read, uint32_t *out_ms, bool *out_subsec) {
+static bool rtc_sync_from_cmos_locked_helper(bool force_read, uint32_t *out_ns, bool *out_subsec) {
     uint64_t hf = spin_lock_irqsave(&s_rtc_hw_lock);
     bool dirty = s_rtc_uf_dirty;
     uint32_t uf_before = s_rtc_irq8_uf;
@@ -1398,6 +1444,7 @@ static bool rtc_sync_from_cmos_locked_helper(bool force_read, uint32_t *out_ms, 
             s_last_error = RTC_OK;
             if (changed) {
                 s_rtc_generation++;
+                s_rtc_sec_start_ns = timer_nanos();
                 if (no_uf_yet) {
                     uint64_t hf2 = spin_lock_irqsave(&s_rtc_hw_lock);
                     s_rtc_pi_ticks = 0u;
@@ -1414,17 +1461,25 @@ static bool rtc_sync_from_cmos_locked_helper(bool force_read, uint32_t *out_ms, 
     bool stopped = (s_last_raw.reg_b & RTC_B_SET) != 0u ||
                    (s_last_raw.reg_a & RTC_A_DV_MASK) == 0u ||
                    (s_last_raw.reg_a & RTC_A_DV_MASK) >= 0x60u;
-    bool subsec_ok = s_cached_valid && !stopped && s_rtc_irq8_registered &&
-                     (pf > 0u) && ((s_last_raw.reg_b & RTC_B_PIE) != 0u);
+    bool irq_subsec = s_cached_valid && !stopped && s_rtc_irq8_registered &&
+                      (pf > 0u) && ((s_last_raw.reg_b & RTC_B_PIE) != 0u);
+    bool tsc_subsec = s_cached_valid && !stopped && (timer_get_tsc_per_ms() > 0ULL || timer_nanos() > 0ULL);
+    bool subsec_ok = irq_subsec || tsc_subsec;
 
     if (out_subsec) *out_subsec = subsec_ok;
-    if (out_ms) {
+    if (out_ns) {
         if (subsec_ok) {
-            uint32_t div = (pf_rate > 0u) ? pf_rate : 1024u;
-            uint32_t ms = (ticks * 1000u) / div;
-            *out_ms = (ms <= 999u) ? ms : 999u;
+            uint64_t now_ns = timer_nanos();
+            if (s_rtc_sec_start_ns == 0ULL) s_rtc_sec_start_ns = now_ns;
+            uint64_t elapsed = (now_ns >= s_rtc_sec_start_ns) ? (now_ns - s_rtc_sec_start_ns) : 0ULL;
+            if (elapsed == 0ULL && irq_subsec && ticks > 0u) {
+                uint32_t div = (pf_rate > 0u) ? pf_rate : 1024u;
+                elapsed = ((uint64_t)ticks * 1000000000ULL) / div;
+            }
+            if (elapsed > 999999999ULL) elapsed = 999999999ULL;
+            *out_ns = (uint32_t)elapsed;
         } else {
-            *out_ms = 0u;
+            *out_ns = 0u;
         }
     }
     bool ok = s_cached_valid;
@@ -1443,7 +1498,7 @@ static bool fmt_str_contains_subsecond(const char *fmt) {
             continue;
         }
         if (in_quote) continue;
-        if (strncmp(fmt + i, "Ms", 2u) == 0) return true;
+        if (strncmp(fmt + i, "Ms", 2u) == 0 || strncmp(fmt + i, "Ns", 2u) == 0) return true;
     }
     return false;
 }
@@ -1464,7 +1519,7 @@ static int fmt_probe_mm_side(const char *fmt, size_t len, size_t pos, bool forwa
             if (c == ':') return 1;
             if (c == 'H' || c == 'h' || c == 'S') return 1;
             if (c == 'Y' || c == 'D') return -1;
-            if (c == 's' && i >= 2u && fmt[i - 2u] == 'M') return 1;
+            if (c == 's' && i >= 2u && (fmt[i - 2u] == 'M' || fmt[i - 2u] == 'N')) return 1;
         }
     } else {
         for (size_t i = pos + 2u; i < len; i++) {
@@ -1475,7 +1530,7 @@ static int fmt_probe_mm_side(const char *fmt, size_t len, size_t pos, bool forwa
             if (c == ':') return 1;
             if (c == 'H' || c == 'h' || c == 'S') return 1;
             if (fmt_is_date_token_char(c)) return -1;
-            if (c == 'M' && i + 1u < len && fmt[i + 1u] == 's') return 1;
+            if ((c == 'M' || c == 'N') && i + 1u < len && fmt[i + 1u] == 's') return 1;
         }
     }
     return 0;
@@ -1509,7 +1564,9 @@ static rtc_mm_kind_t fmt_classify_mm(const char *fmt, size_t pos) {
 static size_t fmt_match_token(const char *p) {
     if (strncmp(p, "YYYY", 4u) == 0) return 4u;
     if (strncmp(p, "MsMs", 4u) == 0) return 4u;
+    if (strncmp(p, "NsNs", 4u) == 0) return 4u;
     if (strncmp(p, "TMS",  3u) == 0) return 3u;
+    if (strncmp(p, "TNS",  3u) == 0) return 3u;
     if (strncmp(p, "YY",   2u) == 0) return 2u;
     if (strncmp(p, "MO",   2u) == 0) return 2u;
     if (strncmp(p, "Mo",   2u) == 0) return 2u;
@@ -1519,6 +1576,7 @@ static size_t fmt_match_token(const char *p) {
     if (strncmp(p, "hh",   2u) == 0) return 2u;
     if (strncmp(p, "SS",   2u) == 0) return 2u;
     if (strncmp(p, "Ms",   2u) == 0) return 2u;
+    if (strncmp(p, "Ns",   2u) == 0) return 2u;
     if (strncmp(p, "AM",   2u) == 0) return 2u;
     if (strncmp(p, "PM",   2u) == 0) return 2u;
     if (strncmp(p, "TT",   2u) == 0) return 2u;
@@ -1585,16 +1643,17 @@ static char *rtc_format_datetime_internal(const rtc_datetime_t *dt, const char *
         return NULL;
     }
 
-    bool need_totals = (strstr(fmt, "TMS") != NULL || strstr(fmt, "TS") != NULL ||
-                        strstr(fmt, "TM")  != NULL || strstr(fmt, "TH") != NULL ||
-                        strstr(fmt, "TD")  != NULL);
+    bool need_totals = (strstr(fmt, "TNS") != NULL || strstr(fmt, "TMS") != NULL ||
+                        strstr(fmt, "TS") != NULL || strstr(fmt, "TM")  != NULL ||
+                        strstr(fmt, "TH") != NULL || strstr(fmt, "TD")  != NULL);
 
-    rtc_bigint_t t_days, t_hours, t_mins, t_secs, t_ms, year_bi;
+    rtc_bigint_t t_days, t_hours, t_mins, t_secs, t_ms, t_ns, year_bi;
     rtc_bigint_init(&t_days);
     rtc_bigint_init(&t_hours);
     rtc_bigint_init(&t_mins);
     rtc_bigint_init(&t_secs);
     rtc_bigint_init(&t_ms);
+    rtc_bigint_init(&t_ns);
     rtc_bigint_init(&year_bi);
 
     year_bi.negative = dt->negative_year && !bu_is_zero(&dt->year_mag);
@@ -1603,7 +1662,9 @@ static char *rtc_format_datetime_internal(const rtc_datetime_t *dt, const char *
         goto cleanup;
     }
 
-    if (need_totals && !cal_datetime_to_totals(dt, &t_days, &t_hours, &t_mins, &t_secs, &t_ms)) {
+    if (need_totals &&
+        (!cal_datetime_to_totals(dt, &t_days, &t_hours, &t_mins, &t_secs, &t_ms) ||
+         !cal_datetime_to_total_ns(dt, &t_ns))) {
         if (out_err) *out_err = RTC_ERR_NOMEM;
         goto cleanup;
     }
@@ -1647,8 +1708,17 @@ static char *rtc_format_datetime_internal(const rtc_datetime_t *dt, const char *
                 break;
             }
             sb_append_uint(&sb, dt->ms, 3u, true);
+        } else if (tlen == 4u && strncmp(p, "NsNs", 4u) == 0) {
+            if (require_hw_subsec && !subsec_avail) {
+                sb.failed = true;
+                if (out_err) *out_err = RTC_ERR_NO_SUBSECOND;
+                break;
+            }
+            sb_append_uint(&sb, dt->ns, 9u, true);
         } else if (tlen == 3u && strncmp(p, "TMS", 3u) == 0) {
             sb_append_bigint_pad(&sb, &t_ms, 1u);
+        } else if (tlen == 3u && strncmp(p, "TNS", 3u) == 0) {
+            sb_append_bigint_pad(&sb, &t_ns, 1u);
         } else if (tlen == 2u && strncmp(p, "YY", 2u) == 0) {
             uint32_t yy = bi_mod_u32(&year_bi, 100u);
             sb_append_uint(&sb, yy, 2u, true);
@@ -1677,6 +1747,13 @@ static char *rtc_format_datetime_internal(const rtc_datetime_t *dt, const char *
                 break;
             }
             sb_append_uint(&sb, dt->ms, 1u, false);
+        } else if (tlen == 2u && strncmp(p, "Ns", 2u) == 0) {
+            if (require_hw_subsec && !subsec_avail) {
+                sb.failed = true;
+                if (out_err) *out_err = RTC_ERR_NO_SUBSECOND;
+                break;
+            }
+            sb_append_uint(&sb, dt->ns, 1u, false);
         } else if (tlen == 2u && (strncmp(p, "AM", 2u) == 0 ||
                                   strncmp(p, "PM", 2u) == 0 ||
                                   strncmp(p, "TT", 2u) == 0)) {
@@ -1723,6 +1800,7 @@ static char *rtc_format_datetime_internal(const rtc_datetime_t *dt, const char *
     rtc_bigint_free(&t_mins);
     rtc_bigint_free(&t_secs);
     rtc_bigint_free(&t_ms);
+    rtc_bigint_free(&t_ns);
     rtc_bigint_free(&year_bi);
     return res;
 
@@ -1732,6 +1810,7 @@ cleanup:
     rtc_bigint_free(&t_mins);
     rtc_bigint_free(&t_secs);
     rtc_bigint_free(&t_ms);
+    rtc_bigint_free(&t_ns);
     rtc_bigint_free(&year_bi);
     return NULL;
 }
@@ -1864,9 +1943,16 @@ static bool parse_time_token(const char *s, size_t len, uint32_t *out_h,
     if (nparts < 2u || nparts > (dot ? 3u : 4u)) goto cleanup;
     if (dot) {
         if (dot + 1u >= end) goto cleanup;
-        if (!parse_u32_range(dot + 1u, (size_t)(end - (dot + 1u)), 0u, 999u, &parts[3])) {
+        size_t flen = (size_t)(end - (dot + 1u));
+        if (flen > 9u) goto cleanup;
+        uint32_t frac = 0u;
+        if (!parse_u32_range(dot + 1u, flen, 0u, 999999999u, &frac)) {
             goto cleanup;
         }
+        for (size_t k = flen; k < 9u; k++) frac *= 10u;
+        parts[3] = frac;
+    } else if (nparts == 4u) {
+        parts[3] *= 1000000u;
     }
 
     uint32_t h = parts[0];
@@ -1903,7 +1989,7 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
         return false;
     }
 
-    if (kind == RTC_SET_MS || kind == RTC_SET_SEC || kind == RTC_SET_DAYS) {
+    if (kind == RTC_SET_NS || kind == RTC_SET_MS || kind == RTC_SET_SEC || kind == RTC_SET_DAYS) {
         char *copy = (char *)kmalloc(len + 1u);
         if (!copy) {
             if (out_err) *out_err = RTC_ERR_NOMEM;
@@ -1923,7 +2009,9 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
         }
 
         bool ok = false;
-        if (kind == RTC_SET_MS) {
+        if (kind == RTC_SET_NS) {
+            ok = cal_total_ns_to_datetime(&v, out_dt);
+        } else if (kind == RTC_SET_MS) {
             ok = cal_total_ms_to_datetime(&v, out_dt);
         } else if (kind == RTC_SET_SEC) {
             ok = cal_total_sec_to_datetime(&v, 0u, out_dt);
@@ -1934,6 +2022,7 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
                 out_dt->minute = base->minute;
                 out_dt->second = base->second;
                 out_dt->ms = base->ms;
+                out_dt->ns = base->ns;
             }
         }
         rtc_bigint_free(&v);
@@ -1968,9 +2057,9 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
         bool neg_y = false;
         rtc_biguint_t y_mag;
         bu_init(&y_mag);
-        uint32_t m = 0u, d = 0u, hh = 0u, mm = 0u, ss = 0u, ms = 0u;
+        uint32_t m = 0u, d = 0u, hh = 0u, mm = 0u, ss = 0u, ns = 0u;
         bool ok = parse_date_token(spec, dlen, &neg_y, &y_mag, &m, &d) &&
-                  parse_time_token(ts, tlen, &hh, &mm, &ss, &ms) &&
+                  parse_time_token(ts, tlen, &hh, &mm, &ss, &ns) &&
                   bu_copy(&out_dt->year_mag, &y_mag);
         bu_free(&y_mag);
         if (!ok) {
@@ -1983,7 +2072,8 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
         out_dt->hour = hh;
         out_dt->minute = mm;
         out_dt->second = ss;
-        out_dt->ms = ms;
+        out_dt->ns = ns;
+        out_dt->ms = ns / 1000000u;
         if (!cal_validate_datetime(out_dt)) {
             if (out_err) *out_err = RTC_ERR_INVALID_DATETIME;
             return false;
@@ -2017,15 +2107,16 @@ static bool parse_datetime_spec_against_base(const char *spec, uint32_t kind,
 
     /* Check single time token */
     if (rtc_memchr(spec, ':', len)) {
-        uint32_t hh = 0u, mm = 0u, ss = 0u, ms = 0u;
-        if (!parse_time_token(spec, len, &hh, &mm, &ss, &ms)) {
+        uint32_t hh = 0u, mm = 0u, ss = 0u, ns = 0u;
+        if (!parse_time_token(spec, len, &hh, &mm, &ss, &ns)) {
             if (out_err) *out_err = RTC_ERR_INVALID_DATETIME;
             return false;
         }
         out_dt->hour = hh;
         out_dt->minute = mm;
         out_dt->second = ss;
-        out_dt->ms = ms;
+        out_dt->ns = ns;
+        out_dt->ms = ns / 1000000u;
         if (!cal_validate_datetime(out_dt)) {
             if (out_err) *out_err = RTC_ERR_INVALID_DATETIME;
             return false;
@@ -2100,35 +2191,40 @@ static bool cal_add_unit(const rtc_datetime_t *base, const char *unit,
         return true;
     }
 
-    uint32_t ms_factor = 0u;
-    if (rtc_strieq(unit, "ms") || rtc_strieq(unit, "msec") || rtc_strieq(unit, "millisecond") || rtc_strieq(unit, "milliseconds")) {
-        ms_factor = 1u;
+    uint32_t mul1 = 1u, mul2 = 1u;
+    if (rtc_strieq(unit, "ns") || rtc_strieq(unit, "nsec") || rtc_strieq(unit, "nsecs") || rtc_strieq(unit, "nanosecond") || rtc_strieq(unit, "nanoseconds")) {
+        mul1 = 1u;
+    } else if (rtc_strieq(unit, "us") || rtc_strieq(unit, "usec") || rtc_strieq(unit, "usecs") || rtc_strieq(unit, "microsecond") || rtc_strieq(unit, "microseconds")) {
+        mul1 = 1000u;
+    } else if (rtc_strieq(unit, "ms") || rtc_strieq(unit, "msec") || rtc_strieq(unit, "millisecond") || rtc_strieq(unit, "milliseconds")) {
+        mul1 = 1000000u;
     } else if (rtc_strieq(unit, "s") || rtc_strieq(unit, "sec") || rtc_strieq(unit, "secs") || rtc_strieq(unit, "second") || rtc_strieq(unit, "seconds")) {
-        ms_factor = 1000u;
+        mul1 = 1000000000u;
     } else if (rtc_strieq(unit, "m") || rtc_strieq(unit, "min") || rtc_strieq(unit, "mins") || rtc_strieq(unit, "minute") || rtc_strieq(unit, "minutes")) {
-        ms_factor = 60u * 1000u;
+        mul1 = 60u; mul2 = 1000000000u;
     } else if (rtc_strieq(unit, "h") || rtc_strieq(unit, "hr") || rtc_strieq(unit, "hrs") || rtc_strieq(unit, "hour") || rtc_strieq(unit, "hours")) {
-        ms_factor = 3600u * 1000u;
+        mul1 = 3600u; mul2 = 1000000000u;
     } else if (rtc_strieq(unit, "d") || rtc_strieq(unit, "day") || rtc_strieq(unit, "days")) {
-        ms_factor = 86400u * 1000u;
+        mul1 = 86400u; mul2 = 1000000000u;
     } else if (rtc_strieq(unit, "w") || rtc_strieq(unit, "wk") || rtc_strieq(unit, "wks") || rtc_strieq(unit, "week") || rtc_strieq(unit, "weeks")) {
-        ms_factor = 7u * 86400u * 1000u;
+        mul1 = 7u * 86400u; mul2 = 1000000000u;
     } else {
         rtc_bigint_free(&amt);
         if (out_err) *out_err = RTC_ERR_INVALID_ARG;
         return false;
     }
 
-    rtc_bigint_t total_ms;
-    rtc_bigint_init(&total_ms);
-    if (!cal_datetime_to_totals(base, NULL, NULL, NULL, NULL, &total_ms) ||
-        !bi_mul_u32(&amt, ms_factor) ||
-        !bi_add_signed(&total_ms, &total_ms, &amt) ||
-        !cal_total_ms_to_datetime(&total_ms, out_dt)) {
-        rtc_bigint_free(&total_ms);
+    rtc_bigint_t total_ns;
+    rtc_bigint_init(&total_ns);
+    if (!cal_datetime_to_total_ns(base, &total_ns) ||
+        (mul1 > 1u && !bi_mul_u32(&amt, mul1)) ||
+        (mul2 > 1u && !bi_mul_u32(&amt, mul2)) ||
+        !bi_add_signed(&total_ns, &total_ns, &amt) ||
+        !cal_total_ns_to_datetime(&total_ns, out_dt)) {
+        rtc_bigint_free(&total_ns);
         goto oom;
     }
-    rtc_bigint_free(&total_ms);
+    rtc_bigint_free(&total_ns);
     rtc_bigint_free(&amt);
     return true;
 
@@ -2347,8 +2443,8 @@ bool rtc_read_hw_datetime(rtc_datetime_t *out_dt, rtc_status_t *out_err) {
         return false;
     }
 
-    uint32_t ms = 0u;
-    bool ok = rtc_sync_from_cmos_locked_helper(false, &ms, NULL);
+    uint32_t ns = 0u;
+    bool ok = rtc_sync_from_cmos_locked_helper(false, &ns, NULL);
 
     rtc_hw_fields_t hw;
     bool have_offset = false;
@@ -2371,7 +2467,8 @@ bool rtc_read_hw_datetime(rtc_datetime_t *out_dt, rtc_status_t *out_err) {
     out_dt->hour = hw.hour;
     out_dt->minute = hw.minute;
     out_dt->second = hw.second;
-    out_dt->ms = ms;
+    out_dt->ns = ns;
+    out_dt->ms = ns / 1000000u;
 
     if (!cal_validate_datetime(out_dt)) {
         rtc_bigint_free(&offset_copy);
@@ -2389,7 +2486,7 @@ bool rtc_read_hw_datetime(rtc_datetime_t *out_dt, rtc_status_t *out_err) {
 
         bool conv_ok = cal_datetime_to_totals(out_dt, NULL, NULL, NULL, &hw_sec, NULL) &&
                        bi_add_signed(&logical_sec, &hw_sec, &offset_copy) &&
-                       cal_total_sec_to_datetime(&logical_sec, ms, &logical_dt);
+                       cal_total_sec_to_datetime(&logical_sec, ns, &logical_dt);
         rtc_bigint_free(&hw_sec);
         rtc_bigint_free(&logical_sec);
         rtc_bigint_free(&offset_copy);
@@ -2561,6 +2658,10 @@ int rtc_get_date_format_buf(char *out_buf, size_t cap) {
     char *s = rtc_get_date_format_alloc();
     size_t len = s ? strlen(s) : 0u;
     return rtc_copy_str_into_caller_buf(s, len, RTC_ERR_NOMEM, out_buf, cap);
+}
+
+char *rtc_get_total_ns_alloc(rtc_status_t *out_err) {
+    return rtc_format_alloc("TNS", NULL, out_err);
 }
 
 char *rtc_get_total_ms_alloc(rtc_status_t *out_err) {

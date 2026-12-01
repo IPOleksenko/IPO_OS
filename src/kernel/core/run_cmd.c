@@ -234,10 +234,31 @@ static void cmd_strip_redundant_run(run_cmd_t *c) {
     }
 }
 
+static bool cmd_is_loader_name(const char *argv0) {
+    if (!argv0) return false;
+    const char *base = argv0;
+    for (const char *p = argv0; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    return (strcmp(base, "elf_loader") == 0 ||
+            strcmp(base, "elf_loader.bin") == 0 ||
+            strcmp(base, "elf64_loader") == 0 ||
+            strcmp(base, "elf64_loader.bin") == 0);
+}
+
 static bool cmd_prepend_return_args(run_cmd_t *cmd,
                                     const process_return_value_t *last_val,
                                     int last_exit_code) {
     if (cmd->argc == 0) return true;
+
+    int insert_idx = 1;
+    if (cmd_is_loader_name(cmd->argv[0]) && cmd->argc >= 2) {
+        int j = 1;
+        while (j < cmd->argc - 1 && cmd->argv[j] && cmd->argv[j][0] == '-') {
+            j++;
+        }
+        insert_idx = j + 1;
+    }
 
     uint32_t pass_count = 0;
     char **pass_args = NULL;
@@ -273,22 +294,24 @@ static bool cmd_prepend_return_args(run_cmd_t *cmd,
         return false;
     }
 
-    new_argv[0] = cmd->argv[0];
+    for (int j = 0; j < insert_idx; j++) {
+        new_argv[j] = cmd->argv[j];
+    }
     for (uint32_t k = 0; k < pass_count; k++) {
         const char *src = pass_args[k] ? pass_args[k] : "";
         size_t slen = strlen(src);
         char *copy = kmalloc(slen + 1);
         if (!copy) {
             if (exit_buf) kfree(exit_buf);
-            for (uint32_t r = 0; r < k; r++) kfree(new_argv[1 + r]);
+            for (uint32_t r = 0; r < k; r++) kfree(new_argv[insert_idx + (int)r]);
             kfree(new_argv);
             return false;
         }
         memcpy(copy, src, slen + 1);
-        new_argv[1 + k] = copy;
+        new_argv[insert_idx + (int)k] = copy;
     }
     if (exit_buf) kfree(exit_buf);
-    for (int j = 1; j < cmd->argc; j++) {
+    for (int j = insert_idx; j < cmd->argc; j++) {
         new_argv[pass_count + (uint32_t)j] = cmd->argv[j];
     }
     new_argv[new_argc] = NULL;
@@ -448,6 +471,7 @@ static int exec_stage(run_stage_t *stage, const process_return_value_t *prev_ret
     }
 
     int total_procs = 0;
+    bool any_failed = false;
     process_t **procs = kmalloc((size_t)stage->count * sizeof(process_t *));
     if (!procs) return RUN_ERROR;
     int *wins = kmalloc((size_t)stage->count * sizeof(int));
@@ -462,6 +486,7 @@ static int exec_stage(run_stage_t *stage, const process_return_value_t *prev_ret
         char *path = resolve_command_path(cmd->argv[0]);
         if (!path) {
             printf("run: program not found: %s\n", cmd->argv[0]);
+            any_failed = true;
             continue;
         }
         process_t *proc = process_spawn(path, cmd->argc, cmd->argv);
@@ -469,6 +494,8 @@ static int exec_stage(run_stage_t *stage, const process_return_value_t *prev_ret
         if (proc) {
             wins[total_procs] = cmd->window;
             procs[total_procs++] = proc;
+        } else {
+            any_failed = true;
         }
     }
 
@@ -482,7 +509,7 @@ static int exec_stage(run_stage_t *stage, const process_return_value_t *prev_ret
                 process_print_batch_return_value(k);
             }
         }
-        stage_exit = process_get_batch_exit_code(total_procs - 1);
+        stage_exit = any_failed ? RUN_ERROR : process_get_batch_exit_code(total_procs - 1);
     }
 
     kfree(wins);
@@ -534,7 +561,11 @@ int run_cmd_execute(const char *cmdline) {
                                has_pipe_input, &ran_proc);
 
         has_pipe_input = plan.stages[s].pipe_to_next;
-        if (has_pipe_input && ran_proc) {
+        if (has_pipe_input) {
+            if (!ran_proc) {
+                process_return_val_reset(&last_ret);
+                break;
+            }
             const process_return_value_t *cur_ret = process_get_last_return_value();
             if (cur_ret) {
                 process_return_val_copy(&last_ret, cur_ret);

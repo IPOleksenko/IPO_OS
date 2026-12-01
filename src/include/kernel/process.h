@@ -349,6 +349,8 @@ void process_demand_load_finish(process_t *proc);
 
 void process_set_return_format(process_t *proc, const char *fmt);
 const char *process_get_return_format(const process_t *proc);
+bool process_has_explicit_return(const process_t *proc);
+void process_set_proc_exit_code(process_t *proc, int code);
 
 int binfmt_register(const char *name, const uint8_t *magic, uint32_t magic_len, uint32_t offset, const char *runner_path);
 int binfmt_unregister(const char *name);

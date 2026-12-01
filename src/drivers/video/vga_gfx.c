@@ -1037,46 +1037,109 @@ static char *vga_gfx_fmt_int_dyn(char **buf, size_t *cap, int val) {
     return *buf;
 }
 
-bool vga_gfx_set_resolution(int width, int height) {
-    if (width <= 0 || height <= 0) return false;
-    char *wb = (char *)kmalloc(32u);
-    char *hb = (char *)kmalloc(32u);
+static udt_val_t s_req_w_udt = { .kind = UDT_KIND_UINT, .cell_bytes = 4u, .cell_count = 0u };
+static udt_val_t s_req_h_udt = { .kind = UDT_KIND_UINT, .cell_bytes = 4u, .cell_count = 0u };
+
+void vga_gfx_get_requested_resolution_udt(udt_val_t *out_w, udt_val_t *out_h) {
+    vga_gfx_lock();
+    if (out_w) {
+        if (s_req_w_udt.cells) udt_assign(out_w, s_req_w_udt);
+        else udt_assign(out_w, udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)requested_gfx_width));
+    }
+    if (out_h) {
+        if (s_req_h_udt.cells) udt_assign(out_h, s_req_h_udt);
+        else udt_assign(out_h, udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)requested_gfx_height));
+    }
+    vga_gfx_unlock();
+}
+
+bool vga_gfx_set_resolution(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_hw_result_t *out_res) {
+    if (!s_gfx_initialized) vga_gfx_init();
+    if (!w_udt || !h_udt || w_udt->oom_error || h_udt->oom_error || !w_udt->cells || !h_udt->cells) {
+        if (out_res) out_res->status = UDT_HW_ERR_INVALID;
+        return false;
+    }
+
+    /* Preserve full UDT representation without truncation */
+    vga_gfx_lock();
+    udt_assign(&s_req_w_udt, *w_udt);
+    udt_assign(&s_req_h_udt, *h_udt);
+    if (out_res) {
+        udt_assign(&out_res->preserved_value, *w_udt);
+    }
+
+    const char *dev_name = "VGA-Text/Mode13h";
+    uint32_t proto_bits = 16u;
+    if (vbe_bga_is_available()) {
+        dev_name = "BGA/VBE";
+        proto_bits = 16u;
+    } else if (virtio_gpu_scanout_has_display()) {
+        dev_name = "VirtIO-GPU";
+        proto_bits = 32u;
+    }
+    if (out_res) {
+        out_res->device_name = dev_name;
+        out_res->protocol_bits = proto_bits;
+    }
+
+    /* Hardware interface encoding check */
+    uint32_t enc_w = 0u, enc_h = 0u;
+    udt_hw_status_t st_w = (proto_bits == 16u)
+        ? udt_hw_encode_u16(w_udt, (uint16_t *)&enc_w)
+        : udt_hw_encode_u32(w_udt, &enc_w);
+    udt_hw_status_t st_h = (proto_bits == 16u)
+        ? udt_hw_encode_u16(h_udt, (uint16_t *)&enc_h)
+        : udt_hw_encode_u32(h_udt, &enc_h);
+
+    if (st_w != UDT_HW_OK || st_h != UDT_HW_OK || enc_w == 0u || enc_h == 0u) {
+        if (out_res) out_res->status = (st_w != UDT_HW_OK) ? st_w : st_h;
+        vga_gfx_unlock();
+        return false;
+    }
+
+    size_t wb_cap = 32u, hb_cap = 32u;
+    char *wb = (char *)kmalloc(wb_cap);
+    char *hb = (char *)kmalloc(hb_cap);
     if (!wb || !hb) {
         if (wb) kfree(wb);
         if (hb) kfree(hb);
+        if (out_res) out_res->status = UDT_HW_ERR_OOM;
+        vga_gfx_unlock();
         return false;
     }
-    snprintf(wb, 32u, "%d", width);
-    snprintf(hb, 32u, "%d", height);
-    bool ok = vga_gfx_apply_resolution_common(wb, hb, (uint64_t)(uint32_t)width, (uint64_t)(uint32_t)height);
+    udt_to_dec_str(*w_udt, wb, wb_cap);
+    udt_to_dec_str(*h_udt, hb, hb_cap);
+    vga_gfx_unlock();
+
+    bool ok = vga_gfx_apply_resolution_common(wb, hb, (uint64_t)enc_w, (uint64_t)enc_h);
     kfree(wb);
     kfree(hb);
+    if (out_res) out_res->status = ok ? UDT_HW_OK : UDT_HW_ERR_DEVICE_REJECTED;
     return ok;
 }
 
-bool vga_gfx_set_resolution_str(const char *w_str, const char *h_str) {
-    uint64_t vw = 0u, vh = 0u;
-    if (!vga_gfx_parse_dec_u64_sat(w_str, &vw) || !vga_gfx_parse_dec_u64_sat(h_str, &vh)) {
-        return false;
-    }
-    return vga_gfx_apply_resolution_common(w_str, h_str, vw, vh);
-}
+static void vga_gfx_get_resolution_raw(int *out_w, int *out_h);
 
-void vga_gfx_get_resolution_str(const char **out_w_str, const char **out_h_str) {
-    if (s_res_w_str && s_res_h_str) {
-        if (out_w_str) *out_w_str = s_res_w_str;
-        if (out_h_str) *out_h_str = s_res_h_str;
-        return;
-    }
+void vga_gfx_get_resolution(udt_val_t *out_w, udt_val_t *out_h) {
     int w = 0, h = 0;
-    vga_gfx_get_resolution(&w, &h);
-    const char *ws = vga_gfx_fmt_int_dyn(&s_res_w_buf, &s_res_w_buf_cap, w);
-    const char *hs = vga_gfx_fmt_int_dyn(&s_res_h_buf, &s_res_h_buf_cap, h);
-    if (out_w_str) *out_w_str = ws;
-    if (out_h_str) *out_h_str = hs;
+    vga_gfx_get_resolution_raw(&w, &h);
+    if (out_w) {
+        udt_val_t v = (s_res_w_str)
+            ? udt_from_dec_str(UDT_KIND_UINT, s_res_w_str)
+            : udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)(w > 0 ? w : 0));
+        udt_assign(out_w, v);
+        udt_val_destroy(&v);
+    }
+    if (out_h) {
+        udt_val_t v = (s_res_h_str)
+            ? udt_from_dec_str(UDT_KIND_UINT, s_res_h_str)
+            : udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)(h > 0 ? h : 0));
+        udt_assign(out_h, v);
+        udt_val_destroy(&v);
+    }
 }
 
-void vga_gfx_get_resolution(int *out_w, int *out_h) {
+static void vga_gfx_get_resolution_raw(int *out_w, int *out_h) {
     if (!s_gfx_initialized) vga_gfx_init();
     if (vbe_bga_is_enabled()) {
         if (out_w) *out_w = vbe_bga_get_width();

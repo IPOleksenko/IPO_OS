@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <wm.h>
 #include <syscall.h>
+#include <udt/udt_runtime.h>
 #include <driver/input/mouse.h>
 #include <driver/audio_core.h>
 #include <ioport.h>
@@ -1414,10 +1415,11 @@ static char *format_hex_dynamic(uint64_t val) {
 static bool is_valid_string_pointer(const void *ptr, uint32_t *out_len) {
     if (out_len) *out_len = 0;
     if (!ptr) return false;
-    uint32_t addr = (uint32_t)(uintptr_t)ptr;
-    if (addr < 0x1000) return false;
+    uint64_t addr = (uint64_t)(uintptr_t)ptr;
+    if (addr < 0x1000ULL) return false;
 
-    if (!memory_map_is_valid_ram(addr, 1)) {
+    if (!ipo_syscall_user_buf_ok(ptr, 1u) &&
+        (addr > 0xFFFFFFFFULL || !memory_map_is_valid_ram((uint32_t)addr, 1))) {
         return false;
     }
 
@@ -1428,12 +1430,15 @@ static bool is_valid_string_pointer(const void *ptr, uint32_t *out_len) {
 
     uint32_t len = 0;
     for (;;) {
-        if (addr > UINT32_MAX - len) {
+        if (addr > UINT64_MAX - len) {
             return false;
         }
         /* Re-check RAM validity on each 4 KiB page crossing */
-        if (len > 0 && ((addr + len) & 0xFFF) == 0) {
-            if (!memory_map_is_valid_ram(addr + len, 1)) {
+        if (len > 0 && ((addr + len) & 0xFFFULL) == 0) {
+            uint64_t paddr = addr + len;
+            const void *pptr = (const void *)(uintptr_t)paddr;
+            if (!ipo_syscall_user_buf_ok(pptr, 1u) &&
+                (paddr > 0xFFFFFFFFULL || !memory_map_is_valid_ram((uint32_t)paddr, 1))) {
                 return false;
             }
         }
@@ -2428,13 +2433,15 @@ static void process_trampoline(void) {
 
     serial_printf("[process] pid=%u start trampoline\n", proc->pid);
 
-    size_t struct_buf_cap = 512;
+    size_t struct_buf_cap = 8192;
     uint8_t *struct_buf = (uint8_t*)kmalloc(struct_buf_cap);
     if (struct_buf) memset(struct_buf, 0xDD, struct_buf_cap);
 
     bool is_struct = is_entry_struct_return((void*)proc->entry_point);
     ipo_reg_t ret_eax = 0;
     ipo_reg_t ret_edx = 0;
+    long double ret_ld = 0.0L;
+    bool has_fpu_ret = false;
 
     if (proc->entry_point != 0) {
         process_thread_t *cur_th = process_get_current_thread();
@@ -2448,10 +2455,10 @@ static void process_trampoline(void) {
                       proc->pid, (unsigned long long)proc->entry_point,
                       (unsigned long long)saved_sp, (int)is_struct);
 
-        arch_context_exec_user_entry(
+        arch_context_exec_user_entry_fpu(
             proc->entry_point, struct_buf, is_struct,
             proc->argc, argv, default_env,
-            &ret_eax, &ret_edx);
+            &ret_eax, &ret_edx, &ret_ld, &has_fpu_ret);
     }
 
     if (!proc->return_val_explicit) {
@@ -2547,6 +2554,10 @@ static void process_trampoline(void) {
                     kfree(c_arg);
                 }
             } else if (embedded_fmt && (strcmp(embedded_fmt, "float") == 0 || strcmp(embedded_fmt, "f") == 0)) {
+                if (has_fpu_ret) {
+                    float ftmp = (float)ret_ld;
+                    memcpy(&ret_eax, &ftmp, sizeof(ftmp));
+                }
                 proc->return_val.type = PROC_RET_INT;
                 process_return_val_set_type_name(&proc->return_val, "float");
                 proc->return_val.int_val = (int32_t)ret_eax;
@@ -2560,6 +2571,13 @@ static void process_trampoline(void) {
                     kfree(f_str);
                 }
             } else if (embedded_fmt && (strcmp(embedded_fmt, "double") == 0 || strcmp(embedded_fmt, "d") == 0)) {
+                if (has_fpu_ret) {
+                    double dtmp = (double)ret_ld;
+                    uint64_t dbits_tmp = 0ULL;
+                    memcpy(&dbits_tmp, &dtmp, sizeof(dbits_tmp));
+                    ret_eax = (ipo_reg_t)(uint32_t)dbits_tmp;
+                    ret_edx = (ipo_reg_t)(uint32_t)(dbits_tmp >> 32);
+                }
                 uint64_t d_bits = ((uint64_t)ret_edx << 32) | ret_eax;
                 proc->return_val.type = PROC_RET_INT;
                 process_return_val_set_type_name(&proc->return_val, "double");
@@ -2573,6 +2591,48 @@ static void process_trampoline(void) {
                     process_return_val_add_arg(&proc->return_val, d_str);
                     kfree(d_str);
                 }
+            } else if (embedded_fmt && (strcmp(embedded_fmt, "long double") == 0 || strcmp(embedded_fmt, "ld") == 0)) {
+                udt_val_t ld_u = udt_make_fld(UDT_KIND_LDOUBLE, has_fpu_ret ? ret_ld : 0.0L);
+                size_t dlen = udt_to_dec_str(ld_u, NULL, 0u);
+                char *dbuf = (char *)kmalloc(dlen + 1u);
+                proc->return_val.type = PROC_RET_STRING;
+                process_return_val_set_type_name(&proc->return_val, "long double");
+                proc->return_val.int_val = (int32_t)udt_to_i64_abi(ld_u);
+                proc->exit_code = proc->return_val.int_val;
+                if (dbuf) {
+                    udt_to_dec_str(ld_u, dbuf, dlen + 1u);
+                    process_return_val_set_str(&proc->return_val, dbuf);
+                    process_return_val_add_arg(&proc->return_val, dbuf);
+                    kfree(dbuf);
+                }
+                udt_val_destroy(&ld_u);
+            } else if (embedded_fmt && (strcmp(embedded_fmt, "unsigned") == 0 || strcmp(embedded_fmt, "unsigned int") == 0 ||
+                                        strcmp(embedded_fmt, "uint32_t") == 0 || strcmp(embedded_fmt, "unsigned long") == 0)) {
+                proc->return_val.type = PROC_RET_INT;
+                process_return_val_set_type_name(&proc->return_val, embedded_fmt);
+                proc->return_val.int_val = (int32_t)ret_eax;
+                proc->return_val.raw_eax = ret_eax;
+                proc->return_val.raw_edx = ret_edx;
+                proc->exit_code = (int32_t)ret_eax;
+                char ubuf[16];
+                snprintf(ubuf, sizeof(ubuf), "%u", (unsigned int)ret_eax);
+                process_return_val_set_str(&proc->return_val, ubuf);
+                process_return_val_add_arg(&proc->return_val, ubuf);
+            } else if (embedded_fmt && (strcmp(embedded_fmt, "long long") == 0 || strcmp(embedded_fmt, "int64_t") == 0 ||
+                                        strcmp(embedded_fmt, "unsigned long long") == 0 || strcmp(embedded_fmt, "uint64_t") == 0)) {
+                uint64_t v64 = ((uint64_t)ret_edx << 32) | (uint64_t)ret_eax;
+                bool is_u = (embedded_fmt[0] == 'u');
+                proc->return_val.type = PROC_RET_INT;
+                process_return_val_set_type_name(&proc->return_val, embedded_fmt);
+                proc->return_val.int_val = (int32_t)ret_eax;
+                proc->return_val.raw_eax = ret_eax;
+                proc->return_val.raw_edx = ret_edx;
+                proc->exit_code = (int32_t)ret_eax;
+                char ubuf[32];
+                if (is_u) snprintf(ubuf, sizeof(ubuf), "%llu", (unsigned long long)v64);
+                else snprintf(ubuf, sizeof(ubuf), "%lld", (long long)(int64_t)v64);
+                process_return_val_set_str(&proc->return_val, ubuf);
+                process_return_val_add_arg(&proc->return_val, ubuf);
             } else if (embedded_fmt && (strcmp(embedded_fmt, "char*") == 0 || strcmp(embedded_fmt, "string") == 0)) {
                 proc->return_val.type = PROC_RET_STRING;
                 proc->return_val.int_val = 0;
@@ -2604,6 +2664,49 @@ static void process_trampoline(void) {
                     format_struct_fields(&proc->return_val, reg_buf, 8, embedded_fmt);
                     kfree(reg_buf);
                 }
+            } else if (embedded_fmt && (strcmp(embedded_fmt, "void*") == 0 || strcmp(embedded_fmt, "const void*") == 0)) {
+                proc->return_val.type = PROC_RET_POINTER;
+                process_return_val_set_type_name(&proc->return_val, "void*");
+                proc->return_val.raw_eax = ret_eax;
+                proc->return_val.raw_edx = ret_edx;
+                proc->return_val.int_val = 0;
+                proc->exit_code = 0;
+                if (ret_eax == 0) {
+                    process_return_val_set_str(&proc->return_val, "NULL");
+                    process_return_val_add_arg(&proc->return_val, "NULL");
+                } else {
+                    char *hex_str = format_hex_dynamic((uint64_t)ret_eax);
+                    if (hex_str) {
+                        process_return_val_set_str(&proc->return_val, hex_str);
+                        process_return_val_add_arg(&proc->return_val, hex_str);
+                        kfree(hex_str);
+                    }
+                }
+            } else if (embedded_fmt && (strcmp(embedded_fmt, "int") == 0 || strcmp(embedded_fmt, "signed") == 0 ||
+                                        strcmp(embedded_fmt, "signed int") == 0 || strcmp(embedded_fmt, "int32_t") == 0 ||
+                                        strcmp(embedded_fmt, "long") == 0 || strcmp(embedded_fmt, "i") == 0 ||
+                                        strcmp(embedded_fmt, "short") == 0 || strcmp(embedded_fmt, "int16_t") == 0 ||
+                                        strcmp(embedded_fmt, "int8_t") == 0 || strcmp(embedded_fmt, "signed char") == 0 ||
+                                        strcmp(embedded_fmt, "uint16_t") == 0 || strcmp(embedded_fmt, "unsigned short") == 0 ||
+                                        strcmp(embedded_fmt, "uint8_t") == 0 || strcmp(embedded_fmt, "unsigned char") == 0)) {
+                int32_t iv = (int32_t)ret_eax;
+                bool is_u16 = (strcmp(embedded_fmt, "uint16_t") == 0 || strcmp(embedded_fmt, "unsigned short") == 0);
+                bool is_u8 = (strcmp(embedded_fmt, "uint8_t") == 0 || strcmp(embedded_fmt, "unsigned char") == 0);
+                if (strcmp(embedded_fmt, "short") == 0 || strcmp(embedded_fmt, "int16_t") == 0) iv = (int32_t)(int16_t)ret_eax;
+                else if (strcmp(embedded_fmt, "int8_t") == 0 || strcmp(embedded_fmt, "signed char") == 0) iv = (int32_t)(int8_t)ret_eax;
+                else if (is_u16) iv = (int32_t)(uint16_t)ret_eax;
+                else if (is_u8) iv = (int32_t)(uint8_t)ret_eax;
+                proc->return_val.type = PROC_RET_INT;
+                process_return_val_set_type_name(&proc->return_val, embedded_fmt);
+                proc->return_val.int_val = iv;
+                proc->return_val.raw_eax = ret_eax;
+                proc->return_val.raw_edx = ret_edx;
+                proc->exit_code = iv;
+                char ibuf[24];
+                if (is_u16 || is_u8) snprintf(ibuf, sizeof(ibuf), "%u", (unsigned int)(uint32_t)iv);
+                else snprintf(ibuf, sizeof(ibuf), "%d", iv);
+                process_return_val_set_str(&proc->return_val, ibuf);
+                process_return_val_add_arg(&proc->return_val, ibuf);
             } else if (ret_eax == 0) {
                 proc->return_val.type = PROC_RET_INT;
                 proc->return_val.int_val = 0;
@@ -2613,6 +2716,64 @@ static void process_trampoline(void) {
                 process_return_val_set_type_name(&proc->return_val, "int");
                 process_return_val_set_str(&proc->return_val, "0");
                 process_return_val_add_arg(&proc->return_val, "0");
+            } else if (ret_eax >= 0x1000u &&
+                       (ipo_syscall_user_buf_ok((const void *)(uintptr_t)ret_eax, 24u) || memory_map_is_valid_ram(ret_eax, 24)) &&
+                       memcmp((const void *)(uintptr_t)ret_eax, "UDT1", 4) == 0) {
+                const uint8_t *ubuf = (const uint8_t *)(uintptr_t)ret_eax;
+                uint32_t flags32 = 0u;
+                uint64_t cc64 = 0ULL;
+                memcpy(&flags32, ubuf + 8u, 4u);
+                memcpy(&cc64, ubuf + 16u, 8u);
+                uint8_t cb = (uint8_t)(flags32 & 0xFFu);
+                udt_val_t u;
+                bool decoded_udt = false;
+                if (cc64 > 0ULL && cb > 0u && cc64 <= (uint64_t)((0xFFFFFFFFu - 24u) / (uint32_t)cb)) {
+                    uint32_t total = 24u + (uint32_t)cc64 * (uint32_t)cb;
+                    if ((ipo_syscall_user_buf_ok(ubuf, total) || memory_map_is_valid_ram(ret_eax, total)) &&
+                        udt_deserialize(ubuf, total, &u)) {
+                        decoded_udt = true;
+                    }
+                }
+                if (decoded_udt) {
+                    proc->return_val.type = PROC_RET_STRING;
+                    proc->return_val.raw_eax = ret_eax;
+                    proc->return_val.raw_edx = ret_edx;
+                    if (u.kind == UDT_KIND_BOOL) {
+                        bool b = udt_to_bool(u);
+                        proc->return_val.int_val = b ? 1 : 0;
+                        proc->exit_code = b ? 1 : 0;
+                        process_return_val_set_type_name(&proc->return_val, "bool");
+                        process_return_val_set_str(&proc->return_val, b ? "true" : "false");
+                        process_return_val_add_arg(&proc->return_val, b ? "true" : "false");
+                    } else {
+                        size_t dlen = udt_to_dec_str(u, NULL, 0u);
+                        char *dbuf = (char *)kmalloc(dlen + 1u);
+                        const char *kname = udt_kind_name(u.kind);
+                        proc->return_val.int_val = (int32_t)udt_to_i64_abi(u);
+                        proc->exit_code = proc->return_val.int_val;
+                        process_return_val_set_type_name(&proc->return_val, kname ? kname : "udt");
+                        if (dbuf) {
+                            udt_to_dec_str(u, dbuf, dlen + 1u);
+                            process_return_val_set_str(&proc->return_val, dbuf);
+                            process_return_val_add_arg(&proc->return_val, dbuf);
+                            kfree(dbuf);
+                        }
+                    }
+                    udt_val_destroy(&u);
+                } else {
+                    proc->return_val.type = PROC_RET_POINTER;
+                    process_return_val_set_type_name(&proc->return_val, "void*");
+                    proc->return_val.raw_eax = ret_eax;
+                    proc->return_val.raw_edx = ret_edx;
+                    proc->return_val.int_val = 0;
+                    proc->exit_code = 0;
+                    char *hex_str = format_hex_dynamic((uint64_t)ret_eax);
+                    if (hex_str) {
+                        process_return_val_set_str(&proc->return_val, hex_str);
+                        process_return_val_add_arg(&proc->return_val, hex_str);
+                        kfree(hex_str);
+                    }
+                }
             } else if (is_valid_string_pointer((const void*)(uintptr_t)ret_eax, &str_len)) {
                 proc->return_val.type = PROC_RET_STRING;
                 proc->return_val.int_val = 0;
@@ -3989,7 +4150,7 @@ static bool process_any_thread_on_other_cpu(process_t *proc, uint32_t self_cpu) 
 }
 
 void process_thread_wake_sleepers(void) {
-    uint64_t now_ns = timer_nanos64();
+    uint64_t now_ns = timer_nanos();
     if (batch_active && batch_procs && batch_proc_count > 0) {
         for (int i = 0; i < batch_proc_count; i++) {
             if (batch_procs[i]) {
@@ -4012,6 +4173,28 @@ static void process_wait_other_cpus_off_proc(process_t *proc) {
         smp_send_broadcast_ipi(0xE0u);
         io_wait();
     }
+}
+
+static void process_free_initial_stack(process_t *proc) {
+    if (!proc || proc->threads || !proc->address_space || !proc->stack_start) return;
+    ipo_size_t sz = proc->stack_size ? proc->stack_size : 4096u;
+    bool freed_any = false;
+    for (ipo_vaddr_t page = proc->stack_start;
+         page < proc->stack_start + sz;
+         page += 4096u) {
+        uint32_t phys = address_space_get_physical(proc->address_space, page);
+        address_space_unmap(proc->address_space, page);
+        if (phys) {
+            memory_page_free((void *)(uintptr_t)phys);
+            freed_any = true;
+        }
+    }
+    if (!freed_any && proc->stack_base) {
+        memory_page_free(proc->stack_base);
+    }
+    proc->stack_base = NULL;
+    proc->stack_start = 0;
+    proc->stack_size = 0;
 }
 
 static void process_release_execution_memory(process_t *proc) {
@@ -4059,16 +4242,7 @@ static void process_release_execution_memory(process_t *proc) {
     process_mmap_cleanup(proc);
     process_thread_cleanup(proc);
 
-    if (!proc->threads && proc->address_space && proc->stack_start) {
-        uint32_t phys = address_space_get_physical(proc->address_space, proc->stack_start);
-        address_space_unmap(proc->address_space, proc->stack_start);
-        if (phys) {
-            memory_page_free((void *)(uintptr_t)phys);
-        } else if (proc->stack_base) {
-            memory_page_free(proc->stack_base);
-        }
-        proc->stack_base = NULL;
-    }
+    process_free_initial_stack(proc);
     if (proc->address_space) {
         if (!address_space_activate_kernel() ||
             !address_space_destroy(proc->address_space)) {
@@ -4130,7 +4304,7 @@ static int setup_arguments(process_t *proc, int argc, char **argv, ipo_vaddr_t *
     return 0;
 }
 
-/* Map an initial 4 KiB stack page with an unmapped guard page below; grows on fault. */
+/* Map an initial 16 KiB stack with an unmapped guard page below; grows on fault. */
 static ipo_vaddr_t setup_stack(process_t *proc) {
     if (!proc) return 0;
     if (!proc->address_space) {
@@ -4143,27 +4317,41 @@ static ipo_vaddr_t setup_stack(process_t *proc) {
         }
     }
 
+    const ipo_size_t initial_pages = 4u;
+    const ipo_size_t initial_size = initial_pages * 4096u;
     ipo_vaddr_t stack_top = (ipo_vaddr_t)0xC0000000u;
-    ipo_vaddr_t initial_page = stack_top - 4096u;
-    ipo_vaddr_t guard_page = initial_page - 4096u;
+    ipo_vaddr_t initial_base = stack_top - initial_size;
+    ipo_vaddr_t guard_page = initial_base - 4096u;
+    void *top_frame = NULL;
 
-    void *frame = memory_page_alloc();
-    if (!frame) return 0;
-
-    if (!address_space_map(proc->address_space, initial_page,
-                           (ipo_paddr_t)(uintptr_t)frame,
-                           ADDRESS_SPACE_PAGE_PRESENT |
-                           ADDRESS_SPACE_PAGE_WRITABLE |
-                           ADDRESS_SPACE_PAGE_USER)) {
-        memory_page_free(frame);
-        return 0;
+    for (ipo_size_t i = 0u; i < initial_pages; i++) {
+        ipo_vaddr_t page_vaddr = initial_base + i * 4096u;
+        void *frame = memory_page_alloc();
+        if (!frame ||
+            !address_space_map(proc->address_space, page_vaddr,
+                               (ipo_paddr_t)(uintptr_t)frame,
+                               ADDRESS_SPACE_PAGE_PRESENT |
+                               ADDRESS_SPACE_PAGE_WRITABLE |
+                               ADDRESS_SPACE_PAGE_USER)) {
+            if (frame) memory_page_free(frame);
+            for (ipo_size_t k = 0u; k < i; k++) {
+                ipo_vaddr_t p = initial_base + k * 4096u;
+                uint32_t phys = address_space_get_physical(proc->address_space, p);
+                address_space_unmap(proc->address_space, p);
+                if (phys) memory_page_free((void *)(uintptr_t)phys);
+            }
+            return 0;
+        }
+        if (i + 1u == initial_pages) {
+            top_frame = frame;
+        }
     }
 
     address_space_unmap(proc->address_space, guard_page);
 
-    proc->stack_base = frame;
-    proc->stack_start = initial_page;
-    proc->stack_size = 4096u;
+    proc->stack_base = top_frame;
+    proc->stack_start = initial_base;
+    proc->stack_size = initial_size;
     proc->stack_ptr = stack_top;
 
     return proc->stack_ptr;
@@ -4251,16 +4439,7 @@ void process_cleanup(process_t *proc) {
     process_thread_cleanup(proc);
     arch_context_destroy(&proc->arch_ctx);
 
-    if (!proc->threads && proc->address_space && proc->stack_start) {
-        uint32_t phys = address_space_get_physical(proc->address_space, proc->stack_start);
-        address_space_unmap(proc->address_space, proc->stack_start);
-        if (phys) {
-            memory_page_free((void *)(uintptr_t)phys);
-        } else if (proc->stack_base) {
-            memory_page_free(proc->stack_base);
-        }
-        proc->stack_base = NULL;
-    }
+    process_free_initial_stack(proc);
 
     if (proc->binary_base && proc->binary_size &&
         !process_update_memory_mappings(
@@ -4900,9 +5079,9 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
  
     arch_stack_state_t init_st = {
         .stack_base = (ipo_vaddr_t)(uintptr_t)proc->stack_base,
-        .stack_size = 4096u,
+        .stack_size = proc->stack_size ? proc->stack_size : 4096u,
         .virtual_top = (ipo_vaddr_t)0xC0000000u,
-        .virtual_bottom = (ipo_vaddr_t)(0xC0000000u - 4096u),
+        .virtual_bottom = proc->stack_start ? proc->stack_start : (ipo_vaddr_t)(0xC0000000u - 4096u),
         .guard_page = 0u,
         .sp = 0u
     };
@@ -5816,9 +5995,9 @@ void process_set_last_exit_code(int code) {
 
 void process_print_last_return_value(void) {
     if (last_return_val.str_val && last_return_val.str_val[0] != '\0') {
-        printf("Return value: %s\n", last_return_val.str_val);
+        printf("Return: %s\n", last_return_val.str_val);
     } else {
-        printf("Return value: %d\n", last_return_val.int_val);
+        printf("Return: %d\n", last_return_val.int_val);
     }
 }
 
@@ -5826,12 +6005,12 @@ void process_print_batch_return_value(int idx) {
     if (idx >= 0 && idx < last_batch_count && last_batch_return_vals) {
         const process_return_value_t *val = &last_batch_return_vals[idx];
         if (val->str_val && val->str_val[0] != '\0') {
-            printf("Return value: %s\n", val->str_val);
+            printf("Return: %s\n", val->str_val);
             return;
         }
-        printf("Return value: %d\n", val->int_val);
+        printf("Return: %d\n", val->int_val);
     } else {
-        printf("Return value: 0\n");
+        printf("Return: 0\n");
     }
 }
 
@@ -5860,6 +6039,14 @@ void process_set_return_format(process_t *proc, const char *fmt) {
 
 const char *process_get_return_format(const process_t *proc) {
     return proc ? proc->return_format : NULL;
+}
+
+bool process_has_explicit_return(const process_t *proc) {
+    return proc ? proc->return_val_explicit : false;
+}
+
+void process_set_proc_exit_code(process_t *proc, int code) {
+    if (proc) proc->exit_code = code;
 }
 
 void process_set_current_return_value(process_return_type_t type, const char *type_name, const char *str_val, int32_t int_val, const void *data, uint32_t size) {

@@ -129,6 +129,17 @@ void arch_context_exec_user_entry(ipo_vaddr_t entry_ip,
                                   ipo_reg_t *out_ret0,
                                   ipo_reg_t *out_ret1);
 
+void arch_context_exec_user_entry_fpu(ipo_vaddr_t entry_ip,
+                                      void *struct_ret_buf,
+                                      bool is_struct_return,
+                                      int argc,
+                                      char **argv,
+                                      char **envp,
+                                      ipo_reg_t *out_ret0,
+                                      ipo_reg_t *out_ret1,
+                                      long double *out_fpu,
+                                      bool *out_has_fpu);
+
 void arch_context_call_on_new_stack(ipo_paddr_t new_root,
                                     ipo_paddr_t old_root,
                                     void (*inner_fn)(ipo_reg_t, ipo_reg_t, void (*)(void *), void *),
