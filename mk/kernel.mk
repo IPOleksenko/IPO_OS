@@ -21,6 +21,10 @@ HOT_OBJS := \
 
 $(HOT_OBJS): LIB_CFLAGS += -O2
 
+$(BUILD)/kernel/kernel/udt/udt_runtime.o: $(SRC)/kernel/udt/udt_runtime.c
+	@mkdir -p $(dir $@)
+	$(CC) -MD -c $< -o $@ -std=gnu11 $(LIB_CFLAGS)
+
 $(BUILD)/kernel/%.o: $(SRC)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -MD -c $< -o $@ -std=gnu11 $(LIB_CFLAGS)

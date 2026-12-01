@@ -203,15 +203,7 @@ void timer_irq_handler(void) {
     timer_preempt_if_due();
 }
 
-uint32_t timer_millis(void) {
-    ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
-    timer_update_locked();
-    uint32_t v = timer_ms;
-    spin_unlock_irqrestore(&s_timer_lock, irq_flags);
-    return v;
-}
-
-uint64_t timer_millis64(void) {
+uint64_t timer_millis(void) {
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
     timer_update_locked();
     uint64_t v = timer_ms64;
@@ -219,7 +211,7 @@ uint64_t timer_millis64(void) {
     return v;
 }
 
-uint64_t timer_nanos64(void) {
+uint64_t timer_nanos(void) {
     static volatile uint64_t s_last_ns = 0ULL;
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
     timer_update_locked();

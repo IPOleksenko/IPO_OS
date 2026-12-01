@@ -348,16 +348,20 @@ void arch_context_switch(arch_context_t *from_ctx, arch_context_t *to_ctx) {
     arch_context_switch_raw(&from_ctx->stack.sp, to_ctx->stack.sp);
 }
 
-void arch_context_exec_user_entry(ipo_vaddr_t entry_ip,
-                                  void *struct_ret_buf,
-                                  bool is_struct_return,
-                                  int argc,
-                                  char **argv,
-                                  char **envp,
-                                  ipo_reg_t *out_ret0,
-                                  ipo_reg_t *out_ret1) {
+void arch_context_exec_user_entry_fpu(ipo_vaddr_t entry_ip,
+                                      void *struct_ret_buf,
+                                      bool is_struct_return,
+                                      int argc,
+                                      char **argv,
+                                      char **envp,
+                                      ipo_reg_t *out_ret0,
+                                      ipo_reg_t *out_ret1,
+                                      long double *out_fpu,
+                                      bool *out_has_fpu) {
     ipo_reg_t ret0 = 0u;
     ipo_reg_t ret1 = 0u;
+    if (out_has_fpu) *out_has_fpu = false;
+    if (out_fpu) *out_fpu = 0.0L;
 
     if (is_struct_return && struct_ret_buf) {
         typedef void *(*struct_entry_fn_t)(void *ret_buf, int argc, char **argv, char **envp);
@@ -370,6 +374,8 @@ void arch_context_exec_user_entry(ipo_vaddr_t entry_ip,
         typedef int (*entry_fn_t)(int, char **, char **);
         entry_fn_t fn = (entry_fn_t)(uintptr_t)entry_ip;
         ipo_reg_t eax_fn = (ipo_reg_t)(uintptr_t)fn;
+        uint16_t fsw = 0u;
+        long double fval = 0.0L;
         __asm__ volatile(
             "pushl %%ebx\n\t"
             "pushl %%esi\n\t"
@@ -393,10 +399,29 @@ void arch_context_exec_user_entry(ipo_vaddr_t entry_ip,
             : "0"(eax_fn), "m"(envp), "m"(argv), "m"(argc)
             : "ecx", "memory", "cc"
         );
+        __asm__ volatile("fnstsw %0" : "=a"(fsw));
+        if ((fsw & 0x3800u) == 0x3800u) {
+            __asm__ volatile("fstpt (%0)" : : "r"(&fval) : "memory");
+            if (out_fpu) *out_fpu = fval;
+            if (out_has_fpu) *out_has_fpu = true;
+        }
     }
 
     if (out_ret0) *out_ret0 = ret0;
     if (out_ret1) *out_ret1 = ret1;
+}
+
+void arch_context_exec_user_entry(ipo_vaddr_t entry_ip,
+                                  void *struct_ret_buf,
+                                  bool is_struct_return,
+                                  int argc,
+                                  char **argv,
+                                  char **envp,
+                                  ipo_reg_t *out_ret0,
+                                  ipo_reg_t *out_ret1) {
+    arch_context_exec_user_entry_fpu(entry_ip, struct_ret_buf, is_struct_return,
+                                     argc, argv, envp, out_ret0, out_ret1,
+                                     NULL, NULL);
 }
 
 __attribute__((naked)) static void x86_trampoline_stack_shim(

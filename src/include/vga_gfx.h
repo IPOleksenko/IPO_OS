@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <udt/udt_runtime.h>
 #include <stddef.h>
 #include <types.h>
 #include <vga.h>
@@ -84,11 +85,10 @@ int  vga_gfx_get_init_width(void);
 int  vga_gfx_get_init_height(void);
 int  vga_gfx_get_mode13h_width(void);
 int  vga_gfx_get_mode13h_height(void);
-bool vga_gfx_set_resolution(int width, int height);
-bool vga_gfx_set_resolution_str(const char *w_str, const char *h_str);
+bool vga_gfx_set_resolution(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_hw_result_t *out_res);
+void vga_gfx_get_requested_resolution_udt(udt_val_t *out_w, udt_val_t *out_h);
 void vga_gfx_reset_default_resolution(void);
-void vga_gfx_get_resolution(int *out_w, int *out_h);
-void vga_gfx_get_resolution_str(const char **out_w_str, const char **out_h_str);
+void vga_gfx_get_resolution(udt_val_t *out_w, udt_val_t *out_h);
 
 struct process;
 

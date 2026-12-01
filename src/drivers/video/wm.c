@@ -1986,69 +1986,77 @@ static void wm_apply_cursor_dims_locked(const char *w_norm, size_t w_len, uint64
     }
 }
 
-static char *wm_u32_to_dec_alloc(uint32_t v, size_t *out_len) {
-    uint32_t tmp_v = v;
-    size_t n = 0u;
-    do {
-        n++;
-        tmp_v /= 10u;
-    } while (tmp_v > 0u);
-    char *buf = (char *)kmalloc(n + 1u);
-    if (!buf) return NULL;
-    buf[n] = '\0';
-    for (size_t i = n; i > 0u; i--) {
-        buf[i - 1u] = (char)('0' + (v % 10u));
-        v /= 10u;
+bool wm_set_cursor_scale(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_hw_result_t *out_res) {
+    if (out_res) {
+        udt_hw_result_init(out_res);
+        out_res->device_name = "WM-Cursor";
+        out_res->protocol_bits = 64u;
     }
-    if (out_len) *out_len = n;
-    return buf;
-}
+    if (!w_udt || !h_udt || w_udt->oom_error || h_udt->oom_error || !w_udt->cells || !h_udt->cells) {
+        if (out_res) {
+            out_res->status = (w_udt && h_udt && (w_udt->oom_error || h_udt->oom_error))
+                              ? UDT_HW_ERR_OOM : UDT_HW_ERR_INVALID;
+        }
+        return false;
+    }
+    udt_val_t zero = udt_make_u64(UDT_KIND_UINT64, 0u);
+    bool non_pos = (udt_le(*w_udt, zero) || udt_le(*h_udt, zero));
+    udt_val_destroy(&zero);
+    if (non_pos) {
+        if (out_res) {
+            out_res->status = UDT_HW_ERR_INVALID;
+            out_res->preserved_value = udt_clone(*w_udt);
+        }
+        return false;
+    }
 
-bool wm_set_cursor_scale(int width, int height) {
-    if (width < 1 || height < 1) {
+    size_t w_len = udt_to_dec_str(*w_udt, NULL, 0u);
+    size_t h_len = udt_to_dec_str(*h_udt, NULL, 0u);
+    char *w_buf = (char *)kmalloc(w_len + 1u);
+    char *h_buf = (char *)kmalloc(h_len + 1u);
+    if (!w_buf || !h_buf) {
+        if (w_buf) kfree(w_buf);
+        if (h_buf) kfree(h_buf);
+        if (out_res) out_res->status = UDT_HW_ERR_OOM;
         return false;
     }
-    size_t wlen = 0u, hlen = 0u;
-    char *wb = wm_u32_to_dec_alloc((uint32_t)width, &wlen);
-    char *hb = wm_u32_to_dec_alloc((uint32_t)height, &hlen);
-    if (!wb || !hb) {
-        if (wb) kfree(wb);
-        if (hb) kfree(hb);
-        return false;
+    udt_to_dec_str(*w_udt, w_buf, w_len + 1u);
+    udt_to_dec_str(*h_udt, h_buf, h_len + 1u);
+
+    uint64_t w_u64 = 0u, h_u64 = 0u;
+    if (udt_hw_encode_u64(w_udt, &w_u64) != UDT_HW_OK) {
+        w_u64 = 0xFFFFFFFFFFFFFFFFULL;
     }
+    if (udt_hw_encode_u64(h_udt, &h_u64) != UDT_HW_OK) {
+        h_u64 = 0xFFFFFFFFFFFFFFFFULL;
+    }
+
     wm_lock();
-    wm_apply_cursor_dims_locked(wb, wlen, (uint64_t)(uint32_t)width,
-                                hb, hlen, (uint64_t)(uint32_t)height);
+    wm_apply_cursor_dims_locked(w_buf, w_len, w_u64, h_buf, h_len, h_u64);
     wm_unlock();
-    kfree(wb);
-    kfree(hb);
-    return true;
-}
 
-bool wm_set_cursor_scale_str(const char *w_str, const char *h_str) {
-    size_t w_len = 0u, h_len = 0u;
-    const char *w_norm = wm_cursor_parse_pos_dec(w_str, &w_len);
-    const char *h_norm = wm_cursor_parse_pos_dec(h_str, &h_len);
-    if (!w_norm || !h_norm) {
-        return false;
+    kfree(w_buf);
+    kfree(h_buf);
+    if (out_res) {
+        out_res->status = UDT_HW_OK;
+        out_res->preserved_value = udt_clone(*w_udt);
     }
-    uint64_t w_u64 = wm_cursor_parse_u64_sat(w_norm);
-    uint64_t h_u64 = wm_cursor_parse_u64_sat(h_norm);
+    return true;
+}
+
+bool wm_get_cursor_scale(udt_val_t *out_w, udt_val_t *out_h) {
+    bool ok = true;
     wm_lock();
-    wm_apply_cursor_dims_locked(w_norm, w_len, w_u64, h_norm, h_len, h_u64);
+    if (out_w) {
+        *out_w = udt_from_dec_str(UDT_KIND_UINT64, s_cursor_w_str ? s_cursor_w_str : "11");
+        if (out_w->oom_error) ok = false;
+    }
+    if (out_h) {
+        *out_h = udt_from_dec_str(UDT_KIND_UINT64, s_cursor_h_str ? s_cursor_h_str : "16");
+        if (out_h->oom_error) ok = false;
+    }
     wm_unlock();
-    return true;
-}
-
-void wm_get_cursor_scale(int *out_width, int *out_height) {
-    if (out_width) *out_width = s_cursor_w;
-    if (out_height) *out_height = s_cursor_h;
-}
-
-bool wm_get_cursor_scale_str(const char **out_w_str, const char **out_h_str) {
-    if (out_w_str) *out_w_str = s_cursor_w_str;
-    if (out_h_str) *out_h_str = s_cursor_h_str;
-    return true;
+    return ok;
 }
 
 /* Titlebar button 6x6 glyph bitmaps packed into scalar bitmasks */

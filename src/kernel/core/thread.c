@@ -920,7 +920,7 @@ static bool sync_mutex_lock_timed(process_t *proc, uintptr_t mutex_addr,
             spin_unlock_irqrestore(&s_thread_lock, sflags);
             return true;
         }
-        if (deadline_ns != 0ULL && timer_nanos64() >= deadline_ns) {
+        if (deadline_ns != 0ULL && timer_nanos() >= deadline_ns) {
             spin_unlock_irqrestore(&s_thread_lock, sflags);
             if (out_timed_out) *out_timed_out = true;
             return false;
@@ -996,7 +996,7 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
             return sync_mutex_lock(proc, address, current_thread) ? 0u : (uint32_t)-1;
         }
         if (op == THREAD_SYNC_TIMED_LOCK) {
-            uint64_t dl = timer_nanos64() + ((uint64_t)extra * 1000000ULL);
+            uint64_t dl = timer_nanos() + ((uint64_t)extra * 1000000ULL);
             return sync_mutex_lock_timed(proc, address, current_thread, dl, NULL) ? 0u : (uint32_t)-1;
         }
         ipo_reg_t sflags = spin_lock_irqsave(&s_thread_lock);
@@ -1055,7 +1055,7 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
         }
         if (op == THREAD_SYNC_WAIT || op == THREAD_SYNC_TIMED_WAIT) {
             uint64_t deadline = (op == THREAD_SYNC_TIMED_WAIT)
-                ? (timer_nanos64() + ((uint64_t)extra * 1000000ULL)) : 0ULL;
+                ? (timer_nanos() + ((uint64_t)extra * 1000000ULL)) : 0ULL;
             while (proc->is_running) {
                 ipo_reg_t sflags = spin_lock_irqsave(&s_thread_lock);
                 thread_sync_slot_t *slot = sync_find(proc, address, THREAD_SYNC_SEMAPHORE);
@@ -1068,7 +1068,7 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
                     spin_unlock_irqrestore(&s_thread_lock, sflags);
                     return 0u;
                 }
-                if (deadline != 0ULL && timer_nanos64() >= deadline) {
+                if (deadline != 0ULL && timer_nanos() >= deadline) {
                     spin_unlock_irqrestore(&s_thread_lock, sflags);
                     return (uint32_t)-1;
                 }
@@ -1137,7 +1137,7 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
             }
             const ipo_cond_timedwait_req_t *req = (const ipo_cond_timedwait_req_t *)extra;
             mutex_addr = (uintptr_t)req->mutex_addr;
-            deadline = timer_nanos64() + ((uint64_t)req->timeout_ms * 1000000ULL);
+            deadline = timer_nanos() + ((uint64_t)req->timeout_ms * 1000000ULL);
         } else if (copy_cnt <= 3u || mutex_addr == 0u ||
                    !ipc_user_range((const void *)mutex_addr, 1u)) {
             return (uint32_t)-1;
@@ -1374,10 +1374,10 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
             if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
             return 0u;
         }
-        uint64_t now_ns = timer_nanos64();
+        uint64_t now_ns = timer_nanos();
         uint64_t deadline = (delay_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + delay_ns);
         while (proc->is_running) {
-            now_ns = timer_nanos64();
+            now_ns = timer_nanos();
             if (now_ns >= deadline) {
                 break;
             }
@@ -1453,10 +1453,10 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                     const ipo_timespec_t *ts = (const ipo_timespec_t *)(ipo_vaddr_t)timeout_arg;
                     if (ts->tv_nsec >= 1000000000ULL) return (ipo_uarg_t)-1;
                     uint64_t ns = ts->tv_sec * 1000000000ULL + ts->tv_nsec;
-                    deadline = timer_nanos64() + (ns == 0ULL ? 1ULL : ns);
+                    deadline = timer_nanos() + (ns == 0ULL ? 1ULL : ns);
                 }
             } else if (timeout_arg != 0u) {
-                deadline = timer_nanos64() + ((uint64_t)timeout_arg * 1000000ULL);
+                deadline = timer_nanos() + ((uint64_t)timeout_arg * 1000000ULL);
             }
 
             /* Touch user word outside spinlock to ensure demand/page residency */

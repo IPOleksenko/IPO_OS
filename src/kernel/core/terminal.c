@@ -1058,7 +1058,7 @@ static void builtin_help(void) {
     printf("      - Manage keyboard layouts: list registered layouts, enable (on), disable (off), or remove (rm).\n");
     printf("    return [on | off]\n");
     printf("      - Toggle display of process exit return value.\n");
-    printf("    rtc [status | resync | fmt <format> | timefmt <format> | datefmt <format> | show <format> | set <spec> | set ms <N> | set sec <N> | set days <N> | add <unit> <amount>]\n");
+    printf("    rtc [status | resync | fmt <format> | timefmt <format> | datefmt <format> | show <format> | set <spec> | set ns <N> | set ms <N> | set sec <N> | set days <N> | add <unit> <amount>]\n");
     printf("      - Manage hardware MC146818 CMOS RTC and IRQ8 real-time clock and calendar:\n");
     printf("          (no arguments)     : Show live date, time, active formats, total counters, and CMOS/IRQ8 status.\n");
     printf("          status             : Show hardware CMOS registers, battery state (VRT), resolution, and IRQ8 counters.\n");
@@ -1067,12 +1067,25 @@ static void builtin_help(void) {
     printf("          timefmt <format>   : Set StartWM top-line and shell time format using any tokens, order, and '...' text.\n");
     printf("          datefmt <format>   : Set StartWM bottom-line and shell date format using any tokens, order, and '...' text.\n");
     printf("          show <format>      : Format live RTC once with any custom pattern without saving it.\n");
-    printf("          set <spec>         : Write date/time to CMOS RTC ('YYYY-MM-DD HH:MM:SS', 'DD.MM.YYYY', 'HH:MM:SS').\n");
+    printf("          set <spec>         : Write date/time to CMOS RTC ('YYYY-MM-DD HH:MM:SS.nnnnnnnnn', 'DD.MM.YYYY', 'HH:MM:SS').\n");
+    printf("          set ns <N>         : Set hardware RTC from total nanoseconds since year 0.\n");
     printf("          set ms <N>         : Set hardware RTC from total milliseconds since year 0.\n");
     printf("          set sec <N>        : Set hardware RTC from total seconds since year 0.\n");
     printf("          set days <N>       : Set hardware RTC calendar date from total days since year 0.\n");
-    printf("          add <unit> <amount>: Shift hardware RTC by +/- ms, sec, min, hour, day, week, month, or year.\n");
-    printf("          tokens             : Free-order tokens Y YYYY YY M MO MM D DD H HH h hh S SS Ms MsMs AM PM TT TS TM TH TD TMS.\n");
+    printf("          add <unit> <amount>: Shift hardware RTC by +/- ns, us, ms, sec, min, hour, day, week, month, or year.\n");
+    printf("          Format tokens      :\n");
+    printf("            Y / YYYY / YY    : Full year / year padded to >=4 digits / 2-digit year (00..99).\n");
+    printf("            M / MO / MM      : Month (1..12) / 2-digit month (01..12) / 2-digit month or minute (by context).\n");
+    printf("            D / DD           : Day of month without padding (1..31) / 2-digit day of month (01..31).\n");
+    printf("            H / HH           : 24-hour clock hour without padding (0..23) / 2-digit 24-hour (00..23).\n");
+    printf("            h / hh           : 12-hour clock hour without padding (1..12) / 2-digit 12-hour (01..12).\n");
+    printf("            S / SS           : Seconds without padding (0..59) / 2-digit seconds (00..59).\n");
+    printf("            Ms / MsMs        : Milliseconds without padding (0..999) / 3-digit zero-padded milliseconds (000..999).\n");
+    printf("            Ns / NsNs        : Nanoseconds without padding (0..999999999) / 9-digit zero-padded nanoseconds.\n");
+    printf("            AM / PM / TT     : 12-hour period indicator ('AM' or 'PM').\n");
+    printf("            TS / TM / TH / TD: Total seconds / minutes / hours / days since year 0.\n");
+    printf("            TMS / TNS        : Total milliseconds / total nanoseconds since year 0.\n");
+    printf("            '...'            : Literal quoted text (use '' for a single quote character).\n");
     printf("\n");
     printf("  [System & Power Controls]\n");
     printf("    clear\n");
@@ -1242,13 +1255,39 @@ static void builtin_resolution(int argc, char **argv) {
     }
 
     if (argc == 2 && strcmp(argv[1], "show") == 0) {
-        vga_gfx_get_resolution_str(&vw_str, &vh_str);
-        printf("Selected graphics output: %s x %s\n", vw_str, vh_str);
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT);
+        udt_val_init(&ah, UDT_KIND_UINT);
+        vga_gfx_get_resolution(&aw, &ah);
+        size_t alw = udt_to_dec_str(aw, NULL, 0u);
+        size_t alh = udt_to_dec_str(ah, NULL, 0u);
+        char *awb = (char *)kmalloc(alw + 1u);
+        char *ahb = (char *)kmalloc(alh + 1u);
+        if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+        if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+        printf("Selected graphics output: %s x %s\n", awb ? awb : "?", ahb ? ahb : "?");
+        if (awb) kfree(awb);
+        if (ahb) kfree(ahb);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
         return;
     } else if (argc == 2 && strcmp(argv[1], "default") == 0) {
         vga_gfx_reset_default_resolution();
-        vga_gfx_get_resolution(&width, &height);
-        printf("Graphics output reset to terminal size: %d x %d\n", width, height);
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT);
+        udt_val_init(&ah, UDT_KIND_UINT);
+        vga_gfx_get_resolution(&aw, &ah);
+        size_t alw = udt_to_dec_str(aw, NULL, 0u);
+        size_t alh = udt_to_dec_str(ah, NULL, 0u);
+        char *awb = (char *)kmalloc(alw + 1u);
+        char *ahb = (char *)kmalloc(alh + 1u);
+        if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+        if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+        printf("Graphics output reset to terminal size: %s x %s\n", awb ? awb : "?", ahb ? ahb : "?");
+        if (awb) kfree(awb);
+        if (ahb) kfree(ahb);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
         return;
     } else if (argc == 2 && strcmp(argv[1], "set") == 0) {
         printf("resolution: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
@@ -1270,33 +1309,109 @@ static void builtin_resolution(int argc, char **argv) {
         return;
     }
 
-    if (!vga_gfx_set_resolution_str(vw_str, vh_str)) {
-        int active_width;
-        int active_height;
-        vga_gfx_get_resolution(&active_width, &active_height);
-        printf("resolution: device did not apply %s x %s; active output is %d x %d\n",
-               vw_str, vh_str, active_width, active_height);
+    udt_val_t req_w = udt_from_dec_str(UDT_KIND_UINT, vw_str);
+    udt_val_t req_h = udt_from_dec_str(UDT_KIND_UINT, vh_str);
+    udt_hw_result_t hw_res;
+    udt_hw_result_init(&hw_res);
+    bool applied = vga_gfx_set_resolution(&req_w, &req_h, &hw_res);
+    if (!applied) {
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT);
+        udt_val_init(&ah, UDT_KIND_UINT);
+        vga_gfx_get_resolution(&aw, &ah);
+        size_t wlen = udt_to_dec_str(req_w, NULL, 0u) + 1u;
+        size_t hlen = udt_to_dec_str(req_h, NULL, 0u) + 1u;
+        size_t awlen = udt_to_dec_str(aw, NULL, 0u) + 1u;
+        size_t ahlen = udt_to_dec_str(ah, NULL, 0u) + 1u;
+        char *w_full = (char *)kmalloc(wlen);
+        char *h_full = (char *)kmalloc(hlen);
+        char *aw_full = (char *)kmalloc(awlen);
+        char *ah_full = (char *)kmalloc(ahlen);
+        if (w_full && h_full) {
+            udt_to_dec_str(req_w, w_full, wlen);
+            udt_to_dec_str(req_h, h_full, hlen);
+            if (aw_full) udt_to_dec_str(aw, aw_full, awlen);
+            if (ah_full) udt_to_dec_str(ah, ah_full, ahlen);
+            printf("resolution: device '%s' (%u-bit protocol, status=%d) did not apply %s x %s; active output is %s x %s\n",
+                   hw_res.device_name ? hw_res.device_name : "unknown",
+                   hw_res.protocol_bits, (int)hw_res.status,
+                   w_full, h_full, aw_full ? aw_full : "?", ah_full ? ah_full : "?");
+        }
+        if (w_full) kfree(w_full);
+        if (h_full) kfree(h_full);
+        if (aw_full) kfree(aw_full);
+        if (ah_full) kfree(ah_full);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
+        udt_hw_result_destroy(&hw_res);
+        udt_val_destroy(&req_w);
+        udt_val_destroy(&req_h);
         return;
     }
-    vga_gfx_get_resolution_str(&vw_str, &vh_str);
-    printf("Selected graphics output: %s x %s\n", vw_str, vh_str);
+    udt_hw_result_destroy(&hw_res);
+    udt_val_destroy(&req_w);
+    udt_val_destroy(&req_h);
+    udt_val_t aw, ah;
+    udt_val_init(&aw, UDT_KIND_UINT);
+    udt_val_init(&ah, UDT_KIND_UINT);
+    vga_gfx_get_resolution(&aw, &ah);
+    size_t alw = udt_to_dec_str(aw, NULL, 0u);
+    size_t alh = udt_to_dec_str(ah, NULL, 0u);
+    char *awb = (char *)kmalloc(alw + 1u);
+    char *ahb = (char *)kmalloc(alh + 1u);
+    if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+    if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+    printf("Selected graphics output: %s x %s\n", awb ? awb : "?", ahb ? ahb : "?");
+    if (awb) kfree(awb);
+    if (ahb) kfree(ahb);
+    udt_val_destroy(&aw);
+    udt_val_destroy(&ah);
 }
 
 static void builtin_cursor(int argc, char **argv) {
-    const char *w_str = NULL, *h_str = NULL;
     if (argc == 1) {
         printf("cursor: missing argument; use 'show', 'default', or 'set <width> <height>'\n");
         return;
     }
     if (argc == 2 && strcmp(argv[1], "show") == 0) {
-        wm_get_cursor_scale_str(&w_str, &h_str);
-        printf("Selected cursor size: %s x %s\n", w_str, h_str);
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT64);
+        udt_val_init(&ah, UDT_KIND_UINT64);
+        wm_get_cursor_scale(&aw, &ah);
+        size_t alw = udt_to_dec_str(aw, NULL, 0u);
+        size_t alh = udt_to_dec_str(ah, NULL, 0u);
+        char *awb = (char *)kmalloc(alw + 1u);
+        char *ahb = (char *)kmalloc(alh + 1u);
+        if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+        if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+        printf("Selected cursor size: %s x %s\n", awb ? awb : "?", ahb ? ahb : "?");
+        if (awb) kfree(awb);
+        if (ahb) kfree(ahb);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
         return;
     }
     if (argc == 2 && strcmp(argv[1], "default") == 0) {
-        wm_set_cursor_scale(11, 16);
-        wm_get_cursor_scale_str(&w_str, &h_str);
-        printf("Cursor size reset to default: %s x %s\n", w_str, h_str);
+        udt_val_t dw = udt_make_u64(UDT_KIND_UINT64, 11u);
+        udt_val_t dh = udt_make_u64(UDT_KIND_UINT64, 16u);
+        wm_set_cursor_scale(&dw, &dh, NULL);
+        udt_val_destroy(&dw);
+        udt_val_destroy(&dh);
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT64);
+        udt_val_init(&ah, UDT_KIND_UINT64);
+        wm_get_cursor_scale(&aw, &ah);
+        size_t alw = udt_to_dec_str(aw, NULL, 0u);
+        size_t alh = udt_to_dec_str(ah, NULL, 0u);
+        char *awb = (char *)kmalloc(alw + 1u);
+        char *ahb = (char *)kmalloc(alh + 1u);
+        if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+        if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+        printf("Cursor size reset to default: %s x %s\n", awb ? awb : "11", ahb ? ahb : "16");
+        if (awb) kfree(awb);
+        if (ahb) kfree(ahb);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
         return;
     }
     if (argc == 2 && strcmp(argv[1], "set") == 0) {
@@ -1315,13 +1430,44 @@ static void builtin_cursor(int argc, char **argv) {
             }
             return;
         }
-        if (!wm_set_cursor_scale_str(nw, nh)) {
-            wm_get_cursor_scale_str(&w_str, &h_str);
-            printf("cursor: failed to apply %s x %s (active: %s x %s)\n", nw, nh, w_str, h_str);
-            return;
+        udt_val_t wu = udt_from_dec_str(UDT_KIND_UINT64, nw);
+        udt_val_t hu = udt_from_dec_str(UDT_KIND_UINT64, nh);
+        udt_hw_result_t hw_res;
+        udt_hw_result_init(&hw_res);
+        bool ok = wm_set_cursor_scale(&wu, &hu, &hw_res);
+        udt_val_t aw, ah;
+        udt_val_init(&aw, UDT_KIND_UINT64);
+        udt_val_init(&ah, UDT_KIND_UINT64);
+        wm_get_cursor_scale(&aw, &ah);
+        size_t wl = udt_to_dec_str(wu, NULL, 0u);
+        size_t hl = udt_to_dec_str(hu, NULL, 0u);
+        size_t alw = udt_to_dec_str(aw, NULL, 0u);
+        size_t alh = udt_to_dec_str(ah, NULL, 0u);
+        char *wb = (char *)kmalloc(wl + 1u);
+        char *hb = (char *)kmalloc(hl + 1u);
+        char *awb = (char *)kmalloc(alw + 1u);
+        char *ahb = (char *)kmalloc(alh + 1u);
+        if (wb) udt_to_dec_str(wu, wb, wl + 1u);
+        if (hb) udt_to_dec_str(hu, hb, hl + 1u);
+        if (awb) udt_to_dec_str(aw, awb, alw + 1u);
+        if (ahb) udt_to_dec_str(ah, ahb, alh + 1u);
+        if (!ok) {
+            printf("cursor: device '%s' (%u-bit protocol, status=%d) failed to apply %s x %s (active: %s x %s)\n",
+                   hw_res.device_name ? hw_res.device_name : "WM-Cursor",
+                   (unsigned)hw_res.protocol_bits, (int)hw_res.status,
+                   wb ? wb : nw, hb ? hb : nh, awb ? awb : "?", ahb ? ahb : "?");
+        } else {
+            printf("Selected cursor size: %s x %s\n", awb ? awb : nw, ahb ? ahb : nh);
         }
-        wm_get_cursor_scale_str(&w_str, &h_str);
-        printf("Selected cursor size: %s x %s\n", w_str, h_str);
+        if (wb) kfree(wb);
+        if (hb) kfree(hb);
+        if (awb) kfree(awb);
+        if (ahb) kfree(ahb);
+        udt_hw_result_destroy(&hw_res);
+        udt_val_destroy(&wu);
+        udt_val_destroy(&hu);
+        udt_val_destroy(&aw);
+        udt_val_destroy(&ah);
         return;
     }
     printf("Usage: cursor <show | default | set <width> <height>>\n");
@@ -1837,16 +1983,31 @@ static void builtin_kill(int argc, char **argv) {
         printf("Usage: kill <pid>\n");
         return;
     }
-    const char *str = argv[1];
-    uint32_t pid = 0;
-    while (*str >= '0' && *str <= '9') {
-        pid = pid * 10 + (uint32_t)(*str - '0');
-        str++;
-    }
-    if (pid == 0 || *str != '\0') {
+    bool is_zero = false;
+    const char *norm = normalize_positive_decimal(argv[1], &is_zero);
+    if (!norm) {
         printf("kill: invalid PID '%s'\n", argv[1]);
         return;
     }
+    udt_val_t pid_udt = udt_from_dec_str(UDT_KIND_UINT32, norm);
+    if (pid_udt.oom_error) {
+        udt_val_destroy(&pid_udt);
+        printf("kill: out of memory parsing PID\n");
+        return;
+    }
+    uint32_t pid = 0u;
+    udt_hw_status_t st = udt_hw_encode_u32(&pid_udt, &pid);
+    if (st != UDT_HW_OK || pid == 0u) {
+        size_t plen = udt_to_dec_str(pid_udt, NULL, 0u);
+        char *pbuf = (char *)kmalloc(plen + 1u);
+        if (pbuf) udt_to_dec_str(pid_udt, pbuf, plen + 1u);
+        printf("kill: process table (status=%d) cannot address PID %s\n",
+               (int)st, pbuf ? pbuf : norm);
+        if (pbuf) kfree(pbuf);
+        udt_val_destroy(&pid_udt);
+        return;
+    }
+    udt_val_destroy(&pid_udt);
     process_kill_by_pid(pid);
 }
 
@@ -2154,6 +2315,10 @@ static void builtin_rtc(int argc, char **argv) {
         rtc_print_field("Total ms:   ", tms, err);
 
         err = RTC_OK;
+        char *tns = rtc_get_total_ns_alloc(&err);
+        rtc_print_field("Total ns:   ", tns, err);
+
+        err = RTC_OK;
         char *tdays = rtc_get_total_days_alloc(&err);
         rtc_print_field("Total days: ", tdays, err);
 
@@ -2245,12 +2410,14 @@ static void builtin_rtc(int argc, char **argv) {
 
     if (strcmp(sub, "set") == 0) {
         if (argc < 3) {
-            printf("Usage: rtc set <YYYY-MM-DD HH:MM:SS | YYYY-MM-DD | HH:MM:SS | ms <N> | sec <N> | days <N>>\n");
+            printf("Usage: rtc set <YYYY-MM-DD HH:MM:SS | YYYY-MM-DD | HH:MM:SS | ns <N> | ms <N> | sec <N> | days <N>>\n");
             return;
         }
         rtc_status_t err = RTC_OK;
         bool ok = false;
-        if (argc >= 4 && (strcmp(argv[2], "ms") == 0 || strcmp(argv[2], "total_ms") == 0)) {
+        if (argc >= 4 && (strcmp(argv[2], "ns") == 0 || strcmp(argv[2], "total_ns") == 0)) {
+            ok = rtc_set_spec(argv[3], RTC_SET_NS, &err);
+        } else if (argc >= 4 && (strcmp(argv[2], "ms") == 0 || strcmp(argv[2], "total_ms") == 0)) {
             ok = rtc_set_spec(argv[3], RTC_SET_MS, &err);
         } else if (argc >= 4 && (strcmp(argv[2], "sec") == 0 || strcmp(argv[2], "s") == 0)) {
             ok = rtc_set_spec(argv[3], RTC_SET_SEC, &err);
@@ -2277,7 +2444,7 @@ static void builtin_rtc(int argc, char **argv) {
 
     if (strcmp(sub, "add") == 0) {
         if (argc < 4) {
-            printf("Usage: rtc add <ms|sec|min|hour|day|week|month|year> <amount>\n");
+            printf("Usage: rtc add <ns|us|ms|sec|min|hour|day|week|month|year> <amount>\n");
             return;
         }
         rtc_status_t err = RTC_OK;
@@ -2808,7 +2975,36 @@ static void builtin_hardware(int argc, char **argv) {
             printf("Usage: hardware info <device_id>\n");
             return;
         }
-        uint32_t id = (uint32_t)atoi(argv[2]);
+        const char *str = argv[2];
+        if (!str || *str == '\0') {
+            printf("Usage: hardware info <device_id>\n");
+            return;
+        }
+        for (const char *p = str; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                printf("hardware: invalid device ID '%s'\n", argv[2]);
+                return;
+            }
+        }
+        udt_val_t id_udt = udt_from_dec_str(UDT_KIND_UINT32, str);
+        if (id_udt.oom_error) {
+            udt_val_destroy(&id_udt);
+            printf("hardware: out of memory parsing device ID\n");
+            return;
+        }
+        uint32_t id = 0u;
+        udt_hw_status_t st = udt_hw_encode_u32(&id_udt, &id);
+        if (st != UDT_HW_OK) {
+            size_t ilen = udt_to_dec_str(id_udt, NULL, 0u);
+            char *ibuf = (char *)kmalloc(ilen + 1u);
+            if (ibuf) udt_to_dec_str(id_udt, ibuf, ilen + 1u);
+            printf("hardware: device registry (32-bit ID, status=%d) cannot address device %s\n",
+                   (int)st, ibuf ? ibuf : str);
+            if (ibuf) kfree(ibuf);
+            udt_val_destroy(&id_udt);
+            return;
+        }
+        udt_val_destroy(&id_udt);
         const device_node_t *dev = device_find_by_id(id);
         if (!dev) {
             printf("hardware: device ID %u not found. Run 'hardware list' for available IDs.\n", id);

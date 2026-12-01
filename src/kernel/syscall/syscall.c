@@ -790,6 +790,9 @@ static ipo_uarg_t syscall_builtin_get_exit_code(ipo_uarg_t num, ipo_uarg_t argc,
     return (uint32_t)process_get_exit_code();
 }
 
+static bool syscall_is_udt_or_num_arg(ipo_uarg_t arg);
+static udt_val_t syscall_decode_udt_or_scalar(ipo_uarg_t arg, bool is_signed_scalar);
+
 static ipo_uarg_t syscall_builtin_set_return_value(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || argv == NULL) return (uint32_t)-1;
@@ -801,8 +804,31 @@ static ipo_uarg_t syscall_builtin_set_return_value(ipo_uarg_t num, ipo_uarg_t ar
     uint32_t size = 0;
 
     if (type == PROC_RET_INT) {
-        int_val = (int32_t)argv[1];
-        type_name = "int";
+        udt_val_t u = syscall_decode_udt_or_scalar(argv[1], true);
+        int64_t i64 = 0;
+        if (u.kind == UDT_KIND_BOOL) {
+            bool b = udt_to_bool(u);
+            udt_val_destroy(&u);
+            process_set_current_return_value(PROC_RET_STRING, "bool", b ? "true" : "false", b ? 1 : 0, NULL, 0);
+            return 0;
+        } else if (!u.is_float && udt_to_i64_checked(u, &i64) && i64 >= -2147483648LL && i64 <= 2147483647LL) {
+            int_val = (int32_t)i64;
+            type_name = "int";
+            udt_val_destroy(&u);
+        } else {
+            size_t dlen = udt_to_dec_str(u, NULL, 0u);
+            char *dbuf = (char *)kmalloc(dlen + 1u);
+            if (!dbuf) {
+                udt_val_destroy(&u);
+                return (uint32_t)-1;
+            }
+            udt_to_dec_str(u, dbuf, dlen + 1u);
+            const char *kname = udt_kind_name(u.kind);
+            udt_val_destroy(&u);
+            process_set_current_return_value(PROC_RET_STRING, kname ? kname : "udt", dbuf, 0, NULL, 0);
+            kfree(dbuf);
+            return 0;
+        }
     } else if (type == PROC_RET_CHAR) {
         int_val = (int32_t)(char)argv[1];
         type_name = "char";
@@ -2054,7 +2080,7 @@ static ipo_uarg_t syscall_builtin_clock_gettime(ipo_uarg_t num, ipo_uarg_t argc,
         return (ipo_uarg_t)(ipo_sarg_t)-1;
     }
     if (clock_id == IPO_CLOCK_MONOTONIC) {
-        uint64_t ns = timer_nanos64();
+        uint64_t ns = timer_nanos();
         out_ts->tv_sec = ns / 1000000000ULL;
         out_ts->tv_nsec = ns % 1000000000ULL;
         return 0u;
@@ -2067,7 +2093,7 @@ static ipo_uarg_t syscall_builtin_clock_gettime(ipo_uarg_t num, ipo_uarg_t argc,
             out_ts->tv_sec = sec0 - 62167219200ULL;
             out_ts->tv_nsec = (uint64_t)ms * 1000000ULL;
         } else {
-            uint64_t ns = timer_nanos64();
+            uint64_t ns = timer_nanos();
             out_ts->tv_sec = ns / 1000000000ULL;
             out_ts->tv_nsec = ns % 1000000000ULL;
         }
@@ -2281,11 +2307,48 @@ static ipo_uarg_t syscall_builtin_free(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     return 0;
 }
 
+static bool syscall_is_printable_user_str(const char *s) {
+    if (!s || !syscall_user_str_ok(s)) return false;
+    if (s[0] == '\0') return false;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (!((c >= 0x20u && c <= 0x7Eu) || c == '\n' || c == '\r' || c == '\t' || c >= 0x80u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ipo_uarg_t syscall_builtin_exit(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     int code = 0;
+    bool has_udt_ret = false;
+    bool has_str_ret = false;
+    const char *str_ret = NULL;
+    udt_val_t exit_udt;
+    udt_val_init(&exit_udt, UDT_KIND_INT);
     if (argc > 0 && argv != NULL) {
-        code = (int)argv[0];
+        if (!syscall_is_udt_or_num_arg(argv[0])) {
+            const char *s = (const char *)(uintptr_t)argv[0];
+            if (s != NULL && (uintptr_t)s >= 0x1000u && syscall_is_printable_user_str(s)) {
+                has_str_ret = true;
+                str_ret = s;
+            }
+        }
+        if (!has_str_ret) {
+            udt_val_destroy(&exit_udt);
+            exit_udt = syscall_decode_udt_or_scalar(argv[0], true);
+            int64_t i64 = 0;
+            if (exit_udt.kind == UDT_KIND_BOOL) {
+                has_udt_ret = true;
+                code = udt_to_bool(exit_udt) ? 1 : 0;
+            } else if (!exit_udt.is_float && udt_to_i64_checked(exit_udt, &i64) && i64 >= -2147483648LL && i64 <= 2147483647LL) {
+                code = (int)i64;
+            } else {
+                has_udt_ret = true;
+                code = (int)udt_to_i64_abi(exit_udt);
+            }
+        }
     }
     process_t *proc = process_get_current();
     if (proc != NULL) {
@@ -2299,9 +2362,27 @@ static ipo_uarg_t syscall_builtin_exit(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             proc->completed_and_acknowledged = true;
         }
         if (!proc->return_val_explicit) {
-            process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+            if (has_str_ret) {
+                process_set_current_return_value(PROC_RET_STRING, "char*", str_ret, 0, NULL, 0);
+            } else if (has_udt_ret && exit_udt.kind == UDT_KIND_BOOL) {
+                process_set_current_return_value(PROC_RET_STRING, "bool", code ? "true" : "false", code, NULL, 0);
+            } else if (has_udt_ret) {
+                size_t dlen = udt_to_dec_str(exit_udt, NULL, 0u);
+                char *dbuf = (char *)kmalloc(dlen + 1u);
+                if (dbuf) {
+                    udt_to_dec_str(exit_udt, dbuf, dlen + 1u);
+                    const char *kname = udt_kind_name(exit_udt.kind);
+                    process_set_current_return_value(PROC_RET_STRING, kname ? kname : "udt", dbuf, 0, NULL, 0);
+                    kfree(dbuf);
+                } else {
+                    process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+                }
+            } else {
+                process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+            }
         }
     }
+    udt_val_destroy(&exit_udt);
     process_set_last_exit_code(code);
     process_yield_kernel();
     while (1) {
@@ -2578,23 +2659,277 @@ static ipo_uarg_t syscall_builtin_wm_get_screen_bounds(ipo_uarg_t num, ipo_uarg_
     return 1u;
 }
 
+static bool syscall_str_ci_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + ('a' - 'A')) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return false;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool syscall_classify_num_str(const char *s, bool *out_is_float) {
+    if (out_is_float) *out_is_float = false;
+    if (!s || !*s) return false;
+    const char *p = s;
+    if (*p == '+' || *p == '-') p++;
+    if (syscall_str_ci_eq(p, "nan") || syscall_str_ci_eq(p, "inf") || syscall_str_ci_eq(p, "infinity")) {
+        if (out_is_float) *out_is_float = true;
+        return true;
+    }
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) return false;
+        while (*p) {
+            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) return false;
+            p++;
+        }
+        return true;
+    }
+    if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+        p += 2;
+        if (*p != '0' && *p != '1') return false;
+        while (*p) {
+            if (*p != '0' && *p != '1') return false;
+            p++;
+        }
+        return true;
+    }
+    bool saw_digit = false;
+    bool is_flt = false;
+    while (*p >= '0' && *p <= '9') { saw_digit = true; p++; }
+    if (*p == '.') {
+        is_flt = true;
+        p++;
+        while (*p >= '0' && *p <= '9') { saw_digit = true; p++; }
+    }
+    if (!saw_digit) return false;
+    if (*p == 'e' || *p == 'E') {
+        is_flt = true;
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (*p < '0' || *p > '9') return false;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    if (*p != '\0') return false;
+    if (out_is_float) *out_is_float = is_flt;
+    return true;
+}
+
+static bool syscall_is_udt_or_num_arg(ipo_uarg_t arg) {
+    const uint8_t *ptr = (const uint8_t *)(uintptr_t)arg;
+    if (ptr != NULL && syscall_user_buf_ok(ptr, 24u)) {
+        uint32_t magic = 0u, flags32 = 0u;
+        uint64_t cc64 = 0ULL;
+        memcpy(&magic, ptr + 0u, 4u);
+        memcpy(&flags32, ptr + 8u, 4u);
+        memcpy(&cc64, ptr + 16u, 8u);
+        if (magic == 0x31544455u && cc64 > 0ULL) {
+            uint8_t cb = (uint8_t)(flags32 & 0xFFu);
+            if (cb > 0u && cc64 <= (uint64_t)((((size_t)-1) - 24u) / (size_t)cb)) {
+                size_t total = 24u + (size_t)cc64 * (size_t)cb;
+                if (total <= (size_t)0xFFFFFFFFu && syscall_user_buf_ok(ptr, (ipo_size_t)total)) {
+                    return true;
+                }
+            }
+        }
+    }
+    const char *str = (const char *)(uintptr_t)arg;
+    if (str != NULL && syscall_user_str_ok(str) && syscall_classify_num_str(str, NULL)) {
+        return true;
+    }
+    return false;
+}
+
+static udt_val_t syscall_decode_udt_or_scalar(ipo_uarg_t arg, bool is_signed_scalar) {
+    const uint8_t *ptr = (const uint8_t *)(uintptr_t)arg;
+    if (ptr != NULL && syscall_user_buf_ok(ptr, 24u)) {
+        uint32_t magic = 0u, flags32 = 0u;
+        uint64_t cc64 = 0ULL;
+        memcpy(&magic, ptr + 0u, 4u);
+        memcpy(&flags32, ptr + 8u, 4u);
+        memcpy(&cc64, ptr + 16u, 8u);
+        if (magic == 0x31544455u && cc64 > 0ULL) {
+            uint8_t cb = (uint8_t)(flags32 & 0xFFu);
+            if (cb > 0u && cc64 <= (uint64_t)((((size_t)-1) - 24u) / (size_t)cb)) {
+                size_t total = 24u + (size_t)cc64 * (size_t)cb;
+                if (total <= (size_t)0xFFFFFFFFu && syscall_user_buf_ok(ptr, (ipo_size_t)total)) {
+                    udt_val_t out;
+                    if (udt_deserialize(ptr, total, &out)) {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    const char *str = (const char *)(uintptr_t)arg;
+    bool is_flt = false;
+    if (str != NULL && syscall_user_str_ok(str) && syscall_classify_num_str(str, &is_flt)) {
+        if (is_flt) {
+            return udt_from_dec_str(UDT_KIND_LDOUBLE, str);
+        }
+        return udt_from_dec_str(is_signed_scalar ? UDT_KIND_INT : UDT_KIND_UINT, str);
+    }
+    return is_signed_scalar
+        ? udt_make_i64(UDT_KIND_INT, (int64_t)(int32_t)arg)
+        : udt_make_u64(UDT_KIND_UINT64, (uint64_t)arg);
+}
+
+int ipo_kernel_apply_exit_val(const void *kbuf, size_t klen, uint64_t scalar_val, bool has_kbuf, bool allow_raw_str) {
+    process_t *proc = process_get_current();
+    int code = (int)(int32_t)scalar_val;
+
+    if (has_kbuf && kbuf != NULL) {
+        if (klen >= 24u) {
+            const uint8_t *ubuf = (const uint8_t *)kbuf;
+            uint32_t magic = 0u, flags32 = 0u;
+            uint64_t cc64 = 0ULL;
+            memcpy(&magic, ubuf + 0u, 4u);
+            memcpy(&flags32, ubuf + 8u, 4u);
+            memcpy(&cc64, ubuf + 16u, 8u);
+            uint8_t cb = (uint8_t)(flags32 & 0xFFu);
+            if (magic == 0x31544455u && cc64 > 0ULL && cb > 0u) {
+                udt_val_t u;
+                if (udt_deserialize(ubuf, klen, &u)) {
+                    int64_t i64 = 0;
+                    if (u.kind == UDT_KIND_BOOL) {
+                        bool b = udt_to_bool(u);
+                        code = b ? 1 : 0;
+                        if (proc) process_set_current_return_value(PROC_RET_STRING, "bool", b ? "true" : "false", code, NULL, 0);
+                    } else if (!u.is_float && udt_to_i64_checked(u, &i64) && i64 >= -2147483648LL && i64 <= 2147483647LL) {
+                        code = (int)i64;
+                        if (proc) process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+                    } else {
+                        size_t dlen = udt_to_dec_str(u, NULL, 0u);
+                        char *dbuf = (char *)kmalloc(dlen + 1u);
+                        const char *kname = udt_kind_name(u.kind);
+                        code = (int)udt_to_i64_abi(u);
+                        if (dbuf) {
+                            udt_to_dec_str(u, dbuf, dlen + 1u);
+                            if (proc) process_set_current_return_value(PROC_RET_STRING, kname ? kname : "udt", dbuf, code, NULL, 0);
+                            kfree(dbuf);
+                        } else if (proc) {
+                            process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+                        }
+                    }
+                    udt_val_destroy(&u);
+                    return code;
+                }
+            }
+        }
+        const char *str = (const char *)kbuf;
+        bool is_flt = false;
+        if (klen > 0u && syscall_classify_num_str(str, &is_flt)) {
+            udt_val_t u = udt_from_dec_str(is_flt ? UDT_KIND_LDOUBLE : UDT_KIND_INT, str);
+            int64_t i64 = 0;
+            if (!u.is_float && udt_to_i64_checked(u, &i64) && i64 >= -2147483648LL && i64 <= 2147483647LL) {
+                code = (int)i64;
+                if (proc) process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+            } else {
+                size_t dlen = udt_to_dec_str(u, NULL, 0u);
+                char *dbuf = (char *)kmalloc(dlen + 1u);
+                const char *kname = udt_kind_name(u.kind);
+                code = (int)udt_to_i64_abi(u);
+                if (dbuf) {
+                    udt_to_dec_str(u, dbuf, dlen + 1u);
+                    if (proc) process_set_current_return_value(PROC_RET_STRING, kname ? kname : "udt", dbuf, code, NULL, 0);
+                    kfree(dbuf);
+                }
+            }
+            udt_val_destroy(&u);
+            return code;
+        }
+        if (allow_raw_str) {
+            if (proc) process_set_current_return_value(PROC_RET_STRING, "char*", str, 0, NULL, 0);
+            return 0;
+        }
+    }
+
+    int64_t s64 = (int64_t)scalar_val;
+    if (s64 >= -2147483648LL && s64 <= 2147483647LL) {
+        code = (int)s64;
+        if (proc) process_set_current_return_value(PROC_RET_INT, "int", NULL, code, NULL, 0);
+    } else {
+        udt_val_t u = udt_make_u64(UDT_KIND_UINT64, scalar_val);
+        size_t dlen = udt_to_dec_str(u, NULL, 0u);
+        char *dbuf = (char *)kmalloc(dlen + 1u);
+        code = (int)(uint32_t)scalar_val;
+        if (dbuf) {
+            udt_to_dec_str(u, dbuf, dlen + 1u);
+            if (proc) process_set_current_return_value(PROC_RET_STRING, "uint64_t", dbuf, code, NULL, 0);
+            kfree(dbuf);
+        }
+        udt_val_destroy(&u);
+    }
+    return code;
+}
+
 static ipo_uarg_t syscall_builtin_wm_set_cursor_scale(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || argv == NULL) return 0u;
-    int width = (int)argv[0];
-    int height = (int)argv[1];
-    return wm_set_cursor_scale(width, height) ? 1u : 0u;
+    udt_val_t w = syscall_decode_udt_or_scalar(argv[0], true);
+    udt_val_t h = syscall_decode_udt_or_scalar(argv[1], true);
+    bool ok = wm_set_cursor_scale(&w, &h, NULL);
+    udt_val_destroy(&w);
+    udt_val_destroy(&h);
+    return ok ? 1u : 0u;
 }
 
 static ipo_uarg_t syscall_builtin_wm_get_cursor_scale(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || argv == NULL) return 0u;
+    udt_val_t wu, hu;
+    udt_val_init(&wu, UDT_KIND_UINT64);
+    udt_val_init(&hu, UDT_KIND_UINT64);
+    wm_get_cursor_scale(&wu, &hu);
+
+    if (argc >= 4u) {
+        uint8_t *out_w_buf = (uint8_t *)(uintptr_t)argv[0];
+        size_t w_cap = (size_t)argv[1];
+        uint8_t *out_h_buf = (uint8_t *)(uintptr_t)argv[2];
+        size_t h_cap = (size_t)argv[3];
+        if (out_w_buf && w_cap > 0u && !syscall_user_buf_ok(out_w_buf, (ipo_size_t)w_cap)) {
+            udt_val_destroy(&wu); udt_val_destroy(&hu); return 0u;
+        }
+        if (out_h_buf && h_cap > 0u && !syscall_user_buf_ok(out_h_buf, (ipo_size_t)h_cap)) {
+            udt_val_destroy(&wu); udt_val_destroy(&hu); return 0u;
+        }
+        uint8_t *sw = NULL, *sh = NULL;
+        size_t sw_len = 0u, sh_len = 0u;
+        bool ok = true;
+        if (out_w_buf) {
+            if (!udt_serialize(wu, &sw, &sw_len) || sw_len > w_cap) ok = false;
+            else memcpy(out_w_buf, sw, sw_len);
+        }
+        if (ok && out_h_buf) {
+            if (!udt_serialize(hu, &sh, &sh_len) || sh_len > h_cap) ok = false;
+            else memcpy(out_h_buf, sh, sh_len);
+        }
+        if (sw) kfree(sw);
+        if (sh) kfree(sh);
+        udt_val_destroy(&wu);
+        udt_val_destroy(&hu);
+        return ok ? 1u : 0u;
+    }
+
     int *out_w = (int *)(uintptr_t)argv[0];
     int *out_h = (int *)(uintptr_t)argv[1];
-    if (out_w && !syscall_user_buf_ok(out_w, sizeof(int))) return 0u;
-    if (out_h && !syscall_user_buf_ok(out_h, sizeof(int))) return 0u;
-    int w = 0, h = 0;
-    wm_get_cursor_scale(&w, &h);
+    if (out_w && !syscall_user_buf_ok(out_w, sizeof(int))) {
+        udt_val_destroy(&wu); udt_val_destroy(&hu); return 0u;
+    }
+    if (out_h && !syscall_user_buf_ok(out_h, sizeof(int))) {
+        udt_val_destroy(&wu); udt_val_destroy(&hu); return 0u;
+    }
+    int64_t wi = 0, hi = 0;
+    int w = udt_to_i64_checked(wu, &wi)
+        ? (wi > 0x7FFFFFFFLL ? 0x7FFFFFFF : (wi < -0x80000000LL ? (-0x7FFFFFFF - 1) : (int)wi))
+        : (wu.is_signed && udt_to_bool(wu) ? (-0x7FFFFFFF - 1) : 0x7FFFFFFF);
+    int h = udt_to_i64_checked(hu, &hi)
+        ? (hi > 0x7FFFFFFFLL ? 0x7FFFFFFF : (hi < -0x80000000LL ? (-0x7FFFFFFF - 1) : (int)hi))
+        : (hu.is_signed && udt_to_bool(hu) ? (-0x7FFFFFFF - 1) : 0x7FFFFFFF);
+    udt_val_destroy(&wu);
+    udt_val_destroy(&hu);
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     return 1u;
@@ -2664,7 +2999,12 @@ static ipo_uarg_t syscall_builtin_vga_set_mode(ipo_uarg_t num, ipo_uarg_t argc, 
         return 0;
     }
     if (argv[0] == 4 && argc >= 3) {
-        return vga_gfx_set_resolution((int)argv[1], (int)argv[2]) ? 1u : 0u;
+        udt_val_t w = syscall_decode_udt_or_scalar(argv[1], true);
+        udt_val_t h = syscall_decode_udt_or_scalar(argv[2], true);
+        bool ok = vga_gfx_set_resolution(&w, &h, NULL);
+        udt_val_destroy(&w);
+        udt_val_destroy(&h);
+        return ok ? 1u : 0u;
     }
     process_t *cur = process_get_current();
     if (argv[0] == 1) {
