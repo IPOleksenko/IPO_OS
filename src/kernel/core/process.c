@@ -5372,12 +5372,20 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     cpu_sched_t *cs = get_cpu_sched_for(my_cpu);
     if (cs && cs->cur_proc != NULL) {
         enum { BATCH_KSTACK_SIZE = 65536u };
+        process_t **kprocs = (process_t **)kmalloc((size_t)count * sizeof(process_t *));
+        if (!kprocs) {
+            return -1;
+        }
+        for (int i = 0; i < count; i++) {
+            kprocs[i] = procs[i];
+        }
         uint8_t *kstack = (uint8_t *)kmalloc(BATCH_KSTACK_SIZE);
         if (!kstack) {
+            kfree(kprocs);
             return -1;
         }
         process_batch_kstack_args_t args = {
-            .procs = procs,
+            .procs = kprocs,
             .count = count,
             .separate_windows = separate_windows,
             .result = -1,
@@ -5396,6 +5404,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
             : "esi", "ecx", "memory", "cc"
         );
         kfree(kstack);
+        kfree(kprocs);
         return args.result;
     }
 

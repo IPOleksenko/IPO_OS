@@ -171,7 +171,8 @@ static void timer_preempt_if_due(void) {
         return;
     }
 
-    if (smp_get_active_cpu_count() > 1u && process_ap_has_pending_work()) {
+    if (smp_get_active_cpu_count() > 1u &&
+        (process_ap_has_pending_work() || process_is_batch_active())) {
         smp_send_ap_preempt_ipi();
     }
 
