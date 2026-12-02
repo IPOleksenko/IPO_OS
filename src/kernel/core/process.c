@@ -5361,8 +5361,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     }
 
     process_ensure_cpu_sched();
-    cpu_sched_t *bsp_cs = get_cpu_sched_for(0u);
+    cpu_sched_t *bsp_cs = get_cpu_sched_for(smp_get_current_cpu_id());
     process_t *old_process = bsp_cs->cur_proc;
+    process_thread_t *old_current_thread = bsp_cs->current_thread;
     address_space_t *old_address_space =
         old_process ? old_process->address_space : NULL;
     process_t **old_batch_procs = batch_procs;
@@ -5882,6 +5883,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     bsp_cs->scheduler_esp = old_scheduler_esp;
     bsp_cs->in_process_context = old_in_process_context;
     bsp_cs->cur_proc = old_process;
+    bsp_cs->current_thread = old_current_thread;
     batch_displayed_fg = NULL;
     process_sync_shared_context();
 
