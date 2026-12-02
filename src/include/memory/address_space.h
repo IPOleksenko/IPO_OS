@@ -74,6 +74,8 @@ ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtu
 void  address_space_trampoline_init(void);
 void *address_space_get_audio_tramp_stack_top(void);
 void *address_space_get_copy_tramp_stack_top(void);
+void *address_space_alloc_batch_tramp_stack_top(ipo_vaddr_t *out_saved_top);
+void address_space_free_batch_tramp_stack_top(ipo_vaddr_t saved_top);
 bool  address_space_is_trampoline_addr(ipo_vaddr_t virtual_address);
 bool  address_space_handle_trampoline_fault(ipo_vaddr_t fault_address,
                                             ipo_reg_t error_code,

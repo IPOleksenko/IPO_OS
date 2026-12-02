@@ -5371,7 +5371,6 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     uint32_t my_cpu = smp_get_current_cpu_id();
     cpu_sched_t *cs = get_cpu_sched_for(my_cpu);
     if (cs && cs->cur_proc != NULL) {
-        enum { BATCH_KSTACK_SIZE = 65536u };
         process_t **kprocs = (process_t **)kmalloc((size_t)count * sizeof(process_t *));
         if (!kprocs) {
             return -1;
@@ -5379,8 +5378,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         for (int i = 0; i < count; i++) {
             kprocs[i] = procs[i];
         }
-        uint8_t *kstack = (uint8_t *)kmalloc(BATCH_KSTACK_SIZE);
-        if (!kstack) {
+        ipo_vaddr_t saved_kstack_top = 0u;
+        void *kstack_top = address_space_alloc_batch_tramp_stack_top(&saved_kstack_top);
+        if (!kstack_top) {
             kfree(kprocs);
             return -1;
         }
@@ -5391,7 +5391,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
             .result = -1,
         };
         process_batch_kstack_args_t *arg_ptr = &args;
-        uintptr_t new_sp = ((uintptr_t)kstack + BATCH_KSTACK_SIZE) & ~(uintptr_t)15u;
+        uintptr_t new_sp = (uintptr_t)kstack_top & ~(uintptr_t)15u;
         __asm__ volatile(
             "movl %%esp, %%esi\n\t"
             "movl %1, %%esp\n\t"
@@ -5403,7 +5403,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
             : "i"(process_run_batch_kstack_trampoline)
             : "esi", "ecx", "memory", "cc"
         );
-        kfree(kstack);
+        address_space_free_batch_tramp_stack_top(saved_kstack_top);
         kfree(kprocs);
         return args.result;
     }
