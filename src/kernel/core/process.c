@@ -5346,7 +5346,63 @@ int process_run_batch_windows(process_t **procs, int count, const int *window_id
     return process_run_batch_ex(procs, count, separate_windows);
 }
 
+static volatile uint32_t s_batch_owner_cpu = 0u;
+
+static int process_run_batch_ex_impl(process_t **procs, int count, bool separate_windows);
+
+typedef struct {
+    process_t **procs;
+    int count;
+    bool separate_windows;
+    int result;
+} process_batch_kstack_args_t;
+
+__attribute__((noinline))
+static void process_run_batch_kstack_trampoline(process_batch_kstack_args_t *args) {
+    args->result = process_run_batch_ex_impl(args->procs, args->count, args->separate_windows);
+}
+
 int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
+    if (!procs || count <= 0) {
+        return -1;
+    }
+
+    process_ensure_cpu_sched();
+    uint32_t my_cpu = smp_get_current_cpu_id();
+    cpu_sched_t *cs = get_cpu_sched_for(my_cpu);
+    if (cs && cs->cur_proc != NULL) {
+        enum { BATCH_KSTACK_SIZE = 65536u };
+        uint8_t *kstack = (uint8_t *)kmalloc(BATCH_KSTACK_SIZE);
+        if (!kstack) {
+            return -1;
+        }
+        process_batch_kstack_args_t args = {
+            .procs = procs,
+            .count = count,
+            .separate_windows = separate_windows,
+            .result = -1,
+        };
+        process_batch_kstack_args_t *arg_ptr = &args;
+        uintptr_t new_sp = ((uintptr_t)kstack + BATCH_KSTACK_SIZE) & ~(uintptr_t)15u;
+        __asm__ volatile(
+            "movl %%esp, %%esi\n\t"
+            "movl %1, %%esp\n\t"
+            "subl $12, %%esp\n\t"
+            "pushl %0\n\t"
+            "call %P2\n\t"
+            "movl %%esi, %%esp\n\t"
+            : "+a"(arg_ptr), "+d"(new_sp)
+            : "i"(process_run_batch_kstack_trampoline)
+            : "esi", "ecx", "memory", "cc"
+        );
+        kfree(kstack);
+        return args.result;
+    }
+
+    return process_run_batch_ex_impl(procs, count, separate_windows);
+}
+
+static int process_run_batch_ex_impl(process_t **procs, int count, bool separate_windows) {
     if (!procs || count <= 0) {
         return -1;
     }
@@ -5361,33 +5417,53 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     }
 
     process_ensure_cpu_sched();
-    cpu_sched_t *bsp_cs = get_cpu_sched_for(smp_get_current_cpu_id());
+    uint32_t my_cpu = smp_get_current_cpu_id();
+    cpu_sched_t *bsp_cs = get_cpu_sched_for(my_cpu);
     process_t *old_process = bsp_cs->cur_proc;
     process_thread_t *old_current_thread = bsp_cs->current_thread;
     address_space_t *old_address_space =
         old_process ? old_process->address_space : NULL;
-    process_t **old_batch_procs = batch_procs;
-    int old_batch_proc_count = batch_proc_count;
-    int old_batch_current_idx = batch_current_idx;
-    bool old_batch_active = batch_active;
-    bool old_batch_separate_windows = batch_separate_windows;
-    bool old_batch_shared_console_view = batch_shared_console_view;
-    bool old_batch_wm_was_active = batch_wm_was_active;
-    process_t *old_batch_foreground_proc = batch_foreground_proc;
     ipo_vaddr_t old_scheduler_esp = bsp_cs->scheduler_esp;
     bool old_in_process_context = bsp_cs->in_process_context;
     ipo_reg_t entry_flags = irq_save();
     bsp_cs->in_process_context = false;
 
-    batch_procs = procs;
-    batch_proc_count = count;
-    batch_current_idx = 0;
-    batch_active = true;
-    batch_separate_windows = separate_windows;
-    batch_shared_console_view = false;
-    batch_wm_was_active = wm_session_active();
-    batch_foreground_proc = NULL;
-    batch_displayed_fg = NULL;
+    process_t **old_batch_procs = NULL;
+    int old_batch_proc_count = 0;
+    int old_batch_current_idx = 0;
+    bool old_batch_active = false;
+    bool old_batch_separate_windows = false;
+    bool old_batch_shared_console_view = false;
+    bool old_batch_wm_was_active = false;
+    process_t *old_batch_foreground_proc = NULL;
+    uint32_t old_batch_owner_cpu = 0u;
+    uint32_t base_ap_workers = 0u;
+
+    {
+        ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+        old_batch_procs = batch_procs;
+        old_batch_proc_count = batch_proc_count;
+        old_batch_current_idx = batch_current_idx;
+        old_batch_active = batch_active;
+        old_batch_separate_windows = batch_separate_windows;
+        old_batch_shared_console_view = batch_shared_console_view;
+        old_batch_wm_was_active = batch_wm_was_active;
+        old_batch_foreground_proc = batch_foreground_proc;
+        old_batch_owner_cpu = s_batch_owner_cpu;
+        base_ap_workers = __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE);
+
+        __atomic_store_n(&s_batch_owner_cpu, my_cpu, __ATOMIC_RELEASE);
+        batch_procs = procs;
+        batch_proc_count = count;
+        batch_current_idx = 0;
+        __atomic_store_n(&batch_active, true, __ATOMIC_RELEASE);
+        batch_separate_windows = separate_windows;
+        batch_shared_console_view = false;
+        batch_wm_was_active = wm_session_active();
+        batch_foreground_proc = NULL;
+        batch_displayed_fg = NULL;
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+    }
     process_ensure_cpu_sched();
     process_sync_shared_context();
     process_signal_ap_work_available();
@@ -5455,6 +5531,10 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
     bool was_interrupted = false;
 
     while (1) {
+        if (__atomic_load_n(&s_batch_owner_cpu, __ATOMIC_ACQUIRE) != my_cpu) {
+            __asm__ volatile("sti; hlt");
+            continue;
+        }
         keyboard_poll();
         if (wm_session_active() && process_wm_has_focus() && vga_is_graphics_mode()) {
             wm_close_button_service_loop();
@@ -5606,7 +5686,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         }
 
         if (active_count == 0 &&
-            __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) <= base_ap_workers) {
             break;
         }
 
@@ -5748,7 +5828,8 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
 
         if (!selected_proc || !selected_thread) {
             smp_poll_local_tasks();
-            bool any_on_cpu = (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u);
+            uint32_t self_ap_worker = (my_cpu != 0u) ? 1u : 0u;
+            bool any_on_cpu = (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > self_ap_worker);
             if (!any_on_cpu) {
                 for (int i = 0; i < count; i++) {
                     if (procs[i] && process_any_thread_on_other_cpu(procs[i], 0u)) {
@@ -5872,6 +5953,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         batch_procs = old_batch_procs;
         batch_proc_count = old_batch_proc_count;
         batch_current_idx = old_batch_current_idx;
+        __atomic_store_n(&s_batch_owner_cpu, old_batch_owner_cpu, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&s_sched_lock, sflags);
     }
     if (!old_batch_active) {
