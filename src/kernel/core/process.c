@@ -74,16 +74,31 @@ static inline cpu_sched_t *get_cpu_sched(void) {
     return get_cpu_sched_for(smp_get_current_cpu_id());
 }
 
+static spinlock_t s_cpu_sched_init_lock = {0};
+
 static void process_ensure_cpu_sched(void) {
     uint32_t needed = smp_get_cpu_count();
     if (needed == 0u) needed = 1u;
-    if (s_cpu_sched && s_cpu_sched_cap >= needed) return;
+    if (__atomic_load_n(&s_cpu_sched, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&s_cpu_sched_cap, __ATOMIC_ACQUIRE) >= needed) {
+        return;
+    }
+    ipo_reg_t flags = spin_lock_irqsave(&s_cpu_sched_init_lock);
+    if (__atomic_load_n(&s_cpu_sched, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&s_cpu_sched_cap, __ATOMIC_RELAXED) >= needed) {
+        spin_unlock_irqrestore(&s_cpu_sched_init_lock, flags);
+        return;
+    }
     cpu_sched_t *arr = (cpu_sched_t *)kmalloc((size_t)needed * sizeof(cpu_sched_t));
-    if (!arr) return;
+    if (!arr) {
+        spin_unlock_irqrestore(&s_cpu_sched_init_lock, flags);
+        return;
+    }
     memset(arr, 0, (size_t)needed * sizeof(cpu_sched_t));
     arr[0] = s_boot_cpu_sched;
     __atomic_store_n(&s_cpu_sched_cap, needed, __ATOMIC_RELEASE);
     __atomic_store_n(&s_cpu_sched, arr, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&s_cpu_sched_init_lock, flags);
 }
 
 static inline process_t *process_cur_slot(void) {
@@ -441,23 +456,32 @@ static void process_switch_context(ipo_vaddr_t *old_esp, ipo_vaddr_t new_esp) {
 }
 
 bool process_in_process_context(void) {
-    return get_cpu_sched()->in_process_context;
+    ipo_reg_t flags = irq_save();
+    bool in_ctx = get_cpu_sched()->in_process_context;
+    irq_restore(flags);
+    return in_ctx;
 }
 
 process_thread_t *process_get_current_thread(void) {
+    ipo_reg_t flags = irq_save();
     cpu_sched_t *cs = get_cpu_sched();
-    if (cs->current_thread) return cs->current_thread;
-    return cs->cur_proc ? cs->cur_proc->current_thread : NULL;
+    process_thread_t *ret = cs->current_thread;
+    if (!ret && cs->cur_proc) {
+        ret = cs->cur_proc->current_thread;
+    }
+    irq_restore(flags);
+    return ret;
 }
 
 void process_yield_kernel(void) {
-    cpu_sched_t *cs = get_cpu_sched();
-    process_t *cur = cs->cur_proc;
-    if (cur && cur->demand_loading) {
-        process_demand_load_step(cur);
+    process_t *peek_cur = process_get_current();
+    if (peek_cur && peek_cur->demand_loading) {
+        process_demand_load_step(peek_cur);
     }
 
     ipo_reg_t yflags = irq_save();
+    cpu_sched_t *cs = get_cpu_sched();
+    process_t *cur = cs->cur_proc;
     if (!cs->in_process_context || cs->scheduler_esp == 0u || !cur) {
         irq_restore(yflags);
         return;
@@ -472,6 +496,8 @@ void process_yield_kernel(void) {
         irq_restore(yflags);
         io_wait();
         yflags = irq_save();
+        cs = get_cpu_sched();
+        cur = cs->cur_proc;
         if (!cs->in_process_context || cs->scheduler_esp == 0u || !cur) {
             irq_restore(yflags);
             return;
@@ -485,7 +511,7 @@ void process_yield_kernel(void) {
     } else {
         process_switch_context(&cur->stack_ptr, cs->scheduler_esp);
     }
-    cs->in_process_context = true;
+    get_cpu_sched()->in_process_context = true;
     irq_restore(yflags);
 }
 
@@ -3423,17 +3449,17 @@ ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint
         uint32_t pte_flags = process_mmap_pte_flags(prot);
         for (ipo_size_t off = 0u; off < aligned_len; off += 4096u) {
             void *frame = memory_page_alloc();
-            if (frame) {
-                memset(frame, 0, 4096u);
-            }
             if (!frame ||
-                !address_space_map(proc->address_space, chosen + (ipo_vaddr_t)off,
-                                   (ipo_paddr_t)(uintptr_t)frame, pte_flags)) {
+                !address_space_map_ex(proc->address_space, chosen + (ipo_vaddr_t)off,
+                                      (ipo_paddr_t)(uintptr_t)frame, pte_flags, false)) {
                 if (frame) memory_page_free(frame);
                 for (ipo_size_t r = 0u; r < off; r += 4096u) {
                     ipo_paddr_t p = address_space_get_physical(proc->address_space, chosen + (ipo_vaddr_t)r);
-                    address_space_unmap(proc->address_space, chosen + (ipo_vaddr_t)r);
+                    address_space_unmap_ex(proc->address_space, chosen + (ipo_vaddr_t)r, false);
                     if (p) memory_page_free((void *)(uintptr_t)p);
+                }
+                if (off > 0u) {
+                    smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
                 }
                 mflags = spin_lock_irqsave(&s_mmap_lock);
                 for (uint32_t i = 0u; i < proc->mmap_count; i++) {
@@ -3446,6 +3472,7 @@ ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint
                 return (ipo_vaddr_t)-1;
             }
         }
+        smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
     }
     return chosen;
 }
@@ -3494,12 +3521,18 @@ int process_munmap(process_t *proc, ipo_vaddr_t addr, ipo_size_t len) {
     spin_unlock_irqrestore(&s_mmap_lock, mflags);
 
     if (changed) {
+        bool unmapped_any = false;
         for (ipo_vaddr_t p = addr; p < un_end; p += 4096u) {
             ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
             if (phys) {
-                address_space_unmap(proc->address_space, p);
+                if (address_space_unmap_ex(proc->address_space, p, false)) {
+                    unmapped_any = true;
+                }
                 memory_page_free((void *)(uintptr_t)phys);
             }
+        }
+        if (unmapped_any) {
+            smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
         }
     }
     return 0;
@@ -3596,23 +3629,41 @@ int process_mprotect(process_t *proc, ipo_vaddr_t addr, ipo_size_t len, uint32_t
     }
     spin_unlock_irqrestore(&s_mmap_lock, mflags);
 
+    bool updated_any = false;
     for (ipo_vaddr_t p = addr; p < end; p += 4096u) {
         ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
         if (prot == IPO_PROT_NONE) {
             /* Keep physical frame intact while stripping PTE_USER so Ring-3 faults. */
-            if (phys && !address_space_map(proc->address_space, p, phys, ADDRESS_SPACE_PAGE_PRESENT)) {
-                return -1;
+            if (phys) {
+                if (!address_space_map_ex(proc->address_space, p, phys, ADDRESS_SPACE_PAGE_PRESENT, false)) {
+                    if (updated_any) {
+                        smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
+                    }
+                    return -1;
+                }
+                updated_any = true;
             }
         } else {
             uint32_t pte_flags = process_mmap_pte_flags(prot);
             void *frame = phys ? (void *)(uintptr_t)phys : memory_page_alloc();
-            if (!frame) return -1;
-            if (!phys) memset(frame, 0, 4096u);
-            if (!address_space_map(proc->address_space, p, (ipo_paddr_t)(uintptr_t)frame, pte_flags)) {
-                if (!phys) memory_page_free(frame);
+            if (!frame) {
+                if (updated_any) {
+                    smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
+                }
                 return -1;
             }
+            if (!address_space_map_ex(proc->address_space, p, (ipo_paddr_t)(uintptr_t)frame, pte_flags, false)) {
+                if (!phys) memory_page_free(frame);
+                if (updated_any) {
+                    smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
+                }
+                return -1;
+            }
+            updated_any = true;
         }
+    }
+    if (updated_any) {
+        smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
     }
     return 0;
 }
@@ -4146,6 +4197,14 @@ static bool process_any_thread_on_other_cpu(process_t *proc, uint32_t self_cpu) 
             return true;
         }
     }
+    uint32_t ncpus = smp_get_cpu_count();
+    for (uint32_t cpu = 0u; cpu < ncpus; cpu++) {
+        if (cpu == self_cpu) continue;
+        cpu_sched_t *cs = get_cpu_sched_for(cpu);
+        if (__atomic_load_n(&cs->cur_proc, __ATOMIC_ACQUIRE) == proc) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -4170,7 +4229,7 @@ static void process_wait_other_cpus_off_proc(process_t *proc) {
     if (!proc) return;
     uint32_t self = smp_get_current_cpu_id();
     while (process_any_thread_on_other_cpu(proc, self)) {
-        smp_send_broadcast_ipi(0xE0u);
+        smp_send_ap_preempt_ipi();
         io_wait();
     }
 }
@@ -4370,8 +4429,7 @@ int process_adjust_stack_size(process_t *proc, int32_t delta) {
         ipo_size_t add_bytes = ((ipo_size_t)delta + 4095u) & ~(ipo_size_t)4095u;
         if (add_bytes == 0u || add_bytes > th->stack_virtual_bottom) return -1;
         ipo_vaddr_t target_bottom = th->stack_virtual_bottom - (ipo_vaddr_t)add_bytes;
-        ipo_size_t max_stack = th->is_main ? 0x00800000u : (0x00100000u - 4096u);
-        if (th->stack_virtual_top - target_bottom > max_stack || target_bottom < 0x00100000u) {
+        if (target_bottom < 0x00100000u) {
             return -1;
         }
         return process_thread_handle_stack_fault(proc, th, target_bottom, 0u, target_bottom)
@@ -5085,11 +5143,11 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
         .guard_page = 0u,
         .sp = 0u
     };
-    if (arch_context_prepare(&proc->arch_ctx, &init_st,
-                             (ipo_vaddr_t)(uintptr_t)process_trampoline,
-                             (ipo_uarg_t)proc->pid,
-                             (void *)((ipo_vaddr_t)(uintptr_t)proc->stack_base + 4096u),
-                             &proc->stack_ptr) < 0) {
+    if (arch_context_prepare_phys_page(&proc->arch_ctx, &init_st,
+                                       (ipo_vaddr_t)(uintptr_t)process_trampoline,
+                                       (ipo_uarg_t)proc->pid,
+                                       (ipo_paddr_t)(uintptr_t)proc->stack_base,
+                                       &proc->stack_ptr) < 0) {
         printf("Failed to initialize process context\n");
         process_set_last_exit_code(126);
         process_cleanup(proc);
@@ -5688,6 +5746,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         spin_unlock_irqrestore(&s_sched_lock, sflags);
 
         if (!selected_proc || !selected_thread) {
+            smp_poll_local_tasks();
             bool any_on_cpu = (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u);
             if (!any_on_cpu) {
                 for (int i = 0; i < count; i++) {
@@ -5712,10 +5771,15 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
                 process_ipc_cancel_batch_waiters();
             }
             if (!audio_has_pending_work()) {
-                __asm__ volatile("sti; hlt; cli");
+                __asm__ volatile("sti; hlt");
             } else {
+                __asm__ volatile("sti");
                 io_wait();
             }
+            if (fg) {
+                __atomic_store_n(&bsp_cs->cur_proc, NULL, __ATOMIC_RELEASE);
+            }
+            smp_poll_local_tasks();
             continue;
         }
 
@@ -5753,8 +5817,9 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows) {
         process_thread_reap_detached(selected_proc);
         audio_service_pending();
         process_t *ran_proc = bsp_cs->cur_proc;
-        bsp_cs->cur_proc = NULL;
+        __atomic_store_n(&bsp_cs->cur_proc, NULL, __ATOMIC_RELEASE);
         process_sync_shared_context();
+        smp_poll_local_tasks();
         if (ran_proc && !ran_proc->is_running) {
             if (old_address_space) {
                 (void)address_space_activate(old_address_space);
@@ -6138,18 +6203,22 @@ void process_set_current_return_value(process_return_type_t type, const char *ty
 }
 
 process_t *process_get_current(void) {
+    ipo_reg_t flags = irq_save();
     uint32_t cpu = smp_get_current_cpu_id();
     cpu_sched_t *cs = get_cpu_sched_for(cpu);
-    if (cs->cur_proc != NULL) {
-        return cs->cur_proc;
+    process_t *cur = cs->cur_proc;
+    if (cur != NULL) {
+        irq_restore(flags);
+        return cur;
     }
     if (cpu == 0u) {
         process_shared_ctx_t *ctx = process_get_shared_context();
         if (ctx && ctx->magic == PROCESS_SHARED_MAGIC && ctx->current_process != NULL) {
-            return ctx->current_process;
+            cur = ctx->current_process;
         }
     }
-    return NULL;
+    irq_restore(flags);
+    return cur;
 }
 
 void process_set_current(process_t *proc) {
@@ -6212,8 +6281,10 @@ bool process_ap_has_pending_work(void) {
 }
 
 void process_signal_ap_work_available(void) {
-    if (smp_get_active_cpu_count() > 1u &&
-        __atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
+    uint32_t active = smp_get_active_cpu_count();
+    if (active > 1u &&
+        __atomic_load_n(&batch_active, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) + 1u < active) {
         smp_send_broadcast_ipi(0xE0u);
     }
 }

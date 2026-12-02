@@ -1,7 +1,9 @@
 #include <kernel/smp.h>
 #include <kernel/process.h>
 #include <kernel/ipc.h>
+#include <memory/address_space.h>
 #include <driver/audio_core.h>
+#include <file_system/ipo_fs.h>
 #include <wm.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
@@ -734,7 +736,68 @@ static smp_task_desc_t s_broadcast_task = {0};
 static spinlock_t s_task_lock = {0};
 static smp_tlb_shootdown_req_t s_tlb_req = {0};
 static volatile uint32_t s_tlb_busy = 0u;
+static volatile uint32_t s_preempt_bsp_depth = 0u;
+static volatile uint32_t *s_preempt_depth = NULL;
+static size_t s_preempt_depth_cap = 0u;
 static volatile ipo_paddr_t s_smp_kernel_cr3 = 0u;
+static volatile uint32_t s_ap_preempt_mask = 0u;
+
+static void smp_init_preempt_depth(uint32_t count) {
+    if (count == 0u) count = 1u;
+    if (count <= s_preempt_depth_cap && s_preempt_depth) return;
+    size_t ncap = (s_preempt_depth_cap == 0u) ? 4u : s_preempt_depth_cap;
+    while (ncap < (size_t)count) ncap *= 2u;
+    volatile uint32_t *arr = (volatile uint32_t *)kmalloc(ncap * sizeof(uint32_t));
+    if (!arr) return;
+    memset((void *)arr, 0, ncap * sizeof(uint32_t));
+    if (s_preempt_depth && s_preempt_depth_cap > 0u) {
+        memcpy((void *)arr, (const void *)s_preempt_depth, s_preempt_depth_cap * sizeof(uint32_t));
+        kfree((void *)s_preempt_depth);
+    } else {
+        arr[0] = s_preempt_bsp_depth;
+    }
+    __atomic_store_n(&s_preempt_depth_cap, ncap, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_preempt_depth, arr, __ATOMIC_RELEASE);
+}
+
+static inline volatile uint32_t *smp_preempt_slot(uint32_t cpu) {
+    volatile uint32_t *arr = __atomic_load_n(&s_preempt_depth, __ATOMIC_ACQUIRE);
+    size_t cap = __atomic_load_n(&s_preempt_depth_cap, __ATOMIC_ACQUIRE);
+    if (arr && (size_t)cpu < cap) return &arr[cpu];
+    return (cpu == 0u) ? &s_preempt_bsp_depth : NULL;
+}
+
+void smp_preempt_disable(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    volatile uint32_t *slot = smp_preempt_slot(cpu);
+    if (slot) {
+        __atomic_add_fetch(slot, 1u, __ATOMIC_ACQ_REL);
+    }
+    irq_restore(flags);
+}
+
+void smp_preempt_enable(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    volatile uint32_t *slot = smp_preempt_slot(cpu);
+    if (slot) {
+        uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        if (cur > 0u) {
+            __atomic_sub_fetch(slot, 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+    irq_restore(flags);
+}
+
+bool smp_is_preempt_disabled(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    volatile uint32_t *slot = smp_preempt_slot(cpu);
+    bool dis = slot && (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != 0u);
+    irq_restore(flags);
+    return dis;
+}
 
 static void smp_service_tlb_shootdown(uint32_t self_id) {
     if (!__atomic_load_n(&s_tlb_req.active, __ATOMIC_ACQUIRE)) {
@@ -769,14 +832,26 @@ static void smp_service_tlb_shootdown(uint32_t self_id) {
     __atomic_fetch_sub(&s_tlb_req.in_flight, 1u, __ATOMIC_SEQ_CST);
 }
 
+void smp_send_ap_preempt_ipi(void) {
+    if (smp_lapic_base && active_cpu_count > 1u) {
+        __atomic_fetch_or(&s_ap_preempt_mask, ~1u, __ATOMIC_RELEASE);
+        smp_send_broadcast_ipi(SMP_IPI_VECTOR);
+    }
+}
+
 void smp_ipi_handler(void) {
     uint32_t id = smp_get_current_cpu_id();
     if (ipi_received_count != NULL && id < cpu_count) {
         __atomic_fetch_add(&ipi_received_count[id], 1, __ATOMIC_SEQ_CST);
     }
     smp_service_tlb_shootdown(id);
-    if (id != 0u && process_is_batch_active() && process_in_process_context() &&
-        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() && !ipc_is_locked()) {
+    uint32_t bit = (id < 32u) ? (1u << id) : 0u;
+    bool preempt_due = (id != 0u && bit != 0u &&
+                        (__atomic_fetch_and(&s_ap_preempt_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u);
+    if (preempt_due && process_is_batch_active() && process_in_process_context() &&
+        !smp_is_preempt_disabled() &&
+        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() &&
+        !ipc_is_locked() && !ipo_fs_is_locked()) {
         process_yield_kernel();
     }
 }
@@ -1166,6 +1241,7 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
         return;
     }
 
+    smp_preempt_disable();
     uint32_t self_id = smp_get_current_cpu_id();
     while (__atomic_exchange_n(&s_tlb_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
         smp_service_tlb_shootdown(self_id);
@@ -1173,11 +1249,12 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
     }
 
     if (cpu_count > s_tlb_req.ack_cap || !s_tlb_req.ack_flags) {
-        size_t ncap = (s_tlb_req.ack_cap == 0u) ? 8u : s_tlb_req.ack_cap;
+        size_t ncap = (s_tlb_req.ack_cap == 0u) ? 4u : s_tlb_req.ack_cap;
         while (ncap < cpu_count) ncap *= 2u;
         volatile uint8_t *narr = (volatile uint8_t *)krealloc((void *)s_tlb_req.ack_flags, ncap);
         if (!narr) {
             __atomic_store_n(&s_tlb_busy, 0u, __ATOMIC_RELEASE);
+            smp_preempt_enable();
             return;
         }
         s_tlb_req.ack_flags = narr;
@@ -1220,6 +1297,7 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
         *out_matches = __atomic_load_n(&s_tlb_req.cr3_in_use_matches, __ATOMIC_ACQUIRE);
     }
     __atomic_store_n(&s_tlb_busy, 0u, __ATOMIC_RELEASE);
+    smp_preempt_enable();
 }
 
 void smp_tlb_shootdown(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr, bool flush_all) {
@@ -1394,6 +1472,8 @@ void smp_init(void) {
         smp_add_cpu(0, true);
     }
 
+    smp_init_preempt_depth(cpu_count);
+    address_space_kmap_ensure_cpus(cpu_count);
     init_per_cpu_stacks();
     verify_per_cpu_stacks();
 
@@ -1460,14 +1540,36 @@ const cpu_info_t *smp_get_cpu_info(uint32_t cpu_id) {
 }
 
 uint32_t smp_get_current_cpu_id(void) {
-    if (smp_lapic_base) {
-        volatile uint32_t *lapic_id_reg = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ID_REG);
-        uint32_t hw_id = (*lapic_id_reg >> 24) & 0xFFu;
-        for (uint32_t i = 0; i < cpu_count; i++) {
+    uint16_t gs_sel = 0u;
+    __asm__ volatile("movw %%gs, %0" : "=r"(gs_sel));
+    if (gs_sel == 0x18u) {
+        uint32_t magic = 0u;
+        __asm__ volatile("mov %%gs:20, %0" : "=r"(magic));
+        if (magic == 0x595e9fbdU) {
+            uint32_t cpu_id = 0u;
+            __asm__ volatile("mov %%gs:0, %0" : "=r"(cpu_id));
+            if (cpu_id < cpu_count) {
+                return cpu_id;
+            }
+            return 0u;
+        }
+    }
+    if (s_has_cpuid && cpu_count > 1u) {
+        uint32_t eax, ebx, ecx, edx;
+        cpuid(1u, &eax, &ebx, &ecx, &edx);
+        uint32_t hw_id = (ebx >> 24) & 0xFFu;
+        for (uint32_t i = 0u; i < cpu_count; i++) {
             if (cpus[i].lapic_id == hw_id) return cpus[i].cpu_id;
         }
     }
-    return 0;
+    if (smp_lapic_base) {
+        volatile uint32_t *lapic_id_reg = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ID_REG);
+        uint32_t hw_id = (*lapic_id_reg >> 24) & 0xFFu;
+        for (uint32_t i = 0u; i < cpu_count; i++) {
+            if (cpus[i].lapic_id == hw_id) return cpus[i].cpu_id;
+        }
+    }
+    return 0u;
 }
 
 const smp_architecture_status_t *smp_get_architecture_status(void) {

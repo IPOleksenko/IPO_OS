@@ -285,6 +285,11 @@ bool process_thread_has_sleeper(process_t *proc);
 bool process_thread_reap_detached(process_t *proc);
 ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                           ipo_uarg_t *argv);
+int process_kernel_thread_create(process_t *proc, void *(*entry)(void *),
+                                 void *argument, uint32_t *out_tid);
+uint32_t process_kernel_thread_self(void);
+int process_kernel_thread_detach(process_t *proc, uint32_t target_id);
+void __attribute__((noreturn)) process_kernel_thread_exit(void *result);
 ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint32_t prot, uint32_t flags);
 int process_munmap(process_t *proc, ipo_vaddr_t addr, ipo_size_t len);
 int process_mprotect(process_t *proc, ipo_vaddr_t addr, ipo_size_t len, uint32_t prot);

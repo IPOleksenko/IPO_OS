@@ -1,5 +1,7 @@
 #include <arch/context.h>
 #include <arch/arch_backend.h>
+#include <kernel/smp.h>
+#include <memory/address_space.h>
 #include <memory/kmalloc.h>
 #include <string.h>
 
@@ -220,18 +222,6 @@ int arch_context_prepare(arch_context_t *ctx,
     ipo_vaddr_t ecx_init = 0u;
 
     /* Initial stack frame matching arch_context_switch_raw pop order */
-#if defined(__x86_64__)
-    sp[-1] = 0u;                 /* 16 B + 8 ABI stack alignment pad above return IP */
-    sp[-2] = (ipo_reg_t)entry_ip;
-    sp[-3] = 0u;                 /* RBP */
-    sp[-4] = 0u;                 /* RBX */
-    sp[-5] = 0u;                 /* R12 */
-    sp[-6] = 0u;                 /* R13 */
-    sp[-7] = 0u;                 /* R14 */
-    sp[-8] = 0u;                 /* R15 */
-    sp[-9] = 0x02u;              /* RFLAGS */
-    ecx_init = (ipo_vaddr_t)(uintptr_t)&sp[-9];
-#else
     sp[-1] = 0u;                 /* SysV i386 ABI pre-call 16 B align (%esp+4 == 16n at entry) */
     sp[-2] = (ipo_reg_t)entry_ip;
     sp[-3] = 0u;                 /* EBP */
@@ -240,11 +230,11 @@ int arch_context_prepare(arch_context_t *ctx,
     sp[-6] = 0u;                 /* EDI */
     sp[-7] = 0x02u;              /* EFLAGS */
     ecx_init = (ipo_vaddr_t)(uintptr_t)&sp[-7];
-#endif
 
     /* Reserve a 16-byte-aligned 512-byte FXSAVE area below the GP/flags frame
-     * and store the virtual pre-FXSAVE stack pointer at offset +512. */
-    ipo_vaddr_t fx_end = ecx_init - (ipo_vaddr_t)sizeof(ipo_reg_t);
+     * and store the virtual pre-FXSAVE stack pointer at +512 and 64-bit
+     * MSR_FS_BASE (initially 0) at +516..+523. */
+    ipo_vaddr_t fx_end = ecx_init - (ipo_vaddr_t)(sizeof(ipo_reg_t) + sizeof(uint64_t));
     ipo_vaddr_t fx_base = (fx_end - 512u) & ~(ipo_vaddr_t)15u;
     uint8_t *fx = (uint8_t *)(uintptr_t)fx_base;
     memset(fx, 0, 512u);
@@ -252,6 +242,7 @@ int arch_context_prepare(arch_context_t *ctx,
     *(uint32_t *)(fx + 24u) = 0x00001F80u; /* Default SSE MXCSR */
     ipo_vaddr_t v_ecx = vtop - (top - ecx_init);
     *(ipo_reg_t *)(fx + 512u) = (ipo_reg_t)v_ecx;
+    *(uint64_t *)(fx + 516u) = 0ULL;
 
     ipo_size_t frame_bytes = (ipo_size_t)(top - fx_base);
     ipo_vaddr_t final_sp = vtop - (ipo_vaddr_t)frame_bytes;
@@ -271,39 +262,40 @@ int arch_context_prepare(arch_context_t *ctx,
     return 0;
 }
 
+int arch_context_prepare_phys_page(arch_context_t *ctx,
+                                   const arch_stack_state_t *stack,
+                                   ipo_vaddr_t entry_ip,
+                                   ipo_uarg_t arg,
+                                   ipo_paddr_t page_phys,
+                                   ipo_vaddr_t *out_sp) {
+    if (!stack || !stack->virtual_top || !page_phys || !out_sp) return -1;
+    uint8_t stage[1024u + 16u];
+    memset(stage, 0, sizeof(stage));
+    uintptr_t stage_top = ((uintptr_t)(stage + sizeof(stage))) & ~(uintptr_t)15u;
+    if (arch_context_prepare(ctx, stack, entry_ip, arg, (void *)stage_top, out_sp) < 0) {
+        return -1;
+    }
+    ipo_vaddr_t vtop = stack->virtual_top & ~(ipo_vaddr_t)15u;
+    if (*out_sp >= vtop) return -1;
+    ipo_size_t used = (ipo_size_t)(vtop - *out_sp);
+    if (used == 0u || used > 1024u || used > 4096u) return -1;
+
+    ipo_reg_t kflags = irq_save();
+    bool mapped = false;
+    uint8_t *dst = (uint8_t *)address_space_kmap_acquire(page_phys, 0u, &mapped);
+    memcpy(dst + 4096u - used, (const void *)(stage_top - used), used);
+    address_space_kmap_release(0u, mapped);
+    irq_restore(kflags);
+    return 0;
+}
+
 extern volatile uint8_t g_x86_has_fxsr;
+extern void lm64_fxsave64_eax(void);
+extern void lm64_fxrstor64_eax(void);
 
 __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vaddr_t new_sp) {
     (void)old_sp;
     (void)new_sp;
-#if defined(__x86_64__)
-    __asm__ volatile(
-        "pushq %rbp\n\t"
-        "pushq %rbx\n\t"
-        "pushq %r12\n\t"
-        "pushq %r13\n\t"
-        "pushq %r14\n\t"
-        "pushq %r15\n\t"
-        "pushfq\n\t"
-        "movq %rsp, %rcx\n\t"
-        "subq $544, %rsp\n\t"
-        "andq $-16, %rsp\n\t"
-        "fxsave (%rsp)\n\t"
-        "movq %rcx, 512(%rsp)\n\t"
-        "movq %rsp, (%rdi)\n\t"
-        "movq %rsi, %rsp\n\t"
-        "fxrstor (%rsp)\n\t"
-        "movq 512(%rsp), %rsp\n\t"
-        "popfq\n\t"
-        "popq %r15\n\t"
-        "popq %r14\n\t"
-        "popq %r13\n\t"
-        "popq %r12\n\t"
-        "popq %rbx\n\t"
-        "popq %rbp\n\t"
-        "ret\n\t"
-    );
-#else
     __asm__ volatile(
         "pushl %ebp\n\t"
         "pushl %ebx\n\t"
@@ -311,27 +303,39 @@ __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vad
         "pushl %edi\n\t"
         "pushfl\n\t"
         "movl %esp, %ecx\n\t"
-        "subl $544, %esp\n\t"
+        "subl $560, %esp\n\t"
         "andl $-16, %esp\n\t"
+        "movl %ecx, 512(%esp)\n\t"
+        "pushl %ecx\n\t"
+        "movl $0xC0000100, %ecx\n\t"
+        "rdmsr\n\t"
+        "popl %ecx\n\t"
+        "movl %eax, 516(%esp)\n\t"
+        "movl %edx, 520(%esp)\n\t"
         "cmpb $0, g_x86_has_fxsr\n\t"
         "jz 1f\n\t"
-        "fxsave (%esp)\n\t"
+        "movl %esp, %eax\n\t"
+        "call lm64_fxsave64_eax\n\t"
         "jmp 2f\n\t"
         "1:\n\t"
         "fnsave (%esp)\n\t"
         "2:\n\t"
-        "movl %ecx, 512(%esp)\n\t"
         "movl 24(%ecx), %eax\n\t"
         "movl 28(%ecx), %edx\n\t"
         "movl %esp, (%eax)\n\t"
         "movl %edx, %esp\n\t"
         "cmpb $0, g_x86_has_fxsr\n\t"
         "jz 3f\n\t"
-        "fxrstor (%esp)\n\t"
+        "movl %esp, %eax\n\t"
+        "call lm64_fxrstor64_eax\n\t"
         "jmp 4f\n\t"
         "3:\n\t"
         "frstor (%esp)\n\t"
         "4:\n\t"
+        "movl 516(%esp), %eax\n\t"
+        "movl 520(%esp), %edx\n\t"
+        "movl $0xC0000100, %ecx\n\t"
+        "wrmsr\n\t"
         "movl 512(%esp), %esp\n\t"
         "popfl\n\t"
         "popl %edi\n\t"
@@ -340,7 +344,6 @@ __attribute__((naked)) void arch_context_switch_raw(ipo_vaddr_t *old_sp, ipo_vad
         "popl %ebp\n\t"
         "ret\n\t"
     );
-#endif
 }
 
 void arch_context_switch(arch_context_t *from_ctx, arch_context_t *to_ctx) {
@@ -433,22 +436,6 @@ __attribute__((naked)) static void x86_trampoline_stack_shim(
     ipo_vaddr_t kstack_top) {
     (void)new_root; (void)old_root; (void)inner_fn;
     (void)target_fn; (void)target_arg; (void)kstack_top;
-#if defined(__x86_64__)
-    __asm__ volatile(
-        "pushq %%rbx\n\t"
-        "movq %%rsp, %%rbx\n\t"
-        "andq $-16, %%r9\n\t"
-        "movq %%r9, %%rsp\n\t"
-        "movq %%rdx, %%rax\n\t"
-        "movq %%rcx, %%rdx\n\t"
-        "movq %%r8, %%rcx\n\t"
-        "call *%%rax\n\t"
-        "movq %%rbx, %%rsp\n\t"
-        "popq %%rbx\n\t"
-        "ret\n\t"
-        : : : "memory"
-    );
-#else
     __asm__ volatile(
         "pushl %%ebx\n\t"
         "pushl %%esi\n\t"
@@ -476,7 +463,6 @@ __attribute__((naked)) static void x86_trampoline_stack_shim(
         "ret\n\t"
         : : : "memory"
     );
-#endif
 }
 
 void arch_context_call_on_new_stack(ipo_paddr_t new_root,

@@ -1,4 +1,5 @@
 #include <memory/memory_map.h>
+#include <memory/address_space.h>
 #include <memory/kmalloc.h>
 #include <kernel/smp.h>
 #include <stdio.h>
@@ -295,7 +296,11 @@ void *memory_page_alloc(void) {
     void *page;
     if (s_free_frames) {
         reusable_frame_t *frame = s_free_frames;
-        s_free_frames = frame->next;
+        bool mapped = false;
+        reusable_frame_t *frame_va = (reusable_frame_t *)address_space_kmap_acquire(
+            (ipo_paddr_t)(uintptr_t)frame, 0u, &mapped);
+        s_free_frames = frame_va->next;
+        address_space_kmap_release(0u, mapped);
         page = frame;
     } else {
         page = memory_map_alloc(MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE);
@@ -317,9 +322,16 @@ void *memory_page_alloc(void) {
         spin_unlock_irqrestore(&s_frame_lock, irq_flags);
         return NULL;
     }
-    spin_unlock_irqrestore(&s_frame_lock, irq_flags);
-
-    memset(page, 0, MEMORY_PAGE_SIZE);
+    bool mapped = false;
+    void *page_va = address_space_kmap_acquire((ipo_paddr_t)(uintptr_t)page, 0u, &mapped);
+    if (mapped) {
+        memset(page_va, 0, MEMORY_PAGE_SIZE);
+        address_space_kmap_release(0u, true);
+        spin_unlock_irqrestore(&s_frame_lock, irq_flags);
+    } else {
+        spin_unlock_irqrestore(&s_frame_lock, irq_flags);
+        memset(page, 0, MEMORY_PAGE_SIZE);
+    }
     return page;
 }
 
@@ -338,7 +350,11 @@ bool memory_page_free(void *page) {
     }
 
     reusable_frame_t *frame = (reusable_frame_t *)page;
-    frame->next = s_free_frames;
+    bool mapped = false;
+    reusable_frame_t *frame_va = (reusable_frame_t *)address_space_kmap_acquire(
+        (ipo_paddr_t)(uintptr_t)frame, 0u, &mapped);
+    frame_va->next = s_free_frames;
+    address_space_kmap_release(0u, mapped);
     s_free_frames = frame;
     memory_frame_set_allocated(frame_index, false);
     spin_unlock_irqrestore(&s_frame_lock, irq_flags);

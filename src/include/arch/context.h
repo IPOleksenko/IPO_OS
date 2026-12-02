@@ -100,6 +100,14 @@ int arch_context_prepare(arch_context_t *ctx,
                          void *mapped_top_kva,
                          ipo_vaddr_t *out_sp);
 
+/* Prepare initial frame on a freshly allocated physical 4 KiB page using kmap. */
+int arch_context_prepare_phys_page(arch_context_t *ctx,
+                                   const arch_stack_state_t *stack,
+                                   ipo_vaddr_t entry_ip,
+                                   ipo_uarg_t arg,
+                                   ipo_paddr_t page_phys,
+                                   ipo_vaddr_t *out_sp);
+
 int arch_context_write_reg(arch_context_t *ctx,
                            const char *name,
                            arch_reg_role_t role,

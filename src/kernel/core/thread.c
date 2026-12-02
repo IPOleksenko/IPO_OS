@@ -123,22 +123,47 @@ bool process_thread_handle_stack_fault(process_t *proc,
     ipo_vaddr_t esp_page = saved_sp & ~(ipo_vaddr_t)0xFFFu;
     ipo_vaddr_t target_lowest_page = (esp_page < fault_page) ? esp_page : fault_page;
 
-    ipo_size_t max_stack = thread->is_main ? 0x00800000u : (0x00100000u - 4096u);
-    if (fault_address < saved_sp && (saved_sp - fault_address) > max_stack) {
+    if (target_lowest_page < 0x00100000u ||
+        (fault_address < saved_sp && (saved_sp - fault_address) > 0x00400000u)) {
         return false;
     }
 
-    ipo_vaddr_t min_stack_bottom = (thread->stack_virtual_top > max_stack)
-                                   ? (thread->stack_virtual_top - max_stack)
-                                   : 0x00100000u;
+    if (saved_sp < thread->stack_virtual_bottom) {
+        if (saved_sp < PROCESS_HEAP_START) {
+            return false;
+        }
+        if (proc->mmap_regions && proc->mmap_count > 0u) {
+            for (uint32_t i = 0u; i < proc->mmap_count; i++) {
+                ipo_vaddr_t mb = proc->mmap_regions[i].base;
+                ipo_vaddr_t ml = proc->mmap_regions[i].length;
+                if (ml == 0u || mb > IPO_VADDR_MAX - ml) continue;
+                if (saved_sp >= mb && saved_sp < mb + ml) {
+                    return false;
+                }
+            }
+        }
+        if (proc->heap_chunks && proc->heap_chunk_count > 0u) {
+            for (uint32_t i = 0u; i < proc->heap_chunk_count; i++) {
+                ipo_vaddr_t hb = proc->heap_chunks[i].base;
+                ipo_vaddr_t hl = proc->heap_chunks[i].limit;
+                if (hl > hb && saved_sp >= hb && saved_sp < hl) {
+                    return false;
+                }
+            }
+        }
+    }
 
     ipo_vaddr_t alloc_start = target_lowest_page;
     ipo_vaddr_t alloc_end = thread->stack_virtual_bottom;
 
-    if (alloc_start < min_stack_bottom) {
-        serial_printf("[stack-fault] Stack limit reached for PID %u TID %u (CR2=0x%x min=0x%x)\n",
-                      proc->pid, thread->id, (uint32_t)fault_address, (uint32_t)min_stack_bottom);
-        return false;
+    if (proc->heap_chunks && proc->heap_chunk_count > 0u) {
+        for (uint32_t i = 0u; i < proc->heap_chunk_count; i++) {
+            ipo_vaddr_t hb = proc->heap_chunks[i].base;
+            ipo_vaddr_t hl = proc->heap_chunks[i].limit;
+            if (hl > hb && alloc_start < hl && alloc_end > hb) {
+                return false;
+            }
+        }
     }
 
     if (alloc_start < 0x00100000u) {
@@ -730,11 +755,11 @@ static int thread_create(process_t *proc, void *(*entry)(void *), void *argument
             .guard_page = guard_page,
             .sp = 0u
         };
-        if (arch_context_prepare(&thread->arch_ctx, &st,
-                                 (ipo_vaddr_t)(uintptr_t)thread_bootstrap,
-                                 (ipo_uarg_t)(uintptr_t)argument,
-                                 (void *)((ipo_vaddr_t)(uintptr_t)frame + 4096u),
-                                 &thread->context_sp) < 0) {
+        if (arch_context_prepare_phys_page(&thread->arch_ctx, &st,
+                                           (ipo_vaddr_t)(uintptr_t)thread_bootstrap,
+                                           (ipo_uarg_t)(uintptr_t)argument,
+                                           (ipo_paddr_t)(uintptr_t)frame,
+                                           &thread->context_sp) < 0) {
             address_space_unmap(proc->address_space, initial_page);
             memory_page_free(frame);
             ipo_reg_t uflags = spin_lock_irqsave(&s_thread_lock);
@@ -1212,6 +1237,56 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
     return (uint32_t)-1;
 }
 
+static int thread_detach_id(process_t *proc, uint32_t target_id) {
+    if (!proc) return -1;
+    ipo_reg_t dflags = spin_lock_irqsave(&s_thread_lock);
+    process_thread_t *target = thread_find(proc, target_id);
+    if (!target || target->is_main || target->join_claimed || target->detached) {
+        spin_unlock_irqrestore(&s_thread_lock, dflags);
+        return -1;
+    }
+    target->detached = true;
+    bool already_done = (target->state == PROCESS_THREAD_EXITED);
+    spin_unlock_irqrestore(&s_thread_lock, dflags);
+    if (already_done) {
+        process_thread_reap_detached(proc);
+    }
+    return 0;
+}
+
+static void __attribute__((noreturn)) thread_exit_current(process_t *proc,
+                                                          process_thread_t *cur_th,
+                                                          void *result) {
+    if (proc && cur_th) {
+        if (cur_th->is_main) {
+            proc->exit_code = (int32_t)(ipo_svaddr_t)result;
+            process_thread_main_exit(proc);
+            proc->is_running = false;
+        } else {
+            thread_finish(cur_th, result);
+        }
+    }
+    for (;;) process_yield_kernel();
+}
+
+int process_kernel_thread_create(process_t *proc, void *(*entry)(void *),
+                                 void *argument, uint32_t *out_tid) {
+    return thread_create(proc, entry, argument, out_tid);
+}
+
+uint32_t process_kernel_thread_self(void) {
+    process_thread_t *cur_th = process_get_current_thread();
+    return cur_th ? cur_th->id : 0u;
+}
+
+int process_kernel_thread_detach(process_t *proc, uint32_t target_id) {
+    return thread_detach_id(proc, target_id);
+}
+
+void __attribute__((noreturn)) process_kernel_thread_exit(void *result) {
+    thread_exit_current(process_get_current(), process_get_current_thread(), result);
+}
+
 ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                           ipo_uarg_t *argv) {
     process_t *proc = process_get_current();
@@ -1259,15 +1334,7 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         } else {
             kfree(args);
         }
-        if (cur_th->is_main) {
-            proc->exit_code = (int32_t)(ipo_svaddr_t)result;
-            process_thread_main_exit(proc);
-            proc->is_running = false;
-        } else {
-            thread_finish(cur_th, result);
-        }
-        process_yield_kernel();
-        return 0u;
+        thread_exit_current(proc, cur_th, result);
     }
 
     if (num == IPO_SYSCALL_THREAD_JOIN) {
@@ -1320,19 +1387,7 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         uint32_t target_id = (uint32_t)args[0];
         kfree(args);
         if (!copy_ok) return (ipo_uarg_t)-1;
-        ipo_reg_t dflags = spin_lock_irqsave(&s_thread_lock);
-        process_thread_t *target = thread_find(proc, target_id);
-        if (!target || target->is_main || target->join_claimed || target->detached) {
-            spin_unlock_irqrestore(&s_thread_lock, dflags);
-            return (ipo_uarg_t)-1;
-        }
-        target->detached = true;
-        bool already_done = (target->state == PROCESS_THREAD_EXITED);
-        spin_unlock_irqrestore(&s_thread_lock, dflags);
-        if (already_done) {
-            process_thread_reap_detached(proc);
-        }
-        return 0u;
+        return (thread_detach_id(proc, target_id) == 0) ? 0u : (ipo_uarg_t)-1;
     }
 
     if (num == IPO_SYSCALL_THREAD_SET_TLS) {

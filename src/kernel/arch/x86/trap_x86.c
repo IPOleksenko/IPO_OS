@@ -509,30 +509,37 @@ static void __attribute__((noreturn)) page_fault_terminate_process(void) {
     arch_cpu_halt_forever();
 }
 
-void cpu_page_fault_lm64_handler(uint32_t error_code, uint64_t *iret_frame) {
-    ipo_vaddr_t cr2 = x86_read_cr2();
-    ipo_vaddr_t rip = iret_frame ? (ipo_vaddr_t)iret_frame[0] : 0u;
-    ipo_vaddr_t rsp = iret_frame ? (ipo_vaddr_t)iret_frame[3] : 0u;
+void cpu_page_fault_lm64_handler(uint32_t error_code, uint64_t *iret_frame, uint64_t cr2) {
+    uint64_t rip = iret_frame ? iret_frame[0] : 0ULL;
+    uint64_t rsp = iret_frame ? iret_frame[3] : 0ULL;
     uint32_t cpu_id = smp_get_current_cpu_id();
     process_t *proc = process_get_current();
     process_thread_t *cur_th = process_get_current_thread();
     cpu_exception_tables_t *tables =
         (cpu_id < cpu_exception_table_count) ? &cpu_exception_tables[cpu_id] : NULL;
 
-    if (address_space_handle_trampoline_fault(cr2, error_code, rsp)) {
-        return;
-    }
-    if (proc && cur_th &&
-        process_thread_handle_stack_fault(proc, cur_th, cr2, error_code, rsp)) {
+    if (proc && (error_code & 1u) == 0u &&
+        address_space_handle_dontneed_fault(cr2, error_code)) {
         return;
     }
 
+    if (cr2 < 0x100000000ULL && rsp < 0x100000000ULL) {
+        if (address_space_handle_trampoline_fault((ipo_vaddr_t)cr2, error_code, (ipo_vaddr_t)rsp)) {
+            return;
+        }
+        if (proc && cur_th &&
+            process_thread_handle_stack_fault(proc, cur_th, (ipo_vaddr_t)cr2, error_code, (ipo_vaddr_t)rsp)) {
+            return;
+        }
+    }
+
     uint32_t tid = cur_th ? cur_th->id : 0u;
-    serial_printf("[page-fault] DIAGNOSTIC: cpu=%u pid=%u tid=%u cr2=0x%08x eip=0x%08x esp=0x%08x err=0x%x\n",
-                  cpu_id, proc ? proc->pid : 0u, tid, (uint32_t)cr2, (uint32_t)rip, (uint32_t)rsp, error_code);
-    if (rsp >= 0x100000u && rsp <= (ipo_vaddr_t)0xC0000000u - 16u &&
+    serial_printf("[page-fault] DIAGNOSTIC: cpu=%u pid=%u tid=%u cr2=0x%llx rip=0x%llx rsp=0x%llx err=0x%x\n",
+                  cpu_id, proc ? proc->pid : 0u, tid,
+                  (unsigned long long)cr2, (unsigned long long)rip, (unsigned long long)rsp, error_code);
+    if (rsp >= 0x100000ULL && rsp <= 0xBFFFFFF0ULL &&
         proc && proc->address_space &&
-        arch_mmu_is_vaddr_mapped(rsp) && arch_mmu_is_vaddr_mapped(rsp + 15u)) {
+        arch_mmu_is_vaddr_mapped((ipo_vaddr_t)rsp) && arch_mmu_is_vaddr_mapped((ipo_vaddr_t)rsp + 15u)) {
         uint32_t *stk = (uint32_t *)(uintptr_t)rsp;
         serial_printf("[page-fault] STACK: [0]=0x%08x [1]=0x%08x [2]=0x%08x [3]=0x%08x\n",
                       stk[0], stk[1], stk[2], stk[3]);

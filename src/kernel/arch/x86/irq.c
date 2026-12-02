@@ -246,6 +246,7 @@ void irq_common_dispatch(uint32_t irq) {
     spin_unlock_irqrestore(&s_irq_lock, flags);
 
     if (irq == 1u && process_is_batch_active() && process_in_process_context() &&
+        !smp_is_preempt_disabled() &&
         !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
         process_t *cur = process_get_current();
         process_t *fg = process_get_foreground();
@@ -255,12 +256,13 @@ void irq_common_dispatch(uint32_t irq) {
     }
 
     if (irq == 12u && wm_session_active() && process_is_batch_active() &&
-        process_in_process_context() && !putchar_is_locked() &&
+        process_in_process_context() && !smp_is_preempt_disabled() && !putchar_is_locked() &&
         !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
         process_yield_kernel();
     }
 
     if (irq == 5u && audio_has_pending_work() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked() &&
+        !smp_is_preempt_disabled() &&
         process_is_batch_active() && process_in_process_context() && !putchar_is_locked()) {
         process_yield_kernel();
     }
