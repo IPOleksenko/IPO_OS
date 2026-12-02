@@ -54,9 +54,14 @@ void address_space_call_on_stack(address_space_t *target, void (*fn)(void *),
  */
 bool address_space_map(address_space_t *space, ipo_vaddr_t virtual_address,
                        ipo_paddr_t physical_address, ipo_reg_t flags);
+bool address_space_map_ex(address_space_t *space, ipo_vaddr_t virtual_address,
+                          ipo_paddr_t physical_address, ipo_reg_t flags,
+                          bool shootdown);
 bool address_space_map_kernel(ipo_vaddr_t virtual_address,
                               ipo_paddr_t physical_address, ipo_reg_t flags);
 bool address_space_unmap(address_space_t *space, ipo_vaddr_t virtual_address);
+bool address_space_unmap_ex(address_space_t *space, ipo_vaddr_t virtual_address,
+                            bool shootdown);
 bool address_space_set_identity_range(address_space_t *space,
                                       ipo_vaddr_t virtual_address,
                                       ipo_size_t length, bool mapped);
@@ -73,6 +78,11 @@ bool  address_space_is_trampoline_addr(ipo_vaddr_t virtual_address);
 bool  address_space_handle_trampoline_fault(ipo_vaddr_t fault_address,
                                             ipo_reg_t error_code,
                                             ipo_vaddr_t saved_sp);
+bool  address_space_handle_dontneed_fault(uint64_t fault_vaddr, uint32_t error_code);
+
+void *address_space_kmap_acquire(ipo_paddr_t paddr, uint32_t slot, bool *out_used_kmap);
+void  address_space_kmap_release(uint32_t slot, bool used_kmap);
+void  address_space_kmap_ensure_cpus(uint32_t cpu_count);
 
 void paging_init(void);
 

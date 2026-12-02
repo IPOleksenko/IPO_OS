@@ -1486,7 +1486,17 @@ void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_p
     bool single_page = (aligned_size == HW_PAGE_SIZE && alignment == HW_PAGE_SIZE);
     void *phys_ptr = single_page ? memory_page_alloc() : memory_map_alloc(aligned_size, alignment);
     if (!phys_ptr) return NULL;
-    memset(phys_ptr, 0, aligned_size);
+    if (!single_page) {
+        ipo_paddr_t base_pa = (ipo_paddr_t)(uintptr_t)phys_ptr;
+        for (ipo_size_t off = 0u; off < aligned_size; off += HW_PAGE_SIZE) {
+            ipo_reg_t kflags = irq_save();
+            bool mapped = false;
+            void *va = address_space_kmap_acquire(base_pa + off, 0u, &mapped);
+            memset(va, 0, HW_PAGE_SIZE);
+            address_space_kmap_release(0u, mapped);
+            irq_restore(kflags);
+        }
+    }
 
     ipo_paddr_t phys_base = (ipo_paddr_t)(ipo_vaddr_t)phys_ptr;
     process_t *proc = owner_pid ? process_find_by_pid(owner_pid) : NULL;

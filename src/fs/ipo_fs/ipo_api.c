@@ -8,50 +8,62 @@
 #include <stdio.h>
 #include <memory/kmalloc.h>
 
-static volatile uint32_t s_fs_owner_cpu = 0xFFFFFFFFu;
+static volatile uint64_t s_fs_owner_token = 0ULL;
 static volatile int32_t  s_fs_lock_depth = 0;
 
+static uint64_t ipo_fs_owner_token(void) {
+    process_thread_t *th = process_get_current_thread();
+    if (th != NULL) {
+        return (uint64_t)(uintptr_t)th;
+    }
+    return (uint64_t)(smp_get_current_cpu_id() + 1u);
+}
+
 bool ipo_fs_is_locked(void) {
-    return __atomic_load_n(&s_fs_owner_cpu, __ATOMIC_ACQUIRE) == smp_get_current_cpu_id();
+    return __atomic_load_n(&s_fs_owner_token, __ATOMIC_ACQUIRE) == ipo_fs_owner_token();
 }
 
 void ipo_fs_force_unlock_self(void) {
-    uint32_t cpu = smp_get_current_cpu_id();
-    if (__atomic_load_n(&s_fs_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+    uint64_t token = ipo_fs_owner_token();
+    if (__atomic_load_n(&s_fs_owner_token, __ATOMIC_ACQUIRE) == token) {
         __atomic_store_n(&s_fs_lock_depth, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&s_fs_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_fs_owner_token, 0ULL, __ATOMIC_RELEASE);
     }
 }
 
 void ipo_fs_lock(void) {
+    uint64_t token = ipo_fs_owner_token();
     for (;;) {
         ipo_reg_t flags = irq_save();
-        uint32_t cpu = smp_get_current_cpu_id();
-        if (__atomic_load_n(&s_fs_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        if (__atomic_load_n(&s_fs_owner_token, __ATOMIC_ACQUIRE) == token) {
             __atomic_add_fetch(&s_fs_lock_depth, 1, __ATOMIC_RELAXED);
             irq_restore(flags);
             return;
         }
-        uint32_t expected = 0xFFFFFFFFu;
-        if (__atomic_compare_exchange_n(&s_fs_owner_cpu, &expected, cpu,
+        uint64_t expected = 0ULL;
+        if (__atomic_compare_exchange_n(&s_fs_owner_token, &expected, token,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&s_fs_lock_depth, 1, __ATOMIC_RELEASE);
             irq_restore(flags);
             return;
         }
         irq_restore(flags);
-        arch_cpu_pause();
+        if ((flags & 0x200u) != 0u && process_get_current_thread() != NULL) {
+            process_yield_kernel();
+        } else {
+            arch_cpu_pause();
+        }
     }
 }
 
 void ipo_fs_unlock(void) {
     ipo_reg_t flags = irq_save();
-    uint32_t cpu = smp_get_current_cpu_id();
-    if (__atomic_load_n(&s_fs_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+    uint64_t token = ipo_fs_owner_token();
+    if (__atomic_load_n(&s_fs_owner_token, __ATOMIC_ACQUIRE) == token) {
         int32_t depth = __atomic_sub_fetch(&s_fs_lock_depth, 1, __ATOMIC_ACQ_REL);
         if (depth <= 0) {
             __atomic_store_n(&s_fs_lock_depth, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&s_fs_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_fs_owner_token, 0ULL, __ATOMIC_RELEASE);
         }
     }
     irq_restore(flags);
@@ -339,7 +351,7 @@ bool ipo_fs_mount(uint64_t disk_start_lba) {
     return true;
 }
 
-int64_t ipo_fs_create(const char *path, uint8_t type) {
+static int64_t ipo_fs_create_locked(const char *path, uint8_t type) {
     if (!fs_mounted || !path) {
         ipo_fs_set_last_error(IPO_FS_ERR_NOT_MOUNTED);
         return -1;
@@ -391,6 +403,13 @@ int64_t ipo_fs_create(const char *path, uint8_t type) {
     }
     kfree(name);
     return ino;
+}
+
+int64_t ipo_fs_create(const char *path, uint8_t type) {
+    ipo_fs_lock();
+    int64_t res = ipo_fs_create_locked(path, type);
+    ipo_fs_unlock();
+    return res;
 }
 
 static uint32_t ipo_fs_caller_pid(void) {
@@ -460,7 +479,7 @@ static bool ipo_fs_dir_is_empty(const struct ipo_inode *dir_inode) {
     return true;
 }
 
-int ipo_fs_open(const char *path) {
+static int ipo_fs_open_locked(const char *path) {
     if (!fs_mounted || !path) return -1;
     uint64_t ino;
     if (path_resolve(path, &ino) < 0) return -1;
@@ -510,6 +529,13 @@ int ipo_fs_open(const char *path) {
     return (int)old_cap;
 }
 
+int ipo_fs_open(const char *path) {
+    ipo_fs_lock();
+    int fd = ipo_fs_open_locked(path);
+    ipo_fs_unlock();
+    return fd;
+}
+
 static int ipo_fs_close_slot(int fd) {
     uint64_t ino = fds[fd].inode;
     fds[fd].used = 0;
@@ -522,8 +548,10 @@ static int ipo_fs_close_slot(int fd) {
 }
 
 int ipo_fs_close(int fd) {
-    if (!ipo_fs_fd_accessible(fd)) return -1;
-    return ipo_fs_close_slot(fd);
+    ipo_fs_lock();
+    int res = ipo_fs_fd_accessible(fd) ? ipo_fs_close_slot(fd) : -1;
+    ipo_fs_unlock();
+    return res;
 }
 
 void ipo_fs_cleanup_pid(uint32_t pid) {
@@ -537,7 +565,7 @@ void ipo_fs_cleanup_pid(uint32_t pid) {
     ipo_fs_unlock();
 }
 
-int64_t ipo_fs_lseek(int fd, int64_t offset, int whence) {
+static int64_t ipo_fs_lseek_locked(int fd, int64_t offset, int whence) {
     if (!fs_mounted || !ipo_fs_fd_accessible(fd)) return -1;
     struct ipo_inode inode;
     if (!read_inode(fds[fd].inode, &inode)) return -1;
@@ -564,14 +592,28 @@ int64_t ipo_fs_lseek(int fd, int64_t offset, int whence) {
     return new_pos;
 }
 
-int ipo_fs_read64(int fd, void *buffer, uint32_t size, uint64_t offset) {
+int64_t ipo_fs_lseek(int fd, int64_t offset, int whence) {
+    ipo_fs_lock();
+    int64_t res = ipo_fs_lseek_locked(fd, offset, whence);
+    ipo_fs_unlock();
+    return res;
+}
+
+static int ipo_fs_read64_locked(int fd, void *buffer, uint32_t size, uint64_t offset) {
     if (!fs_mounted || !ipo_fs_fd_accessible(fd)) return -1;
     struct ipo_inode inode;
     if (!read_inode(fds[fd].inode, &inode)) return -1;
     return inode_read_bytes(&inode, buffer, size, offset);
 }
 
-int ipo_fs_write64(int fd, const void *buffer, uint32_t size, uint64_t offset) {
+int ipo_fs_read64(int fd, void *buffer, uint32_t size, uint64_t offset) {
+    ipo_fs_lock();
+    int res = ipo_fs_read64_locked(fd, buffer, size, offset);
+    ipo_fs_unlock();
+    return res;
+}
+
+static int ipo_fs_write64_locked(int fd, const void *buffer, uint32_t size, uint64_t offset) {
     if (!fs_mounted || !ipo_fs_fd_accessible(fd)) return -1;
     struct ipo_inode inode;
     if (!read_inode(fds[fd].inode, &inode)) return -1;
@@ -579,6 +621,13 @@ int ipo_fs_write64(int fd, const void *buffer, uint32_t size, uint64_t offset) {
     if (size > 0 && res < (int)size) {
         ipo_fs_set_last_error(IPO_FS_ERR_NO_SPACE);
     }
+    return res;
+}
+
+int ipo_fs_write64(int fd, const void *buffer, uint32_t size, uint64_t offset) {
+    ipo_fs_lock();
+    int res = ipo_fs_write64_locked(fd, buffer, size, offset);
+    ipo_fs_unlock();
     return res;
 }
 
@@ -590,7 +639,7 @@ int ipo_fs_write(int fd, const void *buffer, uint32_t size, uint32_t offset) {
     return ipo_fs_write64(fd, buffer, size, (uint64_t)offset);
 }
 
-bool ipo_fs_ftruncate(int fd, uint64_t size) {
+static bool ipo_fs_ftruncate_locked(int fd, uint64_t size) {
     if (!fs_mounted || !ipo_fs_fd_accessible(fd)) return false;
     struct ipo_inode inode;
     if (!read_inode(fds[fd].inode, &inode)) return false;
@@ -607,7 +656,14 @@ bool ipo_fs_ftruncate(int fd, uint64_t size) {
     return true;
 }
 
-bool ipo_fs_truncate(const char *path, uint64_t size) {
+bool ipo_fs_ftruncate(int fd, uint64_t size) {
+    ipo_fs_lock();
+    bool res = ipo_fs_ftruncate_locked(fd, size);
+    ipo_fs_unlock();
+    return res;
+}
+
+static bool ipo_fs_truncate_locked(const char *path, uint64_t size) {
     if (!fs_mounted || !path) return false;
     uint64_t ino = 0;
     if (path_resolve(path, &ino) < 0) return false;
@@ -620,11 +676,18 @@ bool ipo_fs_truncate(const char *path, uint64_t size) {
     return inode_truncate_blocks(ino, &inode, size);
 }
 
+bool ipo_fs_truncate(const char *path, uint64_t size) {
+    ipo_fs_lock();
+    bool res = ipo_fs_truncate_locked(path, size);
+    ipo_fs_unlock();
+    return res;
+}
+
 bool ipo_fs_mkdir(const char *path) {
     return ipo_fs_create(path, IPO_INODE_TYPE_DIR) >= 0;
 }
 
-bool ipo_fs_rmdir(const char *path) {
+static bool ipo_fs_rmdir_locked(const char *path) {
     if (!fs_mounted || !path || strcmp(path, "/") == 0) return false;
     char *name = NULL;
     uint64_t parent = 0;
@@ -665,7 +728,14 @@ bool ipo_fs_rmdir(const char *path) {
     return true;
 }
 
-bool ipo_fs_delete(const char *path) {
+bool ipo_fs_rmdir(const char *path) {
+    ipo_fs_lock();
+    bool res = ipo_fs_rmdir_locked(path);
+    ipo_fs_unlock();
+    return res;
+}
+
+static bool ipo_fs_delete_locked(const char *path) {
     if (!fs_mounted || !path || strcmp(path, "/") == 0) return false;
     char *name = NULL;
     uint64_t parent = 0;
@@ -709,28 +779,42 @@ bool ipo_fs_delete(const char *path) {
     return true;
 }
 
-bool ipo_fs_stat(const char *path, struct ipo_inode *out) {
+bool ipo_fs_delete(const char *path) {
+    ipo_fs_lock();
+    bool res = ipo_fs_delete_locked(path);
+    ipo_fs_unlock();
+    return res;
+}
+
+static bool ipo_fs_stat_locked(const char *path, struct ipo_inode *out) {
     if (!fs_mounted || !path || !out) return false;
     uint64_t ino;
     if (path_resolve(path, &ino) < 0) return false;
     return read_inode(ino, out);
 }
 
-bool ipo_fs_write_text(const char *path, const char *text, bool append) {
+bool ipo_fs_stat(const char *path, struct ipo_inode *out) {
+    ipo_fs_lock();
+    bool res = ipo_fs_stat_locked(path, out);
+    ipo_fs_unlock();
+    return res;
+}
+
+static bool ipo_fs_write_text_locked(const char *path, const char *text, bool append) {
     if (!fs_mounted || !path || !text) { printf("ipo_fs_write_text: invalid args or FS not mounted\n"); return false; }
     uint64_t ino;
     if (path_resolve(path, &ino) < 0) {
-        if (ipo_fs_create(path, IPO_INODE_TYPE_FILE) < 0) { printf("ipo_fs_write_text: failed to create %s\n", path); return false; }
+        if (ipo_fs_create_locked(path, IPO_INODE_TYPE_FILE) < 0) { printf("ipo_fs_write_text: failed to create %s\n", path); return false; }
     }
     struct ipo_inode inode;
-    if (!ipo_fs_stat(path, &inode)) { printf("ipo_fs_write_text: stat failed for %s\n", path); return false; }
+    if (!ipo_fs_stat_locked(path, &inode)) { printf("ipo_fs_write_text: stat failed for %s\n", path); return false; }
     if ((inode.mode & IPO_INODE_TYPE_DIR) != 0) { printf("ipo_fs_write_text: target is a directory %s\n", path); return false; }
 
     size_t len_sz = strlen(text);
     if (len_sz > 0x7FFFFFFFu) return false;
     uint64_t offset = append ? inode.size : 0;
 
-    int fd = ipo_fs_open(path);
+    int fd = ipo_fs_open_locked(path);
     if (fd < 0) { printf("ipo_fs_write_text: failed to open %s\n", path); return false; }
 
     int written = 0;
@@ -743,9 +827,16 @@ bool ipo_fs_write_text(const char *path, const char *text, bool append) {
             inode_truncate_blocks(fds[fd].inode, &inode, (uint64_t)written);
         }
     }
-    ipo_fs_close(fd);
+    ipo_fs_close_slot(fd);
     if (written != (int)len_sz) { printf("ipo_fs_write_text: write failed: wrote %d of %u to %s\n", written, (uint32_t)len_sz, path); }
     return written == (int)len_sz;
+}
+
+bool ipo_fs_write_text(const char *path, const char *text, bool append) {
+    ipo_fs_lock();
+    bool res = ipo_fs_write_text_locked(path, text, append);
+    ipo_fs_unlock();
+    return res;
 }
 
 static bool is_descendant(uint64_t ancestor, uint64_t node) {
@@ -765,7 +856,7 @@ static bool is_descendant(uint64_t ancestor, uint64_t node) {
     return false;
 }
 
-bool ipo_fs_rename(const char *oldpath, const char *newpath) {
+static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
     if (!fs_mounted || !oldpath || !newpath) { printf("ipo_fs_rename: invalid args or FS not mounted\n"); return false; }
     if (strcmp(oldpath, "/") == 0) { printf("ipo_fs_rename: cannot rename root\n"); return false; }
     uint64_t old_ino = 0, new_ino = 0;
@@ -913,7 +1004,14 @@ cleanup:
     return ok;
 }
 
-int ipo_fs_list_dir(const char *path, char *out, int out_size) {
+bool ipo_fs_rename(const char *oldpath, const char *newpath) {
+    ipo_fs_lock();
+    bool res = ipo_fs_rename_locked(oldpath, newpath);
+    ipo_fs_unlock();
+    return res;
+}
+
+static int ipo_fs_list_dir_locked(const char *path, char *out, int out_size) {
     if (!fs_mounted || !path || !out || out_size <= 0) return -1;
     uint64_t ino;
     if (path_resolve(path, &ino) < 0) return -1;
@@ -940,6 +1038,13 @@ int ipo_fs_list_dir(const char *path, char *out, int out_size) {
     }
     if (pos < out_size) out[pos] = '\0'; else out[out_size - 1] = '\0';
     return pos;
+}
+
+int ipo_fs_list_dir(const char *path, char *out, int out_size) {
+    ipo_fs_lock();
+    int res = ipo_fs_list_dir_locked(path, out, out_size);
+    ipo_fs_unlock();
+    return res;
 }
 
 void ipo_fs_wipe_storage(void) {
