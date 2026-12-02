@@ -507,12 +507,10 @@ int64_t get_contiguous_data_blocks_for_inode(struct ipo_inode *inode, uint64_t l
     return -1;
 }
 
-int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index, bool alloc) {
-    int64_t existing = get_contiguous_data_blocks_for_inode(inode, logical_index, NULL);
-    if (existing >= 0) return existing;
-    if (!alloc) return -1;
+static bool inode_append_extent(struct ipo_inode *inode, uint64_t logical_index,
+                                uint64_t phys_start, uint32_t block_count) {
+    if (!inode || block_count == 0) return false;
 
-    /* Find tail extent node in case inline slots are full */
     uint64_t curr_node_blk = inode->next_extent_node;
     uint64_t last_node_blk = 0;
     struct ipo_extent_node *last_enode = (struct ipo_extent_node *)kmalloc(IPO_FS_BLOCK_SIZE);
@@ -520,7 +518,7 @@ int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index
     if (!last_enode || !enode) {
         if (last_enode) kfree(last_enode);
         if (enode) kfree(enode);
-        return -1;
+        return false;
     }
     memset(last_enode, 0, IPO_FS_BLOCK_SIZE);
 
@@ -532,23 +530,16 @@ int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index
         curr_node_blk = enode->next_node;
     }
 
-    int64_t new_phys = allocate_block();
-    if (new_phys < 0) {
-        kfree(last_enode);
-        kfree(enode);
-        return -1;
-    }
-
     /* Coalesce with an adjacent inline extent if possible */
     for (uint32_t i = 0; i < IPO_INODE_EXTENTS; i++) {
         struct ipo_extent *e = ipo_inode_extent_at(inode, i);
         if (e->block_count > 0 &&
             e->logical_block + e->block_count == logical_index &&
-            e->physical_block + e->block_count == (uint64_t)new_phys) {
-            e->block_count++;
+            e->physical_block + e->block_count == phys_start) {
+            e->block_count += block_count;
             kfree(last_enode);
             kfree(enode);
-            return new_phys;
+            return true;
         }
     }
 
@@ -556,12 +547,12 @@ int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index
         struct ipo_extent *e = ipo_inode_extent_at(inode, i);
         if (e->block_count == 0) {
             e->logical_block = logical_index;
-            e->physical_block = (uint64_t)new_phys;
-            e->block_count = 1;
+            e->physical_block = phys_start;
+            e->block_count = block_count;
             e->flags = 0;
             kfree(last_enode);
             kfree(enode);
-            return new_phys;
+            return true;
         }
     }
 
@@ -569,70 +560,65 @@ int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index
     if (last_node_blk != 0 && last_enode->count > 0) {
         struct ipo_extent *last_e = &last_enode->extents[last_enode->count - 1];
         if (last_e->logical_block + last_e->block_count == logical_index &&
-            last_e->physical_block + last_e->block_count == (uint64_t)new_phys) {
-            last_e->block_count++;
+            last_e->physical_block + last_e->block_count == phys_start) {
+            last_e->block_count += block_count;
             if (!block_write(last_node_blk, last_enode)) {
-                last_e->block_count--;
-                free_block((uint64_t)new_phys);
+                last_e->block_count -= block_count;
                 kfree(last_enode);
                 kfree(enode);
-                return -1;
+                return false;
             }
             kfree(last_enode);
             kfree(enode);
-            return new_phys;
+            return true;
         }
 
         if (last_enode->count < IPO_EXTENT_NODE_EXTENTS) {
             struct ipo_extent *new_e = &last_enode->extents[last_enode->count++];
             new_e->logical_block = logical_index;
-            new_e->physical_block = (uint64_t)new_phys;
-            new_e->block_count = 1;
+            new_e->physical_block = phys_start;
+            new_e->block_count = block_count;
             new_e->flags = 0;
             if (!block_write(last_node_blk, last_enode)) {
                 last_enode->count--;
-                free_block((uint64_t)new_phys);
                 kfree(last_enode);
                 kfree(enode);
-                return -1;
+                return false;
             }
             kfree(last_enode);
             kfree(enode);
-            return new_phys;
+            return true;
         }
     }
 
     int64_t new_node_blk = allocate_block();
     if (new_node_blk < 0) {
-        free_block((uint64_t)new_phys);
         kfree(last_enode);
         kfree(enode);
-        return -1;
+        return false;
     }
 
     memset(enode, 0, IPO_FS_BLOCK_SIZE);
     enode->count = 1;
     enode->next_node = 0;
     enode->extents[0].logical_block = logical_index;
-    enode->extents[0].physical_block = (uint64_t)new_phys;
-    enode->extents[0].block_count = 1;
+    enode->extents[0].physical_block = phys_start;
+    enode->extents[0].block_count = block_count;
     enode->extents[0].flags = 0;
     if (!block_write((uint64_t)new_node_blk, enode)) {
         free_block((uint64_t)new_node_blk);
-        free_block((uint64_t)new_phys);
         kfree(last_enode);
         kfree(enode);
-        return -1;
+        return false;
     }
 
     if (last_node_blk != 0) {
         last_enode->next_node = (uint64_t)new_node_blk;
         if (!block_write(last_node_blk, last_enode)) {
             free_block((uint64_t)new_node_blk);
-            free_block((uint64_t)new_phys);
             kfree(last_enode);
             kfree(enode);
-            return -1;
+            return false;
         }
     } else {
         inode->next_extent_node = (uint64_t)new_node_blk;
@@ -640,6 +626,20 @@ int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index
 
     kfree(last_enode);
     kfree(enode);
+    return true;
+}
+
+int64_t get_data_block_for_inode(struct ipo_inode *inode, uint64_t logical_index, bool alloc) {
+    int64_t existing = get_contiguous_data_blocks_for_inode(inode, logical_index, NULL);
+    if (existing >= 0) return existing;
+    if (!alloc) return -1;
+
+    int64_t new_phys = allocate_block();
+    if (new_phys < 0) return -1;
+    if (!inode_append_extent(inode, logical_index, (uint64_t)new_phys, 1)) {
+        free_block((uint64_t)new_phys);
+        return -1;
+    }
     return new_phys;
 }
 
@@ -755,16 +755,57 @@ int inode_write_bytes(uint64_t inode_no, struct ipo_inode *inode, const void *bu
     bool inode_dirty = false;
 
     for (uint64_t b = first_block; b <= last_block; b++) {
-        int64_t existing = get_contiguous_data_blocks_for_inode(inode, b, NULL);
+        uint64_t contig = 1;
+        int64_t existing = get_contiguous_data_blocks_for_inode(inode, b, &contig);
+        uint32_t block_offset = (b == first_block) ? (uint32_t)(offset % IPO_FS_BLOCK_SIZE) : 0u;
+        uint32_t rem = size - written;
+
+        if (block_offset == 0 && rem >= IPO_FS_BLOCK_SIZE) {
+            uint32_t rem_full_blocks = rem / IPO_FS_BLOCK_SIZE;
+            uint32_t chunk = (rem_full_blocks > 256u) ? 256u : rem_full_blocks;
+            if (existing >= 0) {
+                if ((uint64_t)chunk > contig) chunk = (uint32_t)contig;
+                if (!block_write_multi((uint64_t)existing, (uint16_t)chunk, (const uint8_t *)buffer + written)) {
+                    break;
+                }
+                written += chunk * IPO_FS_BLOCK_SIZE;
+                b += (uint64_t)chunk - 1u;
+                continue;
+            }
+
+            if ((uint64_t)chunk > contig) chunk = (uint32_t)contig;
+            int64_t phys = -1;
+            uint32_t try_cnt = chunk;
+            while (try_cnt >= 1u) {
+                phys = allocate_contiguous_blocks_unzeroed(try_cnt);
+                if (phys >= 0) break;
+                if (try_cnt == 1u) break;
+                try_cnt /= 2u;
+            }
+            if (phys < 0) break;
+            if (!inode_append_extent(inode, b, (uint64_t)phys, try_cnt)) {
+                for (uint32_t k = 0; k < try_cnt; k++) {
+                    free_block((uint64_t)phys + k);
+                }
+                break;
+            }
+            inode_dirty = true;
+            if (!block_write_multi((uint64_t)phys, (uint16_t)try_cnt, (const uint8_t *)buffer + written)) {
+                break;
+            }
+            written += try_cnt * IPO_FS_BLOCK_SIZE;
+            b += (uint64_t)try_cnt - 1u;
+            continue;
+        }
+
         int64_t phys = existing;
         if (phys < 0) {
             phys = get_data_block_for_inode(inode, b, true);
             if (phys < 0) break;
             inode_dirty = true;
         }
-        uint32_t block_offset = (b == first_block) ? (uint32_t)(offset % IPO_FS_BLOCK_SIZE) : 0u;
         uint32_t towrite = IPO_FS_BLOCK_SIZE - block_offset;
-        if (towrite > size - written) towrite = size - written;
+        if (towrite > rem) towrite = rem;
 
         if (block_offset != 0 || towrite < IPO_FS_BLOCK_SIZE) {
             if (existing < 0) {

@@ -15,6 +15,7 @@ static uint8_t        *s_blk_data = NULL;
 static size_t          s_blk_cache_cap = 0u;
 static uint32_t        s_blk_gen  = 1u;
 static bool            s_blk_alloc_failed = false;
+static uint64_t        s_alloc_hint_bitmap_blk = 0u;
 
 static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
     if (min_slots < 2048u) min_slots = 2048u;
@@ -45,6 +46,7 @@ static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
 void ipo_fs_block_cache_invalidate(void) {
     spin_lock(&s_blk_cache_lock);
     s_blk_gen++;
+    s_alloc_hint_bitmap_blk = 0u;
     if (s_blk_tags && s_blk_cache_cap > 0u) {
         memset(s_blk_tags, 0, s_blk_cache_cap * sizeof(ipo_blk_tag_t));
     }
@@ -203,7 +205,32 @@ bool block_write_multi(uint64_t fs_block_index, uint16_t count, const void *buff
     return true;
 }
 
-int64_t allocate_contiguous_blocks(uint32_t count) {
+static bool bitmap_set_range(uint64_t bitmap_start, uint64_t start_bit, uint64_t count, bool value, uint8_t *scratch) {
+    if (count == 0) return true;
+    uint64_t bits_per_blk = (uint64_t)IPO_FS_BLOCK_SIZE * 8u;
+    uint64_t end_bit = start_bit + count;
+    uint64_t cur_bit = start_bit;
+    while (cur_bit < end_bit) {
+        uint64_t blk_idx = cur_bit / bits_per_blk;
+        uint64_t blk_end = (blk_idx + 1u) * bits_per_blk;
+        if (blk_end > end_bit) blk_end = end_bit;
+
+        uint64_t lba = bitmap_start + blk_idx;
+        if (!block_read(lba, scratch)) return false;
+        for (uint64_t b = cur_bit; b < blk_end; b++) {
+            uint64_t in_blk = b - blk_idx * bits_per_blk;
+            uint32_t byte_idx = (uint32_t)(in_blk >> 3);
+            uint8_t mask = (uint8_t)(1u << (in_blk & 7u));
+            if (value) scratch[byte_idx] |= mask;
+            else scratch[byte_idx] &= (uint8_t)~mask;
+        }
+        if (!block_write(lba, scratch)) return false;
+        cur_bit = blk_end;
+    }
+    return true;
+}
+
+static int64_t allocate_contiguous_blocks_impl(uint32_t count, bool zero_blocks) {
     if (count == 0 || sb.fs_size_blocks <= sb.data_blocks_start) {
         ipo_fs_set_last_error(IPO_FS_ERR_NO_SPACE);
         return -1;
@@ -221,65 +248,70 @@ int64_t allocate_contiguous_blocks(uint32_t count) {
         return -1;
     }
 
-    uint64_t current_streak = 0;
-    uint64_t streak_start_bit = 0;
+    uint64_t start_blk = s_alloc_hint_bitmap_blk;
+    if (start_blk >= bitmap_blocks) start_blk = 0;
 
-    for (uint64_t b = 0; b < bitmap_blocks; b++) {
-        uint64_t lba = sb.block_bitmap_start + b;
-        if (!block_read(lba, buf)) {
-            current_streak = 0;
-            continue;
-        }
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t begin_b = (pass == 0) ? start_blk : 0;
+        uint64_t end_b = (pass == 0) ? bitmap_blocks : start_blk;
+        if (begin_b >= end_b) continue;
 
-        uint32_t *words = (uint32_t *)buf;
-        int num_words = IPO_FS_BLOCK_SIZE / sizeof(uint32_t);
+        uint64_t current_streak = 0;
+        uint64_t streak_start_bit = 0;
 
-        for (int w = 0; w < num_words; w++) {
-            uint32_t word = words[w];
-            if (word == 0xFFFFFFFFu) {
+        for (uint64_t b = begin_b; b < end_b; b++) {
+            uint64_t lba = sb.block_bitmap_start + b;
+            if (!block_read(lba, buf)) {
                 current_streak = 0;
                 continue;
             }
-            for (int bit = 0; bit < 32; bit++) {
-                uint64_t bit_idx = (b * IPO_FS_BLOCK_SIZE * 8) + (w * 32) + bit;
-                if (bit_idx >= data_blocks_total) {
-                    kfree(buf);
-                    ipo_fs_set_last_error(IPO_FS_ERR_NO_SPACE);
-                    return -1;
-                }
-                if ((word & (1u << bit)) == 0) {
-                    if (current_streak == 0) {
-                        streak_start_bit = bit_idx;
-                    }
-                    current_streak++;
-                    if (current_streak == count) {
-                        for (uint64_t i = 0; i < count; i++) {
-                            if (!bitmap_set(sb.block_bitmap_start, streak_start_bit + i, true)) {
-                                for (uint64_t r = 0; r < i; r++) {
-                                    bitmap_set(sb.block_bitmap_start, streak_start_bit + r, false);
-                                }
-                                kfree(buf);
-                                ipo_fs_set_last_error(IPO_FS_ERR_IO);
-                                return -1;
-                            }
-                        }
-                        uint64_t phys_start = sb.data_blocks_start + streak_start_bit;
-                        memset(buf, 0, IPO_FS_BLOCK_SIZE);
-                        for (uint64_t i = 0; i < count; i++) {
-                            if (!block_write(phys_start + i, buf)) {
-                                for (uint64_t r = 0; r < count; r++) {
-                                    bitmap_set(sb.block_bitmap_start, streak_start_bit + r, false);
-                                }
-                                kfree(buf);
-                                ipo_fs_set_last_error(IPO_FS_ERR_IO);
-                                return -1;
-                            }
-                        }
-                        kfree(buf);
-                        return (int64_t)phys_start;
-                    }
-                } else {
+
+            uint32_t *words = (uint32_t *)buf;
+            int num_words = IPO_FS_BLOCK_SIZE / sizeof(uint32_t);
+
+            for (int w = 0; w < num_words; w++) {
+                uint32_t word = words[w];
+                if (word == 0xFFFFFFFFu) {
                     current_streak = 0;
+                    continue;
+                }
+                for (int bit = 0; bit < 32; bit++) {
+                    uint64_t bit_idx = (b * IPO_FS_BLOCK_SIZE * 8) + (w * 32) + bit;
+                    if (bit_idx >= data_blocks_total) {
+                        break;
+                    }
+                    if ((word & (1u << bit)) == 0) {
+                        if (current_streak == 0) {
+                            streak_start_bit = bit_idx;
+                        }
+                        current_streak++;
+                        if (current_streak == count) {
+                            if (!bitmap_set_range(sb.block_bitmap_start, streak_start_bit, count, true, buf)) {
+                                bitmap_set_range(sb.block_bitmap_start, streak_start_bit, count, false, buf);
+                                kfree(buf);
+                                ipo_fs_set_last_error(IPO_FS_ERR_IO);
+                                return -1;
+                            }
+                            uint64_t phys_start = sb.data_blocks_start + streak_start_bit;
+                            if (zero_blocks) {
+                                memset(buf, 0, IPO_FS_BLOCK_SIZE);
+                                for (uint64_t i = 0; i < count; i++) {
+                                    if (!block_write(phys_start + i, buf)) {
+                                        bitmap_set_range(sb.block_bitmap_start, streak_start_bit, count, false, buf);
+                                        kfree(buf);
+                                        ipo_fs_set_last_error(IPO_FS_ERR_IO);
+                                        return -1;
+                                    }
+                                }
+                            }
+                            s_alloc_hint_bitmap_blk = (streak_start_bit + count) / ((uint64_t)IPO_FS_BLOCK_SIZE * 8u);
+                            if (s_alloc_hint_bitmap_blk >= bitmap_blocks) s_alloc_hint_bitmap_blk = 0;
+                            kfree(buf);
+                            return (int64_t)phys_start;
+                        }
+                    } else {
+                        current_streak = 0;
+                    }
                 }
             }
         }
@@ -287,6 +319,14 @@ int64_t allocate_contiguous_blocks(uint32_t count) {
     kfree(buf);
     ipo_fs_set_last_error(IPO_FS_ERR_NO_SPACE);
     return -1;
+}
+
+int64_t allocate_contiguous_blocks(uint32_t count) {
+    return allocate_contiguous_blocks_impl(count, true);
+}
+
+int64_t allocate_contiguous_blocks_unzeroed(uint32_t count) {
+    return allocate_contiguous_blocks_impl(count, false);
 }
 
 int64_t allocate_block(void) {
@@ -298,5 +338,9 @@ bool free_block(uint64_t phys_block) {
         return false;
     }
     uint64_t i = phys_block - sb.data_blocks_start;
+    uint64_t blk_idx = i / ((uint64_t)IPO_FS_BLOCK_SIZE * 8u);
+    if (blk_idx < s_alloc_hint_bitmap_blk) {
+        s_alloc_hint_bitmap_blk = blk_idx;
+    }
     return bitmap_set(sb.block_bitmap_start, i, false);
 }

@@ -158,6 +158,7 @@ bool block_write(uint64_t fs_block_index, const void *buffer);
 bool block_write_multi(uint64_t fs_block_index, uint16_t count, const void *buffer);
 int64_t allocate_block(void);
 int64_t allocate_contiguous_blocks(uint32_t count);
+int64_t allocate_contiguous_blocks_unzeroed(uint32_t count);
 bool free_block(uint64_t phys_block);
 
 bool bitmap_get(uint64_t bitmap_start, uint64_t bit_index);
