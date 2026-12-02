@@ -37,7 +37,9 @@
 #define ADDRESS_SPACE_KMAP_BASE         0xC0000000ULL
 #define ADDRESS_SPACE_KMAP_SLOTS_PER_CPU 4u
 #define ADDRESS_SPACE_TRAMP_BASE        0xC0400000ULL
-#define ADDRESS_SPACE_TRAMP_AUDIO_TOP   0xC8000000ULL
+#define ADDRESS_SPACE_TRAMP_AUDIO_TOP   0xC4000000ULL
+#define ADDRESS_SPACE_TRAMP_BATCH_BASE  0xC4000000ULL
+#define ADDRESS_SPACE_TRAMP_BATCH_TOP   0xC8000000ULL
 #define ADDRESS_SPACE_TRAMP_COPY_BASE   0xC8000000ULL
 #define ADDRESS_SPACE_TRAMP_COPY_TOP    0xD0000000ULL
 #define ADDRESS_SPACE_TRAMP_SLOTS_32    ((ADDRESS_SPACE_TRAMP_COPY_TOP - ADDRESS_SPACE_TRAMP_BASE) >> 22)
@@ -64,6 +66,9 @@ static address_space_t *s_space_list = NULL;
 static void **s_tramp_shared_tables = NULL;
 static uint32_t s_tramp_shared_cap = 0u;
 static ipo_vaddr_t s_tramp_audio_bottom = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_AUDIO_TOP;
+static ipo_vaddr_t s_tramp_batch_bottom = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+static ipo_vaddr_t s_tramp_batch_cur_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+static uint32_t s_tramp_batch_depth = 0u;
 static ipo_vaddr_t s_tramp_copy_bottom = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_COPY_TOP;
 static ipo_paddr_t s_tramp_bound_root = 0u;
 static bool s_tramp_initialized = false;
@@ -716,6 +721,11 @@ static void tramp_init_locked(void) {
     s_tramp_audio_bottom = (ipo_vaddr_t)(ADDRESS_SPACE_TRAMP_AUDIO_TOP - PAGE_SIZE);
     tramp_map_page_locked(s_tramp_audio_bottom);
 
+    s_tramp_batch_bottom = (ipo_vaddr_t)(ADDRESS_SPACE_TRAMP_BATCH_TOP - PAGE_SIZE);
+    s_tramp_batch_cur_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+    s_tramp_batch_depth = 0u;
+    tramp_map_page_locked(s_tramp_batch_bottom);
+
     s_tramp_copy_bottom = (ipo_vaddr_t)(ADDRESS_SPACE_TRAMP_COPY_TOP - PAGE_SIZE);
     tramp_map_page_locked(s_tramp_copy_bottom);
 
@@ -740,6 +750,48 @@ void *address_space_get_copy_tramp_stack_top(void) {
     return (void *)(uintptr_t)ADDRESS_SPACE_TRAMP_COPY_TOP;
 }
 
+void *address_space_alloc_batch_tramp_stack_top(ipo_vaddr_t *out_saved_top) {
+    ipo_reg_t irq_flags = address_space_lock();
+    tramp_init_locked();
+    if (s_tramp_batch_depth == 0u) {
+        if (out_saved_top) *out_saved_top = 0u;
+        s_tramp_batch_cur_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+        s_tramp_batch_depth = 1u;
+        address_space_unlock(irq_flags);
+        return (void *)(uintptr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+    }
+
+    if (s_tramp_batch_bottom < (ipo_vaddr_t)(ADDRESS_SPACE_TRAMP_BATCH_BASE + 2u * PAGE_SIZE)) {
+        address_space_unlock(irq_flags);
+        return NULL;
+    }
+    if (out_saved_top) *out_saved_top = s_tramp_batch_cur_top;
+    ipo_vaddr_t new_top = s_tramp_batch_bottom - PAGE_SIZE;
+    ipo_vaddr_t new_bottom = new_top - PAGE_SIZE;
+    if (!tramp_map_page_locked(new_bottom)) {
+        address_space_unlock(irq_flags);
+        return NULL;
+    }
+    s_tramp_batch_bottom = new_bottom;
+    s_tramp_batch_cur_top = new_top;
+    s_tramp_batch_depth++;
+    address_space_unlock(irq_flags);
+    return (void *)(uintptr_t)new_top;
+}
+
+void address_space_free_batch_tramp_stack_top(ipo_vaddr_t saved_top) {
+    ipo_reg_t irq_flags = address_space_lock();
+    if (s_tramp_batch_depth > 0u) {
+        s_tramp_batch_depth--;
+    }
+    if (s_tramp_batch_depth == 0u || saved_top == 0u) {
+        s_tramp_batch_cur_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+    } else {
+        s_tramp_batch_cur_top = saved_top;
+    }
+    address_space_unlock(irq_flags);
+}
+
 bool address_space_is_trampoline_addr(ipo_vaddr_t virtual_address) {
     return (virtual_address >= ADDRESS_SPACE_TRAMP_BASE &&
             virtual_address < ADDRESS_SPACE_TRAMP_COPY_TOP);
@@ -757,10 +809,22 @@ bool address_space_handle_trampoline_fault(ipo_vaddr_t fault_address,
         return false;
     }
 
-    bool in_audio = (fault_address < ADDRESS_SPACE_TRAMP_AUDIO_TOP);
-    ipo_vaddr_t reg_base = (ipo_vaddr_t)(in_audio ? ADDRESS_SPACE_TRAMP_BASE : ADDRESS_SPACE_TRAMP_COPY_BASE);
-    ipo_vaddr_t reg_top = (ipo_vaddr_t)(in_audio ? ADDRESS_SPACE_TRAMP_AUDIO_TOP : ADDRESS_SPACE_TRAMP_COPY_TOP);
-    ipo_vaddr_t *bottom_ptr = in_audio ? &s_tramp_audio_bottom : &s_tramp_copy_bottom;
+    ipo_vaddr_t reg_base;
+    ipo_vaddr_t reg_top;
+    ipo_vaddr_t *bottom_ptr;
+    if (fault_address < ADDRESS_SPACE_TRAMP_AUDIO_TOP) {
+        reg_base = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BASE;
+        reg_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_AUDIO_TOP;
+        bottom_ptr = &s_tramp_audio_bottom;
+    } else if (fault_address < ADDRESS_SPACE_TRAMP_BATCH_TOP) {
+        reg_base = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_BASE;
+        reg_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_BATCH_TOP;
+        bottom_ptr = &s_tramp_batch_bottom;
+    } else {
+        reg_base = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_COPY_BASE;
+        reg_top = (ipo_vaddr_t)ADDRESS_SPACE_TRAMP_COPY_TOP;
+        bottom_ptr = &s_tramp_copy_bottom;
+    }
 
     ipo_vaddr_t fault_page = ipo_vaddr_align_down(fault_address, (ipo_size_t)PAGE_SIZE);
     ipo_vaddr_t esp_page = ipo_vaddr_align_down(saved_sp, (ipo_size_t)PAGE_SIZE);
