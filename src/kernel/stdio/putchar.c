@@ -44,6 +44,14 @@ static void release_output_lock(ipo_reg_t flags) {
     irq_restore(flags);
 }
 
+ipo_reg_t putchar_acquire_lock(void) {
+    return acquire_output_lock();
+}
+
+void putchar_release_lock(ipo_reg_t prev_flags) {
+    release_output_lock(prev_flags);
+}
+
 static uint16_t putchar_scroll_line(process_t *curr, bool has_virtual, bool is_fg,
                                     bool using_saved_gfx_text, uint16_t last_line_start) {
     if (has_virtual && (!is_fg || vga_is_graphics_mode())) {
@@ -129,7 +137,7 @@ static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg,
     size_t saved_cells = 0;
     uint16_t *saved_cur = NULL;
     bool using_saved_gfx_text = false;
-    if (!has_virtual && vga_is_graphics_mode()) {
+    if (!has_virtual && (vga_is_graphics_mode() || vga_gfx_has_saved_text())) {
         size_t need_cells = (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT;
         if (vga_gfx_get_saved_text_buffer(&saved_vram, &saved_cells, &saved_cur) &&
             saved_cells >= need_cells) {
@@ -146,7 +154,7 @@ static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg,
         curr->text_vga_written_len = curr->text_output_len;
     }
 
-    if (is_fg && !vga_is_graphics_mode()) {
+    if (is_fg && !vga_is_graphics_mode() && !using_saved_gfx_text) {
         if (terminal_get_bottom_buffer_count() > 0) {
             terminal_return_to_present();
         }
@@ -193,7 +201,7 @@ static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg,
     if (using_saved_gfx_text && saved_cur) {
         *saved_cur = cursor;
     }
-    if (is_fg && !vga_is_graphics_mode()) {
+    if (is_fg && !vga_is_graphics_mode() && !using_saved_gfx_text) {
         vga_set_cursor(cursor);
     }
     release_output_lock(irq_flags);

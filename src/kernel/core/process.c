@@ -1142,6 +1142,36 @@ static void process_switch_foreground_step(int step) {
     process_yield_kernel();
 }
 
+static volatile int s_pending_ws_switch_step = 0;
+
+void process_request_ws_switch(int step) {
+    if (step == 0) return;
+    __atomic_fetch_add(&s_pending_ws_switch_step, step, __ATOMIC_SEQ_CST);
+}
+
+bool process_has_pending_ws_switch(void) {
+    return __atomic_load_n(&s_pending_ws_switch_step, __ATOMIC_ACQUIRE) != 0;
+}
+
+void process_service_pending_ws_switch(void) {
+    int step = __atomic_exchange_n(&s_pending_ws_switch_step, 0, __ATOMIC_SEQ_CST);
+    if (step == 0) return;
+    if (!batch_active || batch_proc_count <= 1) return;
+    while (step > 0) {
+        process_switch_foreground_step(1);
+        step--;
+    }
+    while (step < 0) {
+        process_switch_foreground_step(-1);
+        step++;
+    }
+    process_t *nfg = process_get_foreground();
+    if (process_wm_has_focus() && nfg && (nfg->is_wm_app || !process_get_separate_windows())) {
+        wm_focus_window_for_pid(nfg->pid);
+        wm_invalidate_all();
+    }
+}
+
 void process_switch_foreground_next(void) {
     process_switch_foreground_step(1);
 }
@@ -5471,6 +5501,9 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         batch_wm_was_active = wm_session_active();
         batch_foreground_proc = NULL;
         batch_displayed_fg = NULL;
+        if (!old_batch_active) {
+            __atomic_store_n(&s_pending_ws_switch_step, 0, __ATOMIC_RELEASE);
+        }
         spin_unlock_irqrestore(&s_sched_lock, sflags);
     }
     process_ensure_cpu_sched();
@@ -5545,6 +5578,7 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
             continue;
         }
         keyboard_poll();
+        process_service_pending_ws_switch();
         if (wm_session_active() && process_wm_has_focus() && vga_is_graphics_mode()) {
             wm_close_button_service_loop();
         }
@@ -5966,6 +6000,7 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         spin_unlock_irqrestore(&s_sched_lock, sflags);
     }
     if (!old_batch_active) {
+        __atomic_store_n(&s_pending_ws_switch_step, 0, __ATOMIC_RELEASE);
         while (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u) {
             smp_send_broadcast_ipi(0xE0u);
             io_wait();

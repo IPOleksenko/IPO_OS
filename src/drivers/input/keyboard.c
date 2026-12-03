@@ -280,6 +280,7 @@ void keyboard_poll(void) {
         return;
     }
     ipo_key_event_t kev = {0};
+    int pending_ws_step = 0;
 
     for (;;) {
         hw_ps2_sample_t smp = {0, 0};
@@ -383,11 +384,8 @@ void keyboard_poll(void) {
                     serial_printf("[kbd] Ctrl+%s switch detected! key=0x%x\n",
                                   (sc_low == 0x49u) ? "PageUp" : "PageDown", kev.keycode);
                     if (!is_break) {
-                        if (sc_low == 0x49u) {
-                            process_switch_foreground_prev();
-                        } else {
-                            process_switch_foreground_next();
-                        }
+                        pending_ws_step = (sc_low == 0x49u) ? -1 : 1;
+                        break;
                     }
                     continue;
                 }
@@ -403,6 +401,15 @@ void keyboard_poll(void) {
         kfree(kev.raw_bytes);
     }
     spin_unlock(&s_kbd_poll_lock);
+    if (pending_ws_step != 0) {
+        if (smp_get_current_cpu_id() != 0u || wm_is_locked_by_current_cpu() || process_in_process_context()) {
+            process_request_ws_switch(pending_ws_step);
+        } else if (pending_ws_step < 0) {
+            process_switch_foreground_prev();
+        } else {
+            process_switch_foreground_next();
+        }
+    }
 }
 
 void keyboard_flush_hardware(void) {
@@ -464,6 +471,9 @@ uint8_t keyboard_get_scancode_raw(void) {
     }
 
     keyboard_poll();
+    if (process_has_pending_ws_switch()) {
+        return 0x00u;
+    }
     bool wm_focused = process_wm_has_focus();
     struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
     uint8_t sc = keyboard_queue_pop(q);

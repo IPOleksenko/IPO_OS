@@ -129,6 +129,10 @@ static void mouse_flush(void) {
     }
 }
 
+static uint32_t s_latched_press_mask = 0u;
+static int32_t  s_latched_press_x[3] = {0, 0, 0};
+static int32_t  s_latched_press_y[3] = {0, 0, 0};
+
 void mouse_init(void) {
     if (mouse_initialized) return;
 
@@ -305,10 +309,12 @@ static void mouse_process_packet(void) {
 
     mouse_clamp_and_update_cells();
 
-    current_mouse_state.left_button = (flags & 0x01) != 0;
-    current_mouse_state.right_button = (flags & 0x02) != 0;
-    current_mouse_state.middle_button = (flags & 0x04) != 0;
-    current_mouse_state.buttons = flags & 0x07;
+    uint32_t prev_buttons = current_mouse_state.buttons;
+    uint32_t new_buttons = (uint32_t)(flags & 0x07);
+    current_mouse_state.left_button = (new_buttons & 0x01u) != 0u;
+    current_mouse_state.right_button = (new_buttons & 0x02u) != 0u;
+    current_mouse_state.middle_button = (new_buttons & 0x04u) != 0u;
+    current_mouse_state.buttons = new_buttons;
     current_mouse_state.has_wheel = mouse_has_wheel;
     current_mouse_state.dev_id = mouse_device_id;
     current_mouse_state.packet_size = mouse_packet_size;
@@ -323,6 +329,17 @@ static void mouse_process_packet(void) {
         memcpy(current_mouse_state.raw_packet, mouse_packet, mouse_packet_size);
     }
     current_mouse_state.event_count++;
+    {
+        uint32_t rising = new_buttons & ~prev_buttons;
+        for (int i = 0; i < 3; i++) {
+            uint32_t bit = (1u << i);
+            if (rising & bit) {
+                s_latched_press_mask |= bit;
+                s_latched_press_x[i] = current_mouse_state.x;
+                s_latched_press_y[i] = current_mouse_state.y;
+            }
+        }
+    }
 }
 
 void mouse_handle_byte(uint8_t data) {
@@ -466,9 +483,51 @@ bool mouse_check_click(int32_t x, int32_t y, int32_t w, int32_t h) {
     return mouse_is_clicked_in_region(x, y, w, h, MOUSE_BTN_LEFT);
 }
 
+bool mouse_peek_latched_press(int button, int32_t *out_x, int32_t *out_y) {
+    uint32_t bit = (uint32_t)button & 0x07u;
+    if (bit == 0u) return false;
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
+    bool hit = (s_latched_press_mask & bit) != 0u;
+    if (hit) {
+        for (int i = 0; i < 3; i++) {
+            if ((bit & (1u << i)) && (s_latched_press_mask & (1u << i))) {
+                if (out_x) *out_x = s_latched_press_x[i];
+                if (out_y) *out_y = s_latched_press_y[i];
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
+    return hit;
+}
+
+bool mouse_consume_latched_press(int button, int32_t *out_x, int32_t *out_y) {
+    uint32_t bit = (uint32_t)button & 0x07u;
+    if (bit == 0u) return false;
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
+    bool hit = (s_latched_press_mask & bit) != 0u;
+    if (hit) {
+        bool wrote = false;
+        for (int i = 0; i < 3; i++) {
+            uint32_t mask = (1u << i);
+            if ((bit & mask) && (s_latched_press_mask & mask)) {
+                if (!wrote) {
+                    if (out_x) *out_x = s_latched_press_x[i];
+                    if (out_y) *out_y = s_latched_press_y[i];
+                    wrote = true;
+                }
+                s_latched_press_mask &= ~mask;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
+    return hit;
+}
+
 void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
                         uint32_t buttons_mask, bool is_absolute) {
     ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
+    uint32_t prev_buttons = current_mouse_state.buttons;
     int32_t prev_x = current_mouse_state.x;
     int32_t prev_y = current_mouse_state.y;
     if (is_absolute) {
@@ -492,6 +551,17 @@ void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
     current_mouse_state.right_button = (buttons_mask & (uint32_t)MOUSE_BTN_RIGHT) != 0u;
     current_mouse_state.middle_button = (buttons_mask & (uint32_t)MOUSE_BTN_MIDDLE) != 0u;
     current_mouse_state.buttons = buttons_mask;
+    {
+        uint32_t rising = buttons_mask & ~prev_buttons;
+        for (int i = 0; i < 3; i++) {
+            uint32_t bit = (1u << i);
+            if (rising & bit) {
+                s_latched_press_mask |= bit;
+                s_latched_press_x[i] = current_mouse_state.x;
+                s_latched_press_y[i] = current_mouse_state.y;
+            }
+        }
+    }
     current_mouse_state.event_count++;
     spin_unlock_irqrestore(&s_mouse_lock, flags);
 }

@@ -436,6 +436,11 @@ bool wm_is_locked(void) {
     return __atomic_load_n(&s_wm_lock, __ATOMIC_ACQUIRE) != 0;
 }
 
+bool wm_is_locked_by_current_cpu(void) {
+    return __atomic_load_n(&s_wm_lock, __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&s_wm_owner_cpu, __ATOMIC_ACQUIRE) == smp_get_current_cpu_id();
+}
+
 void wm_force_unlock_self(void) {
     ipo_reg_t flags = irq_save();
     uint32_t cpu = smp_get_current_cpu_id();
@@ -2479,6 +2484,7 @@ static void wm_draw_close_button(uint8_t *bb, int bw, int bh, int x, int y, int 
 static void wm_handle_close_button_click(void) {
     if (wm_session_active()) {
         if (process_is_batch_active() && process_get_separate_windows()) {
+            wm_lock();
             for (wm_window_t *w = wm_head; w; ) {
                 wm_window_t *next = w->next;
                 if (w->owner_pid == 0 && wm_window_is_visible_for_fg(w)) {
@@ -2486,11 +2492,13 @@ static void wm_handle_close_button_click(void) {
                 }
                 w = next;
             }
+            wm_unlock();
             if (process_close_current_workspace()) {
                 return;
             }
         }
         /* Standalone WM session or shared workspace: exit WM mode and close all WM windows. */
+        wm_lock();
         for (wm_window_t *w = wm_head; w; w = w->next) {
             if (w->owner_pid) {
                 process_t *owner = process_find_by_pid(w->owner_pid);
@@ -2500,6 +2508,7 @@ static void wm_handle_close_button_click(void) {
                 }
             }
         }
+        wm_unlock();
         process_t *fg = process_get_displayed_foreground();
         if (fg && (fg->is_wm_app || fg->wants_graphics)) {
             fg->is_running = 0;
@@ -4713,18 +4722,9 @@ static bool wm_pump_keyboard_events(void) {
                 if (keyboard_is_shift_pressed()) wm_focus_prev(); else wm_focus_next();
                 continue;
             } else if (keyboard_is_ctrl_pressed() && (make == 0x49u || make == 0x51u)) {
-                /* Ctrl+PageUp (0x49) / Ctrl+PageDown (0x51): switch batch workspace */
+                /* Ctrl+PageUp (0x49) / Ctrl+PageDown (0x51): defer batch workspace switch outside locks */
                 if (process_is_batch_active()) {
-                    if (make == 0x49u) {
-                        process_switch_foreground_prev();
-                    } else {
-                        process_switch_foreground_next();
-                    }
-                    process_t *nfg = process_get_foreground();
-                    if (process_wm_has_focus() && nfg && (nfg->is_wm_app || !process_get_separate_windows())) {
-                        wm_focus_window_for_pid(nfg->pid);
-                        wm_invalidate_all();
-                    }
+                    process_request_ws_switch((make == 0x49u) ? -1 : 1);
                 }
                 if (kev.raw_bytes) kfree(kev.raw_bytes);
                 return false;
@@ -4773,18 +4773,27 @@ static bool wm_close_button_check_locked(bool from_ap) {
     mouse_get_state(&ms);
     bool left_now = ms.left_button;
     bool close_pressed = left_now && !s_close_loop_prev_left;
-    s_close_loop_prev_left = left_now;
-
     const int box_y = tb.y + 2;
     const int box_h = 17;
+    if (!close_pressed && !top_fullscreen) {
+        int32_t lx = 0, ly = 0;
+        if (mouse_peek_latched_press(MOUSE_BTN_LEFT, &lx, &ly) &&
+            ly >= box_y && ly < box_y + box_h &&
+            lx >= tb.close_x && lx < tb.close_x + tb.close_w) {
+            close_pressed = true;
+            ms.x = lx;
+            ms.y = ly;
+        }
+    }
+    s_close_loop_prev_left = left_now;
+
     if (close_pressed && !top_fullscreen &&
         ms.y >= box_y && ms.y < box_y + box_h &&
         ms.x >= tb.close_x && ms.x < tb.close_x + tb.close_w) {
+        (void)mouse_consume_latched_press(MOUSE_BTN_LEFT, NULL, NULL);
         wm_prev_left = left_now;
         if (from_ap) {
             __atomic_store_n(&s_wm_async_close_requested, true, __ATOMIC_SEQ_CST);
-        } else {
-            wm_handle_close_button_click();
         }
         return true;
     }
@@ -4793,15 +4802,23 @@ static bool wm_close_button_check_locked(bool from_ap) {
 
 bool wm_close_button_service_loop(void) {
     /* Separate loop polling hardware/mouse queue strictly for taskbar Close [X] exit */
+    if (smp_get_current_cpu_id() == 0u && wm_consume_async_close_request()) {
+        wm_handle_close_button_click();
+        return true;
+    }
     for (int iter = 0; iter < 4; iter++) {
-        keyboard_capture_ps2_hw();
-        mouse_poll();
         if (!wm_trylock()) {
             return false;
         }
-        bool closed = wm_close_button_check_locked(smp_get_current_cpu_id() != 0u);
+        keyboard_capture_ps2_hw();
+        mouse_poll();
+        bool from_ap = (smp_get_current_cpu_id() != 0u);
+        bool closed = wm_close_button_check_locked(from_ap);
         wm_unlock();
         if (closed) {
+            if (!from_ap) {
+                wm_handle_close_button_click();
+            }
             return true;
         }
         if ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) == 0u) {
@@ -4841,9 +4858,9 @@ void wm_independent_service_tick_from_ap(void) {
     uint32_t last = __atomic_load_n(&s_wm_last_service_ms, __ATOMIC_ACQUIRE);
     if ((uint32_t)(now - last) < 6u) return;
 
+    if (!wm_trylock()) return;
     keyboard_capture_ps2_hw();
     mouse_poll();
-    if (!wm_trylock()) return;
     if (!wm_sess_active || !process_wm_has_focus() || !vga_is_graphics_mode()) {
         wm_unlock();
         return;
@@ -4869,12 +4886,14 @@ void wm_compositor_tick(void) {
     if (smp_get_current_cpu_id() == 0u) {
         terminal_poll_serial_commands();
     }
-    if (__atomic_exchange_n(&s_wm_async_close_requested, false, __ATOMIC_SEQ_CST)) {
+    if (smp_get_current_cpu_id() == 0u &&
+        __atomic_exchange_n(&s_wm_async_close_requested, false, __ATOMIC_SEQ_CST)) {
         wm_lock();
-        if (wm_sess_active && process_wm_has_focus()) {
+        bool should_close = (wm_sess_active && process_wm_has_focus());
+        wm_unlock();
+        if (should_close) {
             wm_handle_close_button_click();
         }
-        wm_unlock();
         return;
     }
     wm_lock();
@@ -4890,8 +4909,15 @@ void wm_compositor_tick(void) {
         wm_unlock();
         return;
     }
-    if (!wm_pump_keyboard_events()) {
+    if (!wm_pump_keyboard_events() || process_has_pending_ws_switch()) {
         wm_unlock();
+        if (process_has_pending_ws_switch()) {
+            if (smp_get_current_cpu_id() == 0u && !process_in_process_context()) {
+                process_service_pending_ws_switch();
+            } else if (process_in_process_context()) {
+                process_yield_kernel();
+            }
+        }
         return;
     }
     if (!wm_sess_active) {
@@ -4919,9 +4945,15 @@ void wm_compositor_tick(void) {
         return;
     }
 
-    if (wm_close_button_check_locked(false)) {
-        wm_unlock();
-        return;
+    {
+        bool from_ap = (smp_get_current_cpu_id() != 0u);
+        if (wm_close_button_check_locked(from_ap)) {
+            wm_unlock();
+            if (!from_ap) {
+                wm_handle_close_button_click();
+            }
+            return;
+        }
     }
 
     mouse_state_t ms;
@@ -4930,8 +4962,32 @@ void wm_compositor_tick(void) {
     bool right_now = ms.right_button;
     bool middle_now = ms.middle_button;
     bool left_pressed = left_now && !wm_prev_left;
+    if (!left_pressed) {
+        int32_t lx = 0, ly = 0;
+        if (mouse_consume_latched_press(MOUSE_BTN_LEFT, &lx, &ly)) {
+            left_pressed = true;
+            if (!left_now) {
+                ms.x = lx;
+                ms.y = ly;
+            }
+        }
+    } else {
+        (void)mouse_consume_latched_press(MOUSE_BTN_LEFT, NULL, NULL);
+    }
     bool left_released = !left_now && wm_prev_left;
     bool right_pressed = right_now && !wm_prev_right;
+    if (!right_pressed) {
+        int32_t rx = 0, ry = 0;
+        if (mouse_consume_latched_press(MOUSE_BTN_RIGHT, &rx, &ry)) {
+            right_pressed = true;
+            if (!right_now) {
+                ms.x = rx;
+                ms.y = ry;
+            }
+        }
+    } else {
+        (void)mouse_consume_latched_press(MOUSE_BTN_RIGHT, NULL, NULL);
+    }
     bool right_released = !right_now && wm_prev_right;
     bool middle_pressed = middle_now && !wm_prev_middle;
     bool middle_released = !middle_now && wm_prev_middle;
@@ -4990,12 +5046,15 @@ void wm_compositor_tick(void) {
         if (ms.y >= tb.y && !top_fullscreen) {
             bool in_tb_btn_y = (ms.y >= tb_box_y && ms.y < tb_box_y + tb_box_h);
             if (in_tb_btn_y && ms.x >= tb.close_x && ms.x < tb.close_x + tb.close_w) {
-                wm_handle_close_button_click();
-                if (!wm_sess_active || !process_wm_has_focus() || !vga_is_graphics_mode()) {
+                bool from_ap = (smp_get_current_cpu_id() != 0u);
+                if (from_ap) {
+                    __atomic_store_n(&s_wm_async_close_requested, true, __ATOMIC_SEQ_CST);
                     wm_unlock();
-                    return;
+                } else {
+                    wm_unlock();
+                    wm_handle_close_button_click();
                 }
-                handled = true;
+                return;
             }
             if (!handled && in_tb_btn_y && ms.x >= tb.scroll_l_x && ms.x < tb.scroll_l_x + tb.scroll_w) {
                 if (taskbar_scroll_offset > 0) taskbar_scroll_offset--;

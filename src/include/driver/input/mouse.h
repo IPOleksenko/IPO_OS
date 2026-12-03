@@ -66,4 +66,7 @@ bool mouse_check_click(int32_t x, int32_t y, int32_t w, int32_t h);
 void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
                         uint32_t buttons_mask, bool is_absolute);
 
+bool mouse_peek_latched_press(int button, int32_t *out_x, int32_t *out_y);
+bool mouse_consume_latched_press(int button, int32_t *out_x, int32_t *out_y);
+
 #endif /* _MOUSE_H */

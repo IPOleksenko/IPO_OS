@@ -202,6 +202,7 @@ void wm_cursor_service_tick(void);
 void wm_independent_service_tick_from_ap(void);
 bool wm_consume_async_close_request(void);
 bool wm_is_locked(void);
+bool wm_is_locked_by_current_cpu(void);
 void wm_force_unlock_self(void);
 bool wm_pid_has_pointer_focus(uint32_t pid);
 bool wm_pid_has_keyboard_focus(uint32_t pid);
