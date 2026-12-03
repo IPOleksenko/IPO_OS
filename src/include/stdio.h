@@ -13,6 +13,8 @@ void putchar_color(char c, uint8_t fg, uint8_t bg);
 
 bool putchar_is_locked(void);
 void putchar_unlock(void);
+ipo_reg_t putchar_acquire_lock(void);
+void putchar_release_lock(ipo_reg_t prev_flags);
 
 void serial_init(void);
 ipo_reg_t serial_lock_acquire(void);

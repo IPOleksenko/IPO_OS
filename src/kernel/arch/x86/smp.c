@@ -850,7 +850,7 @@ void smp_ipi_handler(void) {
                         (__atomic_fetch_and(&s_ap_preempt_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u);
     if (preempt_due && process_is_batch_active() && process_in_process_context() &&
         !smp_is_preempt_disabled() &&
-        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() &&
+        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked_by_current_cpu() &&
         !ipc_is_locked() && !ipo_fs_is_locked()) {
         process_yield_kernel();
     }

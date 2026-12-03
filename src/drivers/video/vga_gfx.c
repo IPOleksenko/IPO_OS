@@ -443,15 +443,27 @@ void vga_save_text_state(void) {
         return;
     }
 
+    vga_probe_text_hardware();
+    int text_cells = (int)VGA_WIDTH * (int)VGA_HEIGHT;
+    if (text_cells > 0) {
+        (void)vga_dyn_reserve((void **)&saved_text_vram.data, &saved_text_vram.capacity,
+                              saved_text_vram.count, sizeof(uint16_t),
+                              (size_t)text_cells, 64u, 16u);
+    }
+
+    ipo_reg_t out_flags = putchar_acquire_lock();
+    if (vga_is_graphics_mode() || has_saved_text_vram) {
+        putchar_release_lock(out_flags);
+        return;
+    }
+
     saved_cursor_pos = vga_get_cursor_position();
     saved_cursor_visible = vga_is_cursor_visible();
 
     /* Remove software cursor glyph before snapshotting text VRAM */
     vga_hide_cursor();
 
-    vga_probe_text_hardware();
     volatile uint16_t *text_vram = VGA_MEMORY;
-    int text_cells = (int)VGA_WIDTH * (int)VGA_HEIGHT;
     for (int i = 0; i < text_cells; i++) {
         uint16_t entry = text_vram[i];
         if ((entry & 0xFF) == VGA_CURSOR_GLYPH_SLOT) {
@@ -460,6 +472,7 @@ void vga_save_text_state(void) {
         vga_dynbuf16_set(&saved_text_vram, i, entry);
     }
     has_saved_text_vram = true;
+    putchar_release_lock(out_flags);
 
     if (text_state_saved || (!vbe_bga_is_available() && virtio_gpu_scanout_has_display())) return;
 
@@ -739,10 +752,32 @@ void vga_set_mode_text_hardware(void) {
     serial_printf("[vga] text hardware mode set (is_gfx=%d)\n", (int)is_gfx);
     virtio_gpu_scanout_disable();
     if ((!vbe_bga_is_available() && s_vgpu_active) || s_headless_active) {
+        ipo_reg_t out_flags = putchar_acquire_lock();
+        uint16_t active_cursor = has_saved_text_vram ? saved_cursor_pos : vga_get_cursor_position();
+        bool active_visible = has_saved_text_vram ? saved_cursor_visible : vga_is_cursor_visible();
+        if (has_saved_text_vram) {
+            volatile uint16_t *text_vram = VGA_MEMORY;
+            size_t text_count = saved_text_vram.count ? saved_text_vram.count : ((size_t)VGA_WIDTH * (size_t)VGA_HEIGHT);
+            for (size_t i = 0; i < text_count; i++) {
+                uint16_t entry = vga_dynbuf16_get(&saved_text_vram, i, 0x0720);
+                if ((entry & 0xFF) == VGA_CURSOR_GLYPH_SLOT) {
+                    entry = (entry & 0xFF00) | ' ';
+                }
+                text_vram[i] = entry;
+            }
+        }
         s_vgpu_active = false;
         s_headless_active = false;
         is_gfx = false;
-        if (!s_user_locked_resolution) {
+        has_saved_text_vram = false;
+        vga_set_cursor(active_cursor);
+        if (active_visible) {
+            vga_show_cursor();
+        } else {
+            vga_hide_cursor();
+        }
+        putchar_release_lock(out_flags);
+        if (!s_user_locked_resolution && !process_is_batch_active() && !wm_session_active()) {
             vga_gfx_reset_requested_to_terminal();
         }
         return;
@@ -764,7 +799,7 @@ void vga_set_mode_text_hardware(void) {
     outb(0x3D4, 0x11);
     outb(0x3D5, inb(0x3D5) & ~0x80);
 
-    uint16_t saved_cur_pos = vga_get_cursor_position();
+    uint16_t saved_cur_pos = has_saved_text_vram ? saved_cursor_pos : vga_get_cursor_position();
 
     /* CRTC (80x25 text mode) */
     static const uint8_t *text_crtc = (const uint8_t *)
@@ -829,6 +864,7 @@ void vga_set_mode_text_hardware(void) {
 
     vga_probe_text_hardware();
 
+    ipo_reg_t out_flags = putchar_acquire_lock();
     uint16_t active_cursor = has_saved_text_vram ? saved_cursor_pos : vga_get_cursor_position();
     bool active_visible = has_saved_text_vram ? saved_cursor_visible : vga_is_cursor_visible();
 
@@ -860,6 +896,9 @@ void vga_set_mode_text_hardware(void) {
         active_visible = true;
     }
 
+    is_gfx = false;
+    has_saved_text_vram = false;
+
     vga_set_cursor(active_cursor);
     if (active_visible) {
         vga_show_cursor();
@@ -867,11 +906,9 @@ void vga_set_mode_text_hardware(void) {
         vga_hide_cursor();
     }
 
-
-    is_gfx = false;
-    has_saved_text_vram = false;
     vga_sanitize_text_vram();
-    if (!s_user_locked_resolution) {
+    putchar_release_lock(out_flags);
+    if (!s_user_locked_resolution && !process_is_batch_active() && !wm_session_active()) {
         vga_gfx_reset_requested_to_terminal();
     }
     mouse_set_bounds_from_display();
