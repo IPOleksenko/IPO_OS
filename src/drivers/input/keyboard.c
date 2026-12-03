@@ -139,7 +139,7 @@ static inline void hw_ring_push_locked(uint8_t status, uint8_t data) {
                     bool app_wants_ctrl_c = (fg && (fg->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C) != 0u);
                     bool in_gfx = process_wm_has_focus() || vga_is_graphics_mode() ||
                                   (fg && (fg->is_wm_app || fg->wants_graphics));
-                    if (!in_gfx && !app_wants_ctrl_c) {
+                    if (!in_gfx && !app_wants_ctrl_c && (!process_is_batch_active() || fg != NULL)) {
                         system_request_interrupt();
                         __atomic_store_n(&s_kbd_ctrl_c_preempt, true, __ATOMIC_SEQ_CST);
                     }
@@ -369,7 +369,7 @@ void keyboard_poll(void) {
                 }
                 if (!is_e0 && !is_e1 && !is_break && sc_low == 0x2Eu &&
                     keyboard_is_ctrl_pressed() && !gfx_active_and_focused &&
-                    !app_suppress_ctrl_c) {
+                    !app_suppress_ctrl_c && (!process_is_batch_active() || cur_fg != NULL)) {
                     system_request_interrupt();
                     __atomic_store_n(&s_kbd_ctrl_c_preempt, true, __ATOMIC_SEQ_CST);
                     /* Consume Ctrl+C when an app/batch job runs; let the shell prompt handle ^C line clearing. */

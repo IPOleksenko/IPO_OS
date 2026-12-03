@@ -2,6 +2,7 @@
 #include <storage/storage_pool.h>
 #include <kernel/smp.h>
 #include <memory/kmalloc.h>
+#include <memory/memory_map.h>
 #include <string.h>
 
 typedef struct {
@@ -18,10 +19,11 @@ static bool            s_blk_alloc_failed = false;
 static uint64_t        s_alloc_hint_bitmap_blk = 0u;
 
 static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
-    if (min_slots < 2048u) min_slots = 2048u;
+    size_t base_slots = (memory_map_get_total_ram() >= 256ULL * 1024ULL * 1024ULL) ? 32768u : 2048u;
+    if (min_slots < base_slots) min_slots = base_slots;
     if (s_blk_tags && s_blk_data && s_blk_cache_cap >= min_slots) return true;
     if (s_blk_alloc_failed && s_blk_tags && s_blk_data) return true;
-    size_t new_cap = (s_blk_cache_cap == 0u) ? 2048u : s_blk_cache_cap;
+    size_t new_cap = (s_blk_cache_cap == 0u) ? base_slots : s_blk_cache_cap;
     while (new_cap < min_slots) {
         if (new_cap > SIZE_MAX / (2u * (size_t)IPO_FS_BLOCK_SIZE)) return (s_blk_tags && s_blk_data);
         new_cap *= 2u;
@@ -68,12 +70,14 @@ static bool ipo_blk_cache_lookup(uint64_t abs_lba, void *dst, uint32_t *out_gen)
     return hit;
 }
 
-static void ipo_blk_cache_store_range(uint64_t abs_lba, uint16_t count, const void *src, uint32_t expected_gen) {
-    if (!fs_mounted || !src || count == 0u) return;
+static void ipo_blk_cache_store_range(uint64_t abs_lba, uint64_t count, const void *src, uint32_t expected_gen) {
+    if (!fs_mounted || !src || count == 0ULL) return;
     const uint8_t *bytes = (const uint8_t *)src;
     spin_lock(&s_blk_cache_lock);
-    if (fs_mounted && s_blk_gen == expected_gen && ipo_blk_cache_ensure_locked((size_t)count)) {
-        for (uint16_t i = 0u; i < count; i++) {
+    size_t ensure_slots = (count > 32768ULL) ? 32768u : (size_t)count;
+    if (fs_mounted && s_blk_gen == expected_gen && ipo_blk_cache_ensure_locked(ensure_slots) && s_blk_cache_cap > 0u) {
+        uint64_t start_i = (count > (uint64_t)s_blk_cache_cap) ? (count - (uint64_t)s_blk_cache_cap) : 0ULL;
+        for (uint64_t i = start_i; i < count; i++) {
             uint64_t lba = abs_lba + i;
             size_t idx = (size_t)(lba & (uint64_t)(s_blk_cache_cap - 1u));
             s_blk_tags[idx].abs_lba = lba;
@@ -86,14 +90,14 @@ static void ipo_blk_cache_store_range(uint64_t abs_lba, uint16_t count, const vo
     spin_unlock(&s_blk_cache_lock);
 }
 
-static uint32_t ipo_blk_cache_invalidate_range(uint64_t abs_lba, uint16_t count) {
+static uint32_t ipo_blk_cache_invalidate_range(uint64_t abs_lba, uint64_t count) {
     spin_lock(&s_blk_cache_lock);
     uint32_t gen = ++s_blk_gen;
     if (s_blk_tags && s_blk_cache_cap > 0u) {
-        if ((size_t)count >= s_blk_cache_cap) {
+        if (count >= (uint64_t)s_blk_cache_cap) {
             memset(s_blk_tags, 0, s_blk_cache_cap * sizeof(ipo_blk_tag_t));
         } else {
-            for (uint16_t i = 0u; i < count; i++) {
+            for (uint64_t i = 0ULL; i < count; i++) {
                 uint64_t lba = abs_lba + i;
                 size_t idx = (size_t)(lba & (uint64_t)(s_blk_cache_cap - 1u));
                 if (s_blk_tags[idx].valid && s_blk_tags[idx].abs_lba == lba) {
@@ -126,12 +130,12 @@ bool block_read(uint64_t fs_block_index, void *buffer) {
     return true;
 }
 
-bool block_read_multi(uint64_t fs_block_index, uint16_t count, void *buffer) {
-    if (count == 0) return true;
+bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer) {
+    if (count == 0ULL) return true;
     if (!buffer) return false;
     if (fs_mounted) {
         if (fs_block_index >= sb.fs_size_blocks ||
-            (uint64_t)count > sb.fs_size_blocks - fs_block_index) {
+            count > sb.fs_size_blocks - fs_block_index) {
             return false;
         }
     }
@@ -142,8 +146,8 @@ bool block_read_multi(uint64_t fs_block_index, uint16_t count, void *buffer) {
         uint8_t *dst = (uint8_t *)buffer;
         spin_lock(&s_blk_cache_lock);
         gen = s_blk_gen;
-        if (s_blk_tags && s_blk_data && s_blk_cache_cap > 0u) {
-            for (uint16_t i = 0u; i < count; i++) {
+        if (s_blk_tags && s_blk_data && s_blk_cache_cap > 0u && count <= (uint64_t)s_blk_cache_cap) {
+            for (uint64_t i = 0ULL; i < count; i++) {
                 uint64_t lba = abs_lba + i;
                 size_t idx = (size_t)(lba & (uint64_t)(s_blk_cache_cap - 1u));
                 if (!s_blk_tags[idx].valid || s_blk_tags[idx].abs_lba != lba) {
@@ -185,12 +189,12 @@ bool block_write(uint64_t fs_block_index, const void *buffer) {
     return true;
 }
 
-bool block_write_multi(uint64_t fs_block_index, uint16_t count, const void *buffer) {
-    if (count == 0) return true;
+bool block_write_multi(uint64_t fs_block_index, uint64_t count, const void *buffer) {
+    if (count == 0ULL) return true;
     if (!buffer) return false;
     if (fs_mounted) {
         if (fs_block_index >= sb.fs_size_blocks ||
-            (uint64_t)count > sb.fs_size_blocks - fs_block_index) {
+            count > sb.fs_size_blocks - fs_block_index) {
             return false;
         }
     }

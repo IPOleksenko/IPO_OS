@@ -1,5 +1,6 @@
 #include <kernel/irq.h>
 #include <kernel/process.h>
+#include <kernel/input_ext.h>
 #include <kernel/smp.h>
 #include <driver/audio_core.h>
 #include <file_system/ipo_fs.h>
@@ -247,21 +248,27 @@ void irq_common_dispatch(uint32_t irq) {
 
     if (irq == 1u && process_is_batch_active() && process_in_process_context() &&
         !smp_is_preempt_disabled() &&
-        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
+        !putchar_is_locked() && !audio_is_locked() && !wm_is_locked_by_current_cpu() && !ipo_fs_is_locked()) {
         process_t *cur = process_get_current();
         process_t *fg = process_get_foreground();
-        if (keyboard_consume_ctrl_c_preempt() || (cur && fg && cur != fg)) {
+        bool yield_preempt = (cur && fg && cur != fg);
+        if (!yield_preempt &&
+            (!cur || (!cur->is_wm_app && !cur->wants_graphics &&
+                      !(cur->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C)))) {
+            yield_preempt = keyboard_consume_ctrl_c_preempt();
+        }
+        if (yield_preempt) {
             process_yield_kernel();
         }
     }
 
     if (irq == 12u && wm_session_active() && process_is_batch_active() &&
         process_in_process_context() && !smp_is_preempt_disabled() && !putchar_is_locked() &&
-        !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked()) {
+        !audio_is_locked() && !wm_is_locked_by_current_cpu() && !ipo_fs_is_locked()) {
         process_yield_kernel();
     }
 
-    if (irq == 5u && audio_has_pending_work() && !audio_is_locked() && !wm_is_locked() && !ipo_fs_is_locked() &&
+    if (irq == 5u && audio_has_pending_work() && !audio_is_locked() && !wm_is_locked_by_current_cpu() && !ipo_fs_is_locked() &&
         !smp_is_preempt_disabled() &&
         process_is_batch_active() && process_in_process_context() && !putchar_is_locked()) {
         process_yield_kernel();

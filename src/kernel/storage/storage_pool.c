@@ -98,8 +98,8 @@ static void storage_pool_cleanup_unlocked(void) {
 static int  storage_pool_save_metadata_unlocked(void);
 static int  storage_pool_load_metadata_unlocked(void);
 static int  storage_pool_recover_unlocked(void);
-static bool storage_pool_read_unlocked(uint64_t pool_lba, uint16_t count, void *buf);
-static bool storage_pool_write_unlocked(uint64_t pool_lba, uint16_t count, const void *buf);
+static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *buf);
+static bool storage_pool_write_unlocked(uint64_t pool_lba, uint64_t count, const void *buf);
 
 storage_pool_state_t storage_pool_get_state(void) {
     return s_storage_pool.state;
@@ -114,7 +114,7 @@ const char *storage_pool_get_state_str(void) {
     }
 }
 
-static void in_memory_journal_record(tx_op_type_t op, uint64_t lba, uint16_t count,
+static void in_memory_journal_record(tx_op_type_t op, uint64_t lba, uint64_t count,
                                     tx_state_t state, uint32_t data_crc) {
     storage_journal_t *j = &s_storage_pool.journal;
     if (j->entries_cap == 0 || !j->entries) {
@@ -670,9 +670,10 @@ static int storage_pool_recover_unlocked(void) {
                            s_storage_pool.state != STORAGE_POOL_STATE_CORRUPT &&
                            tx.lba <= s_storage_pool.total_capacity_sectors &&
                            (uint64_t)tx.count <= s_storage_pool.total_capacity_sectors - tx.lba) {
-                    uint8_t *multi_buf = (uint8_t *)kmalloc((size_t)tx.count * 512u);
+                    uint8_t *multi_buf = ((uint64_t)tx.count <= (uint64_t)(SIZE_MAX / 512u))
+                        ? (uint8_t *)kmalloc((size_t)tx.count * 512u) : NULL;
                     if (multi_buf) {
-                        if (storage_pool_read_unlocked(tx.lba, (uint16_t)tx.count, multi_buf)) {
+                        if (storage_pool_read_unlocked(tx.lba, (uint64_t)tx.count, multi_buf)) {
                             uint32_t disk_crc = partition_crc32(multi_buf, (size_t)tx.count * 512u);
                             if (disk_crc == tx.data_crc) {
                                 data_intact = true;
@@ -1015,11 +1016,11 @@ int storage_pool_add_device(block_device_t *bdev) {
     return 0;
 }
 
-static bool storage_pool_verify_span_unlocked(uint64_t pool_lba, uint16_t count, const char *op_name) {
+static bool storage_pool_verify_span_unlocked(uint64_t pool_lba, uint64_t count, const char *op_name) {
     uint64_t span_lba = pool_lba;
-    uint16_t span_rem = count;
+    uint64_t span_rem = count;
 
-    for (uint32_t m = 0; m < s_storage_pool.member_count && span_rem > 0; m++) {
+    for (uint32_t m = 0; m < s_storage_pool.member_count && span_rem > 0ULL; m++) {
         pool_member_t *mem = &s_storage_pool.members[m];
         uint64_t mem_end = mem->start_pool_lba + mem->capacity_sectors;
 
@@ -1030,20 +1031,21 @@ static bool storage_pool_verify_span_unlocked(uint64_t pool_lba, uint16_t count,
                 return false;
             }
             uint64_t avail = mem_end - span_lba;
-            uint16_t chunk = (span_rem < avail) ? span_rem : (uint16_t)avail;
+            uint64_t chunk = (span_rem < avail) ? span_rem : avail;
             span_lba += chunk;
             span_rem -= chunk;
         }
     }
 
-    return span_rem == 0;
+    return span_rem == 0ULL;
 }
 
-static bool storage_pool_read_unlocked(uint64_t pool_lba, uint16_t count, void *buf) {
-    if (count == 0 || buf == NULL) return false;
+static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *buf) {
+    if (count == 0ULL || buf == NULL) return false;
 
-    if (pool_lba + (uint64_t)count > s_storage_pool.total_capacity_sectors) {
-        serial_printf("[storage_pool] Read out of bounds: lba=%llu count=%u total=%llu\n",
+    if (count > s_storage_pool.total_capacity_sectors ||
+        pool_lba > s_storage_pool.total_capacity_sectors - count) {
+        serial_printf("[storage_pool] Read out of bounds: lba=%llu count=%llu total=%llu\n",
                       pool_lba, count, s_storage_pool.total_capacity_sectors);
         return false;
     }
@@ -1056,16 +1058,16 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint16_t count, void *
 
     uint64_t curr_lba = pool_lba;
     uint8_t *curr_buf = (uint8_t *)buf;
-    uint16_t remaining = count;
+    uint64_t remaining = count;
 
-    for (uint32_t m = 0; m < s_storage_pool.member_count && remaining > 0; m++) {
+    for (uint32_t m = 0; m < s_storage_pool.member_count && remaining > 0ULL; m++) {
         pool_member_t *mem = &s_storage_pool.members[m];
         uint64_t mem_end = mem->start_pool_lba + mem->capacity_sectors;
 
         if (curr_lba >= mem->start_pool_lba && curr_lba < mem_end) {
             uint64_t offset_in_member = curr_lba - mem->start_pool_lba;
             uint64_t avail_in_member = mem->capacity_sectors - offset_in_member;
-            uint16_t chunk = (remaining < avail_in_member) ? remaining : (uint16_t)avail_in_member;
+            uint64_t chunk = (remaining < avail_in_member) ? remaining : avail_in_member;
 
             if (!block_dev_read(mem->bdev, offset_in_member, chunk, curr_buf)) {
                 in_memory_journal_update_last(TX_STATE_FAILED);
@@ -1075,17 +1077,17 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint16_t count, void *
             }
 
             curr_lba += chunk;
-            curr_buf += (chunk * 512u);
+            curr_buf += (size_t)chunk * 512u;
             remaining -= chunk;
         }
     }
 
-    bool success = (remaining == 0);
+    bool success = (remaining == 0ULL);
     in_memory_journal_update_last(success ? TX_STATE_COMMITTED : TX_STATE_FAILED);
     return success;
 }
 
-bool storage_pool_read(uint64_t pool_lba, uint16_t count, void *buf) {
+bool storage_pool_read(uint64_t pool_lba, uint64_t count, void *buf) {
     if (!s_storage_pool.initialized) storage_pool_init();
     spin_lock(&s_pool_lock);
     bool ok = storage_pool_read_unlocked(pool_lba, count, buf);
@@ -1093,20 +1095,20 @@ bool storage_pool_read(uint64_t pool_lba, uint16_t count, void *buf) {
     return ok;
 }
 
-static bool storage_pool_write_members_unlocked(uint64_t pool_lba, uint16_t count,
+static bool storage_pool_write_members_unlocked(uint64_t pool_lba, uint64_t count,
                                               const void *buf, bool flush_each) {
     uint64_t curr_lba = pool_lba;
     const uint8_t *curr_buf = (const uint8_t *)buf;
-    uint16_t remaining = count;
+    uint64_t remaining = count;
 
-    for (uint32_t m = 0; m < s_storage_pool.member_count && remaining > 0; m++) {
+    for (uint32_t m = 0; m < s_storage_pool.member_count && remaining > 0ULL; m++) {
         pool_member_t *mem = &s_storage_pool.members[m];
         uint64_t mem_end = mem->start_pool_lba + mem->capacity_sectors;
 
         if (curr_lba >= mem->start_pool_lba && curr_lba < mem_end) {
             uint64_t offset_in_member = curr_lba - mem->start_pool_lba;
             uint64_t avail_in_member = mem->capacity_sectors - offset_in_member;
-            uint16_t chunk = (remaining < avail_in_member) ? remaining : (uint16_t)avail_in_member;
+            uint64_t chunk = (remaining < avail_in_member) ? remaining : avail_in_member;
 
             if (!block_dev_write(mem->bdev, offset_in_member, chunk, curr_buf)) {
                 serial_printf("[storage_pool] Write failed on member '%s' at lba %llu\n",
@@ -1119,19 +1121,20 @@ static bool storage_pool_write_members_unlocked(uint64_t pool_lba, uint16_t coun
             }
 
             curr_lba += chunk;
-            curr_buf += (chunk * 512u);
+            curr_buf += (size_t)chunk * 512u;
             remaining -= chunk;
         }
     }
 
-    return (remaining == 0);
+    return (remaining == 0ULL);
 }
 
-static bool storage_pool_write_unlocked(uint64_t pool_lba, uint16_t count, const void *buf) {
-    if (count == 0 || buf == NULL) return false;
+static bool storage_pool_write_unlocked(uint64_t pool_lba, uint64_t count, const void *buf) {
+    if (count == 0ULL || buf == NULL) return false;
 
-    if (pool_lba + (uint64_t)count > s_storage_pool.total_capacity_sectors) {
-        serial_printf("[storage_pool] Write out of bounds: lba=%llu count=%u total=%llu\n",
+    if (count > s_storage_pool.total_capacity_sectors ||
+        pool_lba > s_storage_pool.total_capacity_sectors - count) {
+        serial_printf("[storage_pool] Write out of bounds: lba=%llu count=%llu total=%llu\n",
                       pool_lba, count, s_storage_pool.total_capacity_sectors);
         return false;
     }
@@ -1140,41 +1143,61 @@ static bool storage_pool_write_unlocked(uint64_t pool_lba, uint16_t count, const
         return false;
     }
 
-    uint32_t data_crc = partition_crc32(buf, (size_t)count * 512u);
+    uint64_t max_wal_chunk = (uint64_t)(SIZE_MAX / 512u);
+    if (max_wal_chunk > (uint64_t)UINT32_MAX) {
+        max_wal_chunk = (uint64_t)UINT32_MAX;
+    }
+    if (max_wal_chunk == 0ULL) max_wal_chunk = 1ULL;
 
-    /* Record PENDING WAL entry on disk before writing target sectors */
-    storage_journal_t *j = &s_storage_pool.journal;
-    uint32_t slot = j->head % (uint32_t)STORAGE_DISK_WAL_SLOTS;
-    in_memory_journal_record(TX_OP_WRITE, pool_lba, count, TX_STATE_PENDING, data_crc);
+    uint64_t curr_lba = pool_lba;
+    uint64_t remaining = count;
+    const uint8_t *curr_buf = (const uint8_t *)buf;
 
-    storage_disk_tx_entry_t d_entry;
-    storage_disk_tx_entry_init(&d_entry);
-    d_entry.magic = STORAGE_JOURNAL_ENTRY_MAGIC;
-    d_entry.tx_id = (j->entries_cap > 0 && j->head > 0) ? j->entries[(j->head - 1) % j->entries_cap].tx_id : s_next_tx_id++;
-    d_entry.op = (uint16_t)TX_OP_WRITE;
-    d_entry.state = (uint16_t)TX_STATE_PENDING;
-    d_entry.lba = pool_lba;
-    d_entry.count = count;
-    d_entry.timestamp = timer_millis();
-    d_entry.data_crc = data_crc;
-    d_entry.entry_crc = wal_entry_crc(&d_entry);
+    while (remaining > 0ULL) {
+        uint64_t chunk = (remaining > max_wal_chunk) ? max_wal_chunk : remaining;
+        uint32_t data_crc = partition_crc32(curr_buf, (size_t)chunk * 512u);
 
-    disk_journal_write_entry(slot, &d_entry);
+        /* Record PENDING WAL entry on disk before writing target sectors */
+        storage_journal_t *j = &s_storage_pool.journal;
+        uint32_t slot = j->head % (uint32_t)STORAGE_DISK_WAL_SLOTS;
+        in_memory_journal_record(TX_OP_WRITE, curr_lba, chunk, TX_STATE_PENDING, data_crc);
 
-    bool write_ok = storage_pool_write_members_unlocked(pool_lba, count, buf, true);
+        storage_disk_tx_entry_t d_entry;
+        storage_disk_tx_entry_init(&d_entry);
+        d_entry.magic = STORAGE_JOURNAL_ENTRY_MAGIC;
+        d_entry.tx_id = (j->entries_cap > 0 && j->head > 0) ? j->entries[(j->head - 1) % j->entries_cap].tx_id : s_next_tx_id++;
+        d_entry.op = (uint16_t)TX_OP_WRITE;
+        d_entry.state = (uint16_t)TX_STATE_PENDING;
+        d_entry.lba = curr_lba;
+        d_entry.count = (uint32_t)chunk;
+        d_entry.timestamp = timer_millis();
+        d_entry.data_crc = data_crc;
+        d_entry.entry_crc = wal_entry_crc(&d_entry);
 
-    /* Update WAL entry to COMMITTED/FAILED after data write */
-    d_entry.state = write_ok ? (uint16_t)TX_STATE_COMMITTED : (uint16_t)TX_STATE_FAILED;
-    d_entry.entry_crc = wal_entry_crc(&d_entry);
-    disk_journal_write_entry(slot, &d_entry);
-    storage_disk_tx_entry_free(&d_entry);
+        disk_journal_write_entry(slot, &d_entry);
 
-    in_memory_journal_update_last(write_ok ? TX_STATE_COMMITTED : TX_STATE_FAILED);
+        bool write_ok = storage_pool_write_members_unlocked(curr_lba, chunk, curr_buf, true);
 
-    return write_ok;
+        /* Update WAL entry to COMMITTED/FAILED after data write */
+        d_entry.state = write_ok ? (uint16_t)TX_STATE_COMMITTED : (uint16_t)TX_STATE_FAILED;
+        d_entry.entry_crc = wal_entry_crc(&d_entry);
+        disk_journal_write_entry(slot, &d_entry);
+        storage_disk_tx_entry_free(&d_entry);
+
+        in_memory_journal_update_last(write_ok ? TX_STATE_COMMITTED : TX_STATE_FAILED);
+        if (!write_ok) {
+            return false;
+        }
+
+        curr_lba += chunk;
+        curr_buf += (size_t)chunk * 512u;
+        remaining -= chunk;
+    }
+
+    return true;
 }
 
-bool storage_pool_write(uint64_t pool_lba, uint16_t count, const void *buf) {
+bool storage_pool_write(uint64_t pool_lba, uint64_t count, const void *buf) {
     if (!s_storage_pool.initialized) storage_pool_init();
     spin_lock(&s_pool_lock);
     bool ok = storage_pool_write_unlocked(pool_lba, count, buf);
@@ -1182,11 +1205,12 @@ bool storage_pool_write(uint64_t pool_lba, uint16_t count, const void *buf) {
     return ok;
 }
 
-bool storage_pool_write_raw(uint64_t pool_lba, uint16_t count, const void *buf) {
-    if (count == 0 || buf == NULL) return false;
+bool storage_pool_write_raw(uint64_t pool_lba, uint64_t count, const void *buf) {
+    if (count == 0ULL || buf == NULL) return false;
     if (!s_storage_pool.initialized) storage_pool_init();
     spin_lock(&s_pool_lock);
-    if (pool_lba + (uint64_t)count > s_storage_pool.total_capacity_sectors ||
+    if (count > s_storage_pool.total_capacity_sectors ||
+        pool_lba > s_storage_pool.total_capacity_sectors - count ||
         !storage_pool_verify_span_unlocked(pool_lba, count, "RawWrite")) {
         spin_unlock(&s_pool_lock);
         return false;

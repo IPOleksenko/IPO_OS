@@ -169,7 +169,7 @@ typedef struct {
     uint32_t     tx_id;
     tx_op_type_t op;
     uint64_t     lba;
-    uint16_t     count;
+    uint64_t     count;
     uint32_t     timestamp;
     tx_state_t   state;
     uint32_t     data_crc;
@@ -238,9 +238,9 @@ uint64_t storage_pool_get_used(void);
 uint64_t storage_pool_get_free(void);
 uint32_t storage_pool_get_member_count(void);
 
-bool storage_pool_read(uint64_t pool_lba, uint16_t count, void *buf);
-bool storage_pool_write(uint64_t pool_lba, uint16_t count, const void *buf);
-bool storage_pool_write_raw(uint64_t pool_lba, uint16_t count, const void *buf);
+bool storage_pool_read(uint64_t pool_lba, uint64_t count, void *buf);
+bool storage_pool_write(uint64_t pool_lba, uint64_t count, const void *buf);
+bool storage_pool_write_raw(uint64_t pool_lba, uint64_t count, const void *buf);
 bool storage_pool_flush(void);
 
 int  storage_pool_add_device(block_device_t *bdev);

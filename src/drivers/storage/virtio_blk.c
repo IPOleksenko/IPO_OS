@@ -21,9 +21,6 @@
 #define VBLK_T_OUT          1u
 #define VBLK_T_FLUSH        4u
 
-#define VBLK_BOUNCE_BYTES   65536u
-#define VBLK_BOUNCE_SECTORS (VBLK_BOUNCE_BYTES / 512u)
-
 typedef struct __attribute__((packed)) {
     uint64_t addr;
     uint32_t len;
@@ -91,7 +88,6 @@ typedef struct {
 
     vblk_req_hdr_t *req_hdr;
     uint8_t *status_byte;
-    uint8_t *bounce_va;
     uint64_t total_sectors;
     spinlock_t lock;
 } vblk_dev_t;
@@ -100,40 +96,9 @@ static vblk_dev_t *s_vblk_devs = NULL;
 static uint32_t s_vblk_count = 0u;
 static uint32_t s_vblk_cap = 0u;
 
-static bool vblk_exec(vblk_dev_t *dev, uint32_t type, uint64_t sector, uint16_t count) {
-    dev->req_hdr->type = type;
-    dev->req_hdr->reserved = 0u;
-    dev->req_hdr->sector = sector;
-    *dev->status_byte = 0xFFu;
-
-    uint64_t hdr_phys = (uint64_t)(uintptr_t)dev->req_hdr;
-    uint64_t bounce_phys = (uint64_t)(uintptr_t)dev->bounce_va;
-    uint64_t st_phys = (uint64_t)(uintptr_t)dev->status_byte;
-
-    dev->desc[0].addr  = hdr_phys;
-    dev->desc[0].len   = sizeof(vblk_req_hdr_t);
-    dev->desc[0].flags = 1u; /* NEXT */
-    dev->desc[0].next  = 1u;
-
-    if (count > 0u) {
-        dev->desc[1].addr  = bounce_phys;
-        dev->desc[1].len   = (uint32_t)count * 512u;
-        dev->desc[1].flags = (uint16_t)(1u | ((type == VBLK_T_IN) ? 2u : 0u));
-        dev->desc[1].next  = 2u;
-
-        dev->desc[2].addr  = st_phys;
-        dev->desc[2].len   = 1u;
-        dev->desc[2].flags = 2u; /* WRITE */
-        dev->desc[2].next  = 0u;
-    } else {
-        dev->desc[1].addr  = st_phys;
-        dev->desc[1].len   = 1u;
-        dev->desc[1].flags = 2u;
-        dev->desc[1].next  = 0u;
-    }
-
+static bool vblk_submit_wait(vblk_dev_t *dev, uint16_t head_desc) {
     uint16_t aidx = dev->avail->idx;
-    dev->avail->ring[aidx % dev->qsz] = 0u;
+    dev->avail->ring[aidx % dev->qsz] = head_desc;
     __sync_synchronize();
     dev->avail->idx = (uint16_t)(aidx + 1u);
     __sync_synchronize();
@@ -155,60 +120,169 @@ static bool vblk_exec(vblk_dev_t *dev, uint32_t type, uint64_t sector, uint16_t 
     return false;
 }
 
-static bool vblk_bdev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *buf) {
-    if (!bdev || !buf || count == 0u) return false;
+static bool vblk_exec_flush(vblk_dev_t *dev) {
+    dev->req_hdr->type = VBLK_T_FLUSH;
+    dev->req_hdr->reserved = 0u;
+    dev->req_hdr->sector = 0ULL;
+    *dev->status_byte = 0xFFu;
+
+    dev->desc[0].addr  = (uint64_t)(uintptr_t)dev->req_hdr;
+    dev->desc[0].len   = sizeof(vblk_req_hdr_t);
+    dev->desc[0].flags = 1u;
+    dev->desc[0].next  = 1u;
+
+    dev->desc[1].addr  = (uint64_t)(uintptr_t)dev->status_byte;
+    dev->desc[1].len   = 1u;
+    dev->desc[1].flags = 2u;
+    dev->desc[1].next  = 0u;
+    return vblk_submit_wait(dev, 0u);
+}
+
+static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *buf,
+                         uint64_t count, uint64_t *out_done_sectors) {
+    if (!dev || !buf || count == 0ULL || dev->qsz < 3u) return false;
+    bool is_read = (type == VBLK_T_IN);
+    uint64_t max_bytes64 = (count > (uint64_t)(SIZE_MAX / 512u))
+        ? (uint64_t)((SIZE_MAX / 512u) * 512u) : (count * 512ULL);
+    size_t max_bytes = (size_t)max_bytes64;
+    if (max_bytes < 512u) return false;
+
+    uint16_t max_data_segs = (uint16_t)(dev->qsz - 2u);
+    uint16_t seg_cnt = 0u;
+    size_t mapped_bytes = 0u;
+    uint8_t *bounce = NULL;
+
+    for (size_t off = 0u; off < max_bytes && seg_cnt < max_data_segs; ) {
+        uint64_t pa = 0ULL;
+        size_t run = 0u;
+        if (!block_dev_next_phys_run(buf, off, max_bytes, is_read, &pa, &run) || run == 0u) {
+            break;
+        }
+        uint32_t chunk = (run > 0xFFFFFFFFULL) ? 0xFFFFFE00u : (uint32_t)run;
+        uint16_t idx = (uint16_t)(1u + seg_cnt);
+        dev->desc[idx].addr  = pa;
+        dev->desc[idx].len   = chunk;
+        dev->desc[idx].flags = (uint16_t)(1u | (is_read ? 2u : 0u));
+        dev->desc[idx].next  = (uint16_t)(idx + 1u);
+        seg_cnt++;
+        off += chunk;
+        mapped_bytes = off;
+    }
+
+    size_t xfer_bytes = (mapped_bytes / 512u) * 512u;
+    if (xfer_bytes == 0u || seg_cnt == 0u) {
+        size_t b_try = max_bytes;
+        while (b_try >= 512u) {
+            bounce = (uint8_t *)kmalloc(b_try);
+            if (bounce) break;
+            if (b_try == 512u) break;
+            b_try = ((b_try / 1024u) * 512u);
+            if (b_try < 512u) b_try = 512u;
+        }
+        if (!bounce) return false;
+        if (!is_read) memcpy(bounce, buf, b_try);
+        seg_cnt = 0u;
+        size_t off = 0u;
+        while (off < b_try && seg_cnt < max_data_segs) {
+            uint64_t pa = 0ULL;
+            size_t run = 0u;
+            if (!block_dev_next_phys_run(bounce, off, b_try, true, &pa, &run) || run == 0u) {
+                break;
+            }
+            uint32_t chunk = (run > 0xFFFFFFFFULL) ? 0xFFFFFE00u : (uint32_t)run;
+            uint16_t idx = (uint16_t)(1u + seg_cnt);
+            dev->desc[idx].addr  = pa;
+            dev->desc[idx].len   = chunk;
+            dev->desc[idx].flags = (uint16_t)(1u | (is_read ? 2u : 0u));
+            dev->desc[idx].next  = (uint16_t)(idx + 1u);
+            seg_cnt++;
+            off += chunk;
+        }
+        xfer_bytes = (off / 512u) * 512u;
+        if (xfer_bytes == 0u || seg_cnt == 0u) {
+            kfree(bounce);
+            return false;
+        }
+    }
+
+    /* Trim final segment length if mapped_bytes landed mid-sector. */
+    if (!bounce && xfer_bytes < mapped_bytes) {
+        size_t trim = mapped_bytes - xfer_bytes;
+        while (trim > 0u && seg_cnt > 0u) {
+            uint16_t idx = (uint16_t)(1u + seg_cnt - 1u);
+            if (dev->desc[idx].len > trim) {
+                dev->desc[idx].len -= (uint32_t)trim;
+                trim = 0u;
+            } else {
+                trim -= dev->desc[idx].len;
+                seg_cnt--;
+            }
+        }
+        if (seg_cnt == 0u) return false;
+    }
+
+    dev->req_hdr->type = type;
+    dev->req_hdr->reserved = 0u;
+    dev->req_hdr->sector = sector;
+    *dev->status_byte = 0xFFu;
+
+    dev->desc[0].addr  = (uint64_t)(uintptr_t)dev->req_hdr;
+    dev->desc[0].len   = sizeof(vblk_req_hdr_t);
+    dev->desc[0].flags = 1u; /* NEXT */
+    dev->desc[0].next  = 1u;
+
+    uint16_t st_idx = (uint16_t)(1u + seg_cnt);
+    dev->desc[st_idx - 1u].next = st_idx;
+    dev->desc[st_idx].addr  = (uint64_t)(uintptr_t)dev->status_byte;
+    dev->desc[st_idx].len   = 1u;
+    dev->desc[st_idx].flags = 2u; /* WRITE */
+    dev->desc[st_idx].next  = 0u;
+
+    bool ok = vblk_submit_wait(dev, 0u);
+    if (ok && bounce && is_read) {
+        memcpy(buf, bounce, xfer_bytes);
+    }
+    if (bounce) {
+        kfree(bounce);
+    }
+    if (ok && out_done_sectors) {
+        *out_done_sectors = (uint64_t)(xfer_bytes / 512u);
+    }
+    return ok;
+}
+
+static bool vblk_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf, bool is_write) {
+    if (!bdev || !buf || count == 0ULL) return false;
     uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
     if (idx >= s_vblk_count) return false;
     vblk_dev_t *dev = &s_vblk_devs[idx];
-    if (lba + (uint64_t)count > dev->total_sectors) return false;
+    if (count > dev->total_sectors || lba > dev->total_sectors - count) return false;
 
-    uint8_t *dst = (uint8_t *)buf;
-    uint16_t rem = count;
+    uint8_t *ptr = (uint8_t *)buf;
+    uint64_t rem = count;
     uint64_t cur_lba = lba;
 
     spin_lock(&dev->lock);
-    while (rem > 0u) {
-        uint16_t chunk = (rem > VBLK_BOUNCE_SECTORS) ? (uint16_t)VBLK_BOUNCE_SECTORS : rem;
-        if (!vblk_exec(dev, VBLK_T_IN, cur_lba, chunk)) {
+    while (rem > 0ULL) {
+        uint64_t done = 0ULL;
+        if (!vblk_exec_sg(dev, is_write ? VBLK_T_OUT : VBLK_T_IN, cur_lba, ptr, rem, &done) || done == 0ULL) {
             spin_unlock(&dev->lock);
             return false;
         }
-        uint32_t bytes = (uint32_t)chunk * 512u;
-        memcpy(dst, dev->bounce_va, bytes);
-        dst += bytes;
-        cur_lba += chunk;
-        rem = (uint16_t)(rem - chunk);
+        ptr += (size_t)done * 512u;
+        cur_lba += done;
+        rem -= done;
     }
     spin_unlock(&dev->lock);
     return true;
 }
 
-static bool vblk_bdev_write(block_device_t *bdev, uint64_t lba, uint16_t count, const void *buf) {
-    if (!bdev || !buf || count == 0u) return false;
-    uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
-    if (idx >= s_vblk_count) return false;
-    vblk_dev_t *dev = &s_vblk_devs[idx];
-    if (lba + (uint64_t)count > dev->total_sectors) return false;
+static bool vblk_bdev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf) {
+    return vblk_rw_sectors(bdev, lba, count, buf, false);
+}
 
-    const uint8_t *src = (const uint8_t *)buf;
-    uint16_t rem = count;
-    uint64_t cur_lba = lba;
-
-    spin_lock(&dev->lock);
-    while (rem > 0u) {
-        uint16_t chunk = (rem > VBLK_BOUNCE_SECTORS) ? (uint16_t)VBLK_BOUNCE_SECTORS : rem;
-        uint32_t bytes = (uint32_t)chunk * 512u;
-        memcpy(dev->bounce_va, src, bytes);
-        if (!vblk_exec(dev, VBLK_T_OUT, cur_lba, chunk)) {
-            spin_unlock(&dev->lock);
-            return false;
-        }
-        src += bytes;
-        cur_lba += chunk;
-        rem = (uint16_t)(rem - chunk);
-    }
-    spin_unlock(&dev->lock);
-    return true;
+static bool vblk_bdev_write(block_device_t *bdev, uint64_t lba, uint64_t count, const void *buf) {
+    return vblk_rw_sectors(bdev, lba, count, (void *)(uintptr_t)buf, true);
 }
 
 static bool vblk_bdev_flush(block_device_t *bdev) {
@@ -217,7 +291,7 @@ static bool vblk_bdev_flush(block_device_t *bdev) {
     if (idx >= s_vblk_count) return false;
     vblk_dev_t *dev = &s_vblk_devs[idx];
     spin_lock(&dev->lock);
-    bool ok = vblk_exec(dev, VBLK_T_FLUSH, 0ULL, 0u);
+    bool ok = vblk_exec_flush(dev);
     spin_unlock(&dev->lock);
     return ok;
 }
@@ -349,14 +423,12 @@ static bool vblk_setup_device(const pci_device_t *pdev, vblk_dev_t *out) {
 
     uint8_t *ring_va = (uint8_t *)memory_map_alloc(ring_total, 4096u);
     void *meta_pg = memory_page_alloc();
-    uint8_t *bounce_va = (uint8_t *)memory_map_alloc(VBLK_BOUNCE_BYTES, 4096u);
-    if (!ring_va || !meta_pg || !bounce_va) {
+    if (!ring_va || !meta_pg) {
         if (meta_pg) memory_page_free(meta_pg);
         return false;
     }
     memset(ring_va, 0, ring_total);
     memset(meta_pg, 0, 4096u);
-    memset(bounce_va, 0, VBLK_BOUNCE_BYTES);
 
     out->qsz = qsz;
     out->desc = (vblk_desc_t *)ring_va;
@@ -365,7 +437,6 @@ static bool vblk_setup_device(const pci_device_t *pdev, vblk_dev_t *out) {
     out->avail->flags = 1u; /* NO_INT */
     out->req_hdr = (vblk_req_hdr_t *)meta_pg;
     out->status_byte = (uint8_t *)meta_pg + 64u;
-    out->bounce_va = bounce_va;
     out->total_sectors = sectors;
     spinlock_init(&out->lock);
 
@@ -412,10 +483,15 @@ void virtio_blk_init(void) {
         s_vblk_count++;
 
         vblk_dev_t *d = &s_vblk_devs[dev_idx];
+        uint8_t *mbr_buf = (uint8_t *)kmalloc(512u);
+        uint64_t mbr_done = 0ULL;
         spin_lock(&d->lock);
-        bool has_mbr = vblk_exec(d, VBLK_T_IN, 0ULL, 1u) &&
-                       (d->bounce_va[510] == 0x55u && d->bounce_va[511] == 0xAAu);
+        bool has_mbr = (mbr_buf != NULL &&
+                        vblk_exec_sg(d, VBLK_T_IN, 0ULL, mbr_buf, 1ULL, &mbr_done) &&
+                        mbr_done == 1ULL &&
+                        mbr_buf[510] == 0x55u && mbr_buf[511] == 0xAAu);
         spin_unlock(&d->lock);
+        if (mbr_buf) kfree(mbr_buf);
 
         size_t name_cap = 16u;
         for (uint32_t tmp = dev_idx; tmp >= 10u; tmp /= 10u) name_cap++;

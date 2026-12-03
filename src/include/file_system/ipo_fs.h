@@ -153,9 +153,9 @@ bool ipo_fs_get_block_stats(uint64_t *out_total, uint64_t *out_used, uint64_t *o
 
 void ipo_fs_block_cache_invalidate(void);
 bool block_read(uint64_t fs_block_index, void *buffer);
-bool block_read_multi(uint64_t fs_block_index, uint16_t count, void *buffer);
+bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer);
 bool block_write(uint64_t fs_block_index, const void *buffer);
-bool block_write_multi(uint64_t fs_block_index, uint16_t count, const void *buffer);
+bool block_write_multi(uint64_t fs_block_index, uint64_t count, const void *buffer);
 int64_t allocate_block(void);
 int64_t allocate_contiguous_blocks(uint32_t count);
 int64_t allocate_contiguous_blocks_unzeroed(uint32_t count);

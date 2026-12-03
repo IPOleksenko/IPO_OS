@@ -24,6 +24,7 @@ bool system_is_input_state(void);
 void system_request_interrupt(void);
 void system_clear_interrupt(void);
 bool system_is_interrupted(void);
+bool system_is_interrupted_raw(void);
 
 #endif
 
