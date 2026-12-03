@@ -46,18 +46,18 @@ static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
 }
 
 void ipo_fs_block_cache_invalidate(void) {
-    spin_lock(&s_blk_cache_lock);
+    spin_lock_nopreempt(&s_blk_cache_lock);
     s_blk_gen++;
     s_alloc_hint_bitmap_blk = 0u;
     if (s_blk_tags && s_blk_cache_cap > 0u) {
         memset(s_blk_tags, 0, s_blk_cache_cap * sizeof(ipo_blk_tag_t));
     }
-    spin_unlock(&s_blk_cache_lock);
+    spin_unlock_nopreempt(&s_blk_cache_lock);
 }
 
 static bool ipo_blk_cache_lookup(uint64_t abs_lba, void *dst, uint32_t *out_gen) {
     bool hit = false;
-    spin_lock(&s_blk_cache_lock);
+    spin_lock_nopreempt(&s_blk_cache_lock);
     if (out_gen) *out_gen = s_blk_gen;
     if (fs_mounted && s_blk_tags && s_blk_data && s_blk_cache_cap > 0u) {
         size_t idx = (size_t)(abs_lba & (uint64_t)(s_blk_cache_cap - 1u));
@@ -66,14 +66,14 @@ static bool ipo_blk_cache_lookup(uint64_t abs_lba, void *dst, uint32_t *out_gen)
             hit = true;
         }
     }
-    spin_unlock(&s_blk_cache_lock);
+    spin_unlock_nopreempt(&s_blk_cache_lock);
     return hit;
 }
 
 static void ipo_blk_cache_store_range(uint64_t abs_lba, uint64_t count, const void *src, uint32_t expected_gen) {
     if (!fs_mounted || !src || count == 0ULL) return;
     const uint8_t *bytes = (const uint8_t *)src;
-    spin_lock(&s_blk_cache_lock);
+    spin_lock_nopreempt(&s_blk_cache_lock);
     size_t ensure_slots = (count > 32768ULL) ? 32768u : (size_t)count;
     if (fs_mounted && s_blk_gen == expected_gen && ipo_blk_cache_ensure_locked(ensure_slots) && s_blk_cache_cap > 0u) {
         uint64_t start_i = (count > (uint64_t)s_blk_cache_cap) ? (count - (uint64_t)s_blk_cache_cap) : 0ULL;
@@ -87,11 +87,11 @@ static void ipo_blk_cache_store_range(uint64_t abs_lba, uint64_t count, const vo
                    IPO_FS_BLOCK_SIZE);
         }
     }
-    spin_unlock(&s_blk_cache_lock);
+    spin_unlock_nopreempt(&s_blk_cache_lock);
 }
 
 static uint32_t ipo_blk_cache_invalidate_range(uint64_t abs_lba, uint64_t count) {
-    spin_lock(&s_blk_cache_lock);
+    spin_lock_nopreempt(&s_blk_cache_lock);
     uint32_t gen = ++s_blk_gen;
     if (s_blk_tags && s_blk_cache_cap > 0u) {
         if (count >= (uint64_t)s_blk_cache_cap) {
@@ -106,7 +106,7 @@ static uint32_t ipo_blk_cache_invalidate_range(uint64_t abs_lba, uint64_t count)
             }
         }
     }
-    spin_unlock(&s_blk_cache_lock);
+    spin_unlock_nopreempt(&s_blk_cache_lock);
     return gen;
 }
 
@@ -144,7 +144,7 @@ bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer) {
     if (fs_mounted) {
         bool all_hit = true;
         uint8_t *dst = (uint8_t *)buffer;
-        spin_lock(&s_blk_cache_lock);
+        spin_lock_nopreempt(&s_blk_cache_lock);
         gen = s_blk_gen;
         if (s_blk_tags && s_blk_data && s_blk_cache_cap > 0u && count <= (uint64_t)s_blk_cache_cap) {
             for (uint64_t i = 0ULL; i < count; i++) {
@@ -161,7 +161,7 @@ bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer) {
         } else {
             all_hit = false;
         }
-        spin_unlock(&s_blk_cache_lock);
+        spin_unlock_nopreempt(&s_blk_cache_lock);
         if (all_hit) return true;
     }
     if (!storage_pool_read(abs_lba, count, buffer)) {

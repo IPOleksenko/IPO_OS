@@ -431,16 +431,25 @@ static bool batch_wm_was_active = false;
 static process_t *batch_foreground_proc = NULL;
 static process_t *batch_displayed_fg = NULL;
 static process_t *currently_mapped_app = NULL;
+static volatile uint32_t s_batch_owner_cpu = 0u;
 
-static void process_sync_shared_context(void) {
-    if (smp_get_current_cpu_id() != 0u) return;
+static void process_sync_shared_context_ex(bool force) {
+    uint32_t cpu = smp_get_current_cpu_id();
+    uint32_t owner = __atomic_load_n(&s_batch_owner_cpu, __ATOMIC_ACQUIRE);
+    if (!force && cpu != 0u && !(batch_active && cpu == owner)) return;
     process_shared_ctx_t *ctx = process_get_shared_context();
     ctx->magic = PROCESS_SHARED_MAGIC;
-    ctx->current_process = get_cpu_sched_for(0u)->cur_proc;
+    if (cpu == 0u) {
+        ctx->current_process = get_cpu_sched_for(0u)->cur_proc;
+    }
     ctx->batch_foreground_proc = batch_foreground_proc;
     ctx->batch_displayed_fg = batch_displayed_fg;
     ctx->batch_active = batch_active;
     ctx->batch_separate_windows = batch_separate_windows;
+}
+
+static void process_sync_shared_context(void) {
+    process_sync_shared_context_ex(false);
 }
 
 void process_map_app(process_t *proc) {
@@ -772,7 +781,13 @@ process_t *process_get_foreground(void) {
     return NULL;
 }
 
-static void process_switch_workspace_screen(process_t *old_fg, process_t *new_fg) {
+static volatile int s_ws_switch_depth = 0;
+
+bool process_in_ws_switch(void) {
+    return __atomic_load_n(&s_ws_switch_depth, __ATOMIC_ACQUIRE) > 0;
+}
+
+static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *new_fg) {
     if (old_fg == new_fg) return;
     if (!process_get_separate_windows()) return;
 
@@ -923,6 +938,13 @@ static void process_switch_workspace_screen(process_t *old_fg, process_t *new_fg
 
 }
 
+static void process_switch_workspace_screen(process_t *old_fg, process_t *new_fg) {
+    if (old_fg == new_fg || !process_get_separate_windows()) return;
+    __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+    process_switch_workspace_screen_impl(old_fg, new_fg);
+    __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+}
+
 void process_set_foreground(process_t *proc) {
     if (!proc) return;
     batch_foreground_proc = proc;
@@ -1059,7 +1081,7 @@ void process_sync_workspace_text_state(process_t *proc) {
 
 static volatile bool s_batch_user_selected_ws = false;
 
-static void process_switch_foreground_step(int step) {
+static void process_switch_foreground_step_impl(int step) {
     if (!batch_active || batch_proc_count <= 1) return;
     if (!batch_separate_windows) {
         if (!wm_session_active() || !process_batch_has_terminal_procs()) {
@@ -1142,6 +1164,13 @@ static void process_switch_foreground_step(int step) {
         wm_focus_window_for_pid(target_proc->pid);
         wm_invalidate_all();
     }
+}
+
+static void process_switch_foreground_step(int step) {
+    if (!batch_active || batch_proc_count <= 1) return;
+    __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+    process_switch_foreground_step_impl(step);
+    __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
     process_yield_kernel();
 }
 
@@ -1176,6 +1205,7 @@ bool process_has_pending_ws_switch(void) {
 }
 
 void process_service_pending_ws_switch(void) {
+    if (process_in_ws_switch()) return;
     int step = __atomic_exchange_n(&s_pending_ws_switch_step, 0, __ATOMIC_SEQ_CST);
     if (step == 0) return;
     if (!batch_active || batch_proc_count <= 1) return;
@@ -1251,12 +1281,14 @@ void process_switch_foreground_to_workspace(int target_wid) {
         target_proc->name,
         target_wid);
 
+    __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&s_batch_user_selected_ws, true, __ATOMIC_RELEASE);
     process_set_foreground(target_proc);
     if (wm_session_active() && (!process_get_separate_windows() || target_proc->is_wm_app || workspace_has_wm_app(target_wid))) {
         wm_focus_window_for_pid(target_proc->pid);
         wm_invalidate_all();
     }
+    __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
     process_yield_kernel();
 }
 
@@ -1309,6 +1341,24 @@ void process_on_wm_window_created(process_t *owner) {
     }
 }
 
+bool process_batch_has_live_work(void) {
+    if (!batch_active || !batch_procs || batch_proc_count <= 0) {
+        return false;
+    }
+    for (int i = 0; i < batch_proc_count; i++) {
+        process_t *p = batch_procs[i];
+        if (!p) continue;
+        if (p->is_running || p->async_task_count > 0) {
+            return true;
+        }
+        if (p->is_wm_app && !p->completed_and_acknowledged &&
+            p->pid != 0 && wm_has_windows_for_pid(p->pid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void process_on_wm_windows_empty(void) {
     batch_shared_console_view = false;
     if (!batch_active) {
@@ -1348,13 +1398,23 @@ void process_on_wm_windows_empty(void) {
                 return;
             }
         }
-        /* Under separate workspaces (&), switch to any open finished text workspace
-         * instead of leaving foreground on a closing WM process. */
-        for (int i = 0; i < batch_proc_count; i++) {
-            process_t *p = batch_procs[i];
-            if (p && !p->is_wm_app && !p->wants_graphics && process_is_active_or_has_windows(p)) {
-                process_set_foreground(p);
-                return;
+        if (process_batch_has_live_work()) {
+            /* Under separate workspaces (&) while another process still runs, keep
+             * finished text workspaces accessible instead of leaving foreground on a
+             * closing WM process. */
+            for (int i = 0; i < batch_proc_count; i++) {
+                process_t *p = batch_procs[i];
+                if (p && !p->is_wm_app && !p->wants_graphics && process_is_active_or_has_windows(p)) {
+                    process_set_foreground(p);
+                    return;
+                }
+            }
+        } else {
+            for (int i = 0; i < batch_proc_count; i++) {
+                process_t *p = batch_procs[i];
+                if (p && !p->is_running && p->async_task_count == 0 && !p->completed_and_acknowledged) {
+                    p->completed_and_acknowledged = true;
+                }
             }
         }
     }
@@ -3384,6 +3444,23 @@ bool process_heap_init(process_t *proc) {
     return true;
 }
 
+static bool process_unmap_page_range(address_space_t *space, ipo_vaddr_t start,
+                                     ipo_vaddr_t end, bool *out_unmapped) {
+    if (!space || start >= end) return false;
+    bool any_freed = false;
+    for (ipo_vaddr_t p = start; p < end; p += 4096u) {
+        ipo_paddr_t phys = address_space_get_physical(space, p);
+        if (phys) {
+            if (address_space_unmap_ex(space, p, false)) {
+                if (out_unmapped) *out_unmapped = true;
+            }
+            memory_page_free((void *)(uintptr_t)phys);
+            any_freed = true;
+        }
+    }
+    return any_freed;
+}
+
 void process_mmap_cleanup(process_t *proc) {
     if (!proc) return;
     ipo_reg_t mflags = spin_lock_irqsave(&s_mmap_lock);
@@ -3396,16 +3473,16 @@ void process_mmap_cleanup(process_t *proc) {
 
     if (regs) {
         if (proc->address_space) {
+            bool unmapped_any = false;
             for (uint32_t i = 0u; i < count; i++) {
                 ipo_vaddr_t start = regs[i].base;
                 ipo_vaddr_t end = start + (ipo_vaddr_t)regs[i].length;
-                for (ipo_vaddr_t p = start; p < end; p += 4096u) {
-                    ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
-                    if (phys) {
-                        address_space_unmap(proc->address_space, p);
-                        memory_page_free((void *)(uintptr_t)phys);
-                    }
+                if (end > start) {
+                    (void)process_unmap_page_range(proc->address_space, start, end, &unmapped_any);
                 }
+            }
+            if (unmapped_any) {
+                smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
             }
         }
         kfree(regs);
@@ -3606,15 +3683,7 @@ int process_munmap(process_t *proc, ipo_vaddr_t addr, ipo_size_t len) {
 
     if (changed) {
         bool unmapped_any = false;
-        for (ipo_vaddr_t p = addr; p < un_end; p += 4096u) {
-            ipo_paddr_t phys = address_space_get_physical(proc->address_space, p);
-            if (phys) {
-                if (address_space_unmap_ex(proc->address_space, p, false)) {
-                    unmapped_any = true;
-                }
-                memory_page_free((void *)(uintptr_t)phys);
-            }
-        }
+        (void)process_unmap_page_range(proc->address_space, addr, un_end, &unmapped_any);
         if (unmapped_any) {
             smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
         }
@@ -4321,16 +4390,11 @@ static void process_wait_other_cpus_off_proc(process_t *proc) {
 static void process_free_initial_stack(process_t *proc) {
     if (!proc || proc->threads || !proc->address_space || !proc->stack_start) return;
     ipo_size_t sz = proc->stack_size ? proc->stack_size : 4096u;
-    bool freed_any = false;
-    for (ipo_vaddr_t page = proc->stack_start;
-         page < proc->stack_start + sz;
-         page += 4096u) {
-        uint32_t phys = address_space_get_physical(proc->address_space, page);
-        address_space_unmap(proc->address_space, page);
-        if (phys) {
-            memory_page_free((void *)(uintptr_t)phys);
-            freed_any = true;
-        }
+    bool unmapped_any = false;
+    bool freed_any = process_unmap_page_range(proc->address_space, proc->stack_start,
+                                              proc->stack_start + sz, &unmapped_any);
+    if (unmapped_any) {
+        smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
     }
     if (!freed_any && proc->stack_base) {
         memory_page_free(proc->stack_base);
@@ -5284,9 +5348,14 @@ static process_t *process_terminate_workspace(int closing_wid, bool interrupt, b
         return NULL;
     }
 
+    bool closing_had_gfx = false;
     for (int i = 0; i < batch_proc_count; i++) {
         process_t *p = batch_procs[i];
         if (!p || p->window_id != closing_wid) continue;
+
+        if (p->is_wm_app || p->wants_graphics) {
+            closing_had_gfx = true;
+        }
 
         if (p->is_running) {
             p->is_running = 0;
@@ -5324,6 +5393,16 @@ static process_t *process_terminate_workspace(int closing_wid, bool interrupt, b
         p->scroll_bottom_count = 0;
         p->gfx_vram_backup = NULL;
         p->gfx_palette_backup = NULL;
+    }
+
+    if (closing_had_gfx && !process_batch_has_live_work() && wm_get_window_count() == 0) {
+        for (int i = 0; i < batch_proc_count; i++) {
+            process_t *p = batch_procs[i];
+            if (p && !p->is_running && p->async_task_count == 0) {
+                p->completed_and_acknowledged = true;
+            }
+        }
+        return NULL;
     }
 
     for (int i = 0; i < batch_proc_count; i++) {
@@ -5430,7 +5509,9 @@ int process_run_batch_windows(process_t **procs, int count, const int *window_id
     return process_run_batch_ex(procs, count, separate_windows);
 }
 
-static volatile uint32_t s_batch_owner_cpu = 0u;
+uint32_t process_get_batch_owner_cpu(void) {
+    return __atomic_load_n(&s_batch_owner_cpu, __ATOMIC_ACQUIRE);
+}
 
 static int process_run_batch_ex_impl(process_t **procs, int count, bool separate_windows);
 
@@ -5612,13 +5693,21 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
             }
         }
     }
+    bool fg_in_batch = false;
     if (fg_init != NULL) {
         for (int i = 0; i < count; i++) {
             if (procs[i] == fg_init) {
                 batch_current_idx = i;
+                fg_in_batch = true;
                 break;
             }
         }
+    }
+    if (!fg_in_batch) {
+        batch_current_idx = 0;
+        fg_init = procs[0];
+    }
+    if (fg_init != NULL) {
         process_set_foreground(fg_init);
     }
 
@@ -5629,7 +5718,12 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
 
     while (1) {
         if (__atomic_load_n(&s_batch_owner_cpu, __ATOMIC_ACQUIRE) != my_cpu) {
-            __asm__ volatile("sti; hlt");
+            if (my_cpu == 0u) {
+                __asm__ volatile("sti; hlt");
+            } else {
+                __asm__ volatile("sti");
+                io_wait();
+            }
             continue;
         }
         keyboard_poll();
@@ -5649,6 +5743,16 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         int sch = serial_getc();
         if (sch == 0x03 && !fg_is_gfx) {
             system_request_interrupt();
+        } else if (!fg_is_gfx && separate_windows && fg && !fg->is_running &&
+                   !fg->is_wm_app && !fg->wants_graphics) {
+            if (sch == '\r' || sch == '\n' || sch == 0x1B) {
+                system_request_interrupt();
+            } else {
+                uint8_t sc = keyboard_get_scancode_raw();
+                if (sc == 0x1Cu || sc == 0x01u || sc == 0x39u) {
+                    system_request_interrupt();
+                }
+            }
         }
         terminal_poll_serial_commands();
         if (vga_is_graphics_mode() || wm_session_active()) {
@@ -5783,6 +5887,17 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
             if (!p) continue;
             if (!p->is_running) {
                 process_release_execution_memory(p);
+            }
+        }
+
+        if (separate_windows && had_graphics && !process_batch_has_live_work() &&
+            wm_get_window_count() == 0 &&
+            (!fg || fg->is_wm_app || fg->wants_graphics ||
+             !__atomic_load_n(&s_batch_user_selected_ws, __ATOMIC_ACQUIRE))) {
+            for (int i = 0; i < count; i++) {
+                if (procs[i] && !procs[i]->is_running && procs[i]->async_task_count == 0) {
+                    procs[i]->completed_and_acknowledged = true;
+                }
             }
         }
 
@@ -5959,7 +6074,7 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
             if (!any_on_cpu && !any_sleeping) {
                 process_ipc_cancel_batch_waiters();
             }
-            if (!audio_has_pending_work()) {
+            if (my_cpu == 0u && !audio_has_pending_work()) {
                 __asm__ volatile("sti; hlt");
             } else {
                 __asm__ volatile("sti");
@@ -6057,9 +6172,11 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         batch_shared_console_view = old_batch_shared_console_view;
         batch_wm_was_active = old_batch_wm_was_active;
         batch_foreground_proc = old_batch_foreground_proc;
+        batch_displayed_fg = NULL;
         batch_procs = old_batch_procs;
         batch_proc_count = old_batch_proc_count;
         batch_current_idx = old_batch_current_idx;
+        process_sync_shared_context_ex(true);
         __atomic_store_n(&s_batch_owner_cpu, old_batch_owner_cpu, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&s_sched_lock, sflags);
     }
@@ -6634,6 +6751,30 @@ void process_list_print(void) {
     printf("  Total processes: %u\n", (uint32_t)idx);
 }
 
+void process_mark_dead_nonblocking(process_t *proc) {
+    if (!proc) return;
+    proc->async_task_count = 0;
+    __atomic_store_n(&proc->is_running, 0, __ATOMIC_RELEASE);
+    proc->completed_and_acknowledged = true;
+    process_abort_threads_nonblocking(proc);
+    if (proc->pid != 0u) {
+        ipc_process_terminated(proc->pid);
+    }
+    async_stop_tasks_by_owner(proc);
+}
+
+void process_terminate_from_wm(process_t *proc) {
+    if (!proc) return;
+    proc->async_task_count = 0;
+    __atomic_store_n(&proc->is_running, 0, __ATOMIC_RELEASE);
+    proc->completed_and_acknowledged = true;
+    process_thread_main_exit(proc);
+    if (proc->pid != 0u) {
+        ipc_process_terminated(proc->pid);
+    }
+    async_stop_tasks_by_owner(proc);
+}
+
 int process_kill_by_pid(uint32_t pid) {
     ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
     process_t *curr = process_list;
@@ -6700,6 +6841,10 @@ process_t *process_find_by_pid(uint32_t pid) {
 /* True while process stays in process_list (including keep-alive). */
 bool process_is_alive(uint32_t pid) {
     return process_find_by_pid(pid) != NULL;
+}
+
+bool process_is_running(const process_t *proc) {
+    return proc != NULL && __atomic_load_n(&proc->is_running, __ATOMIC_ACQUIRE) != 0;
 }
 
 static bool process_is_in_live_batch_locked(const process_t *proc) {

@@ -2,6 +2,7 @@
 #include <kernel/ipc.h>
 #include <kernel/smp.h>
 #include <arch/context.h>
+#include <arch/cpu_regs.h>
 #include <system/timer.h>
 #include <syscall.h>
 #include <memory/kmalloc.h>
@@ -546,18 +547,65 @@ static void __attribute__((noreturn)) thread_bootstrap(void) {
     for (;;) process_yield_kernel();
 }
 
-void process_thread_main_exit(process_t *proc) {
-    if (!proc) return;
+static bool thread_finish_proc_threads(process_t *proc, uint32_t self_id, uint32_t self_cpu) {
+    if (!proc) return false;
     ipo_reg_t flags = spin_lock_irqsave(&s_thread_lock);
     bool woke_sync = false;
+    bool has_other_on_cpu = false;
     for (process_thread_t *thread = proc->threads; thread; thread = thread->next) {
         if (thread_finish_locked(thread, thread->result)) {
             woke_sync = true;
+        }
+        uint32_t oc = __atomic_load_n(&thread->on_cpu, __ATOMIC_ACQUIRE);
+        if (thread->id != self_id && oc != 0xFFFFFFFFu && oc != self_cpu) {
+            has_other_on_cpu = true;
         }
     }
     spin_unlock_irqrestore(&s_thread_lock, flags);
     if (woke_sync) {
         process_signal_ap_work_available();
+    }
+    return has_other_on_cpu;
+}
+
+void process_abort_threads_nonblocking(process_t *proc) {
+    if (!proc) return;
+    uint32_t self_id = process_kernel_thread_self();
+    uint32_t self_cpu = smp_get_current_cpu_id();
+    if (thread_finish_proc_threads(proc, self_id, self_cpu) && arch_irq_is_enabled()) {
+        smp_send_ap_preempt_ipi();
+    }
+}
+
+void process_thread_main_exit(process_t *proc) {
+    if (!proc) return;
+    uint32_t self_id = process_kernel_thread_self();
+    uint32_t self_cpu = smp_get_current_cpu_id();
+    bool has_other_on_cpu = thread_finish_proc_threads(proc, self_id, self_cpu);
+    if (has_other_on_cpu && arch_irq_is_enabled()) {
+        uint32_t start_ms = timer_millis();
+        uint32_t last_ipi_ms = start_ms - 1u;
+        for (;;) {
+            uint32_t now_ms = timer_millis();
+            if (now_ms != last_ipi_ms) {
+                smp_send_ap_preempt_ipi();
+                last_ipi_ms = now_ms;
+            }
+            bool busy = false;
+            ipo_reg_t wflags = spin_lock_irqsave(&s_thread_lock);
+            for (process_thread_t *th = proc->threads; th; th = th->next) {
+                uint32_t oc = __atomic_load_n(&th->on_cpu, __ATOMIC_ACQUIRE);
+                if (th->id != self_id && oc != 0xFFFFFFFFu && oc != self_cpu) {
+                    busy = true;
+                    break;
+                }
+            }
+            spin_unlock_irqrestore(&s_thread_lock, wflags);
+            if (!busy || (uint32_t)(now_ms - start_ms) >= 2000u) {
+                break;
+            }
+            __asm__ volatile("pause" ::: "memory");
+        }
     }
 }
 

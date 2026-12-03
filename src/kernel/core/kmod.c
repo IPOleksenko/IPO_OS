@@ -105,22 +105,22 @@ int kmod_register_format(const char *name, const uint8_t *magic,
     e->offset = offset;
     e->loader = loader;
 
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     e->next = s_kmod_formats;
     s_kmod_formats = e;
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return 0;
 }
 
 int kmod_unregister_format(const char *name) {
     if (!name || !*name) return -1;
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     kmod_format_entry_t **curr = &s_kmod_formats;
     while (*curr) {
         kmod_format_entry_t *e = *curr;
         if (strcmp(e->name, name) == 0) {
             *curr = e->next;
-            spin_unlock(&s_kmod_lock);
+            spin_unlock_nopreempt(&s_kmod_lock);
             kfree(e->name);
             kfree(e->magic);
             kfree(e);
@@ -128,7 +128,7 @@ int kmod_unregister_format(const char *name) {
         }
         curr = &e->next;
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return -2;
 }
 
@@ -163,16 +163,16 @@ static char *kmod_basename_alloc(const char *path) {
 }
 
 static kmod_format_loader_fn_t kmod_find_format_loader(const uint8_t *buf, size_t size) {
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     for (kmod_format_entry_t *f = s_kmod_formats; f != NULL; f = f->next) {
         if (size >= (size_t)f->offset + f->magic_len &&
             memcmp(buf + f->offset, f->magic, f->magic_len) == 0) {
             kmod_format_loader_fn_t fn = f->loader;
-            spin_unlock(&s_kmod_lock);
+            spin_unlock_nopreempt(&s_kmod_lock);
             return fn;
         }
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return NULL;
 }
 
@@ -186,7 +186,7 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
     if (fmt_loader) {
         uint32_t cpu_id = smp_get_current_cpu_id();
         bool cycle = false;
-        spin_lock(&s_kmod_lock);
+        spin_lock_nopreempt(&s_kmod_lock);
         for (kmod_fmt_frame_t *f = s_kmod_fmt_frames; f != NULL; f = f->prev) {
             if (f->cpu_id == cpu_id && f->loader == fmt_loader &&
                 f->buf == buf && f->size == size) {
@@ -204,20 +204,20 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
         if (!cycle) {
             s_kmod_fmt_frames = &frame;
         }
-        spin_unlock(&s_kmod_lock);
+        spin_unlock_nopreempt(&s_kmod_lock);
         if (cycle) {
             serial_printf("[kmod] Recursive format loader cycle aborted.\n");
             return -5;
         }
         int fmt_rc = fmt_loader(default_name, buf, size, out_mod);
-        spin_lock(&s_kmod_lock);
+        spin_lock_nopreempt(&s_kmod_lock);
         for (kmod_fmt_frame_t **pp = &s_kmod_fmt_frames; *pp != NULL; pp = &(*pp)->prev) {
             if (*pp == &frame) {
                 *pp = frame.prev;
                 break;
             }
         }
-        spin_unlock(&s_kmod_lock);
+        spin_unlock_nopreempt(&s_kmod_lock);
         return fmt_rc;
     }
 
@@ -307,10 +307,10 @@ int kmod_load_buffer_named(const char *default_name, const void *buf,
         driver_register(&drv);
     }
 
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     mod->next = s_kmod_head;
     s_kmod_head = mod;
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
 
     serial_printf("[kmod] Loaded bare-metal module '%s' (by %s, id=%u, %u bytes @ %p)\n",
                   mod->name, mod->author, mod->id, (uint32_t)mod->image_size, mod->image_base);
@@ -380,14 +380,14 @@ int kmod_load_file(const char *path, kmod_t **out_mod) {
 int kmod_unload(uint32_t id) {
     if (id == 0) return -1;
 
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     kmod_t *curr = s_kmod_head;
     kmod_t *prev = NULL;
 
     while (curr) {
         if (curr->id == id) {
             if (curr->ref_count > 0) {
-                spin_unlock(&s_kmod_lock);
+                spin_unlock_nopreempt(&s_kmod_lock);
                 serial_printf("[kmod] Cannot unload '%s': active references (%u)\n", curr->name, curr->ref_count);
                 return -2;
             }
@@ -397,7 +397,7 @@ int kmod_unload(uint32_t id) {
             } else {
                 s_kmod_head = curr->next;
             }
-            spin_unlock(&s_kmod_lock);
+            spin_unlock_nopreempt(&s_kmod_lock);
 
             /* Run module cleanup before unregistering its driver */
             if (curr->cleanup != NULL) {
@@ -419,7 +419,7 @@ int kmod_unload(uint32_t id) {
         curr = curr->next;
     }
 
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return -3;
 }
 
@@ -432,43 +432,43 @@ int kmod_unload_by_name(const char *name) {
 
 kmod_t *kmod_find_by_id(uint32_t id) {
     if (id == 0) return NULL;
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     kmod_t *curr = s_kmod_head;
     while (curr) {
         if (curr->id == id) {
-            spin_unlock(&s_kmod_lock);
+            spin_unlock_nopreempt(&s_kmod_lock);
             return curr;
         }
         curr = curr->next;
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return NULL;
 }
 
 kmod_t *kmod_find_by_name(const char *name) {
     if (!name || !*name) return NULL;
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     kmod_t *curr = s_kmod_head;
     while (curr) {
         if (strcmp(curr->name, name) == 0) {
-            spin_unlock(&s_kmod_lock);
+            spin_unlock_nopreempt(&s_kmod_lock);
             return curr;
         }
         curr = curr->next;
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return NULL;
 }
 
 uint32_t kmod_count(void) {
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     uint32_t cnt = 0;
     kmod_t *curr = s_kmod_head;
     while (curr) {
         cnt++;
         curr = curr->next;
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
     return cnt;
 }
 
@@ -478,11 +478,11 @@ void kmod_print_list(void) {
     printf("=== Loaded Dynamic Kernel Modules (KMOD) ===\n");
     printf("  Loaded Modules: %u\n", kmod_count());
 
-    spin_lock(&s_kmod_lock);
+    spin_lock_nopreempt(&s_kmod_lock);
     kmod_t *curr = s_kmod_head;
     if (!curr) {
         printf("  No modules loaded.\n");
-        spin_unlock(&s_kmod_lock);
+        spin_unlock_nopreempt(&s_kmod_lock);
         return;
     }
 
@@ -499,5 +499,5 @@ void kmod_print_list(void) {
                (curr->flags & KMOD_FLAG_ACTIVE) ? "ACTIVE" : "LOADED");
         curr = curr->next;
     }
-    spin_unlock(&s_kmod_lock);
+    spin_unlock_nopreempt(&s_kmod_lock);
 }

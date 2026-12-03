@@ -411,6 +411,7 @@ static inline void wm_lock(void) {
         if (__atomic_compare_exchange_n(&s_wm_owner_cpu, &expected, cpu,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&s_wm_lock, 1, __ATOMIC_RELEASE);
+            smp_preempt_disable();
             irq_restore(flags);
             return;
         }
@@ -427,6 +428,7 @@ static inline void wm_unlock(void) {
         if (depth <= 0) {
             __atomic_store_n(&s_wm_lock, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&s_wm_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            smp_preempt_enable();
         }
     }
     irq_restore(flags);
@@ -445,8 +447,12 @@ void wm_force_unlock_self(void) {
     ipo_reg_t flags = irq_save();
     uint32_t cpu = smp_get_current_cpu_id();
     if (__atomic_load_n(&s_wm_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        bool was_locked = (__atomic_load_n(&s_wm_lock, __ATOMIC_ACQUIRE) > 0);
         __atomic_store_n(&s_wm_lock, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&s_wm_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        if (was_locked) {
+            smp_preempt_enable();
+        }
     }
     irq_restore(flags);
 }
@@ -463,6 +469,7 @@ static inline bool wm_trylock(void) {
     if (__atomic_compare_exchange_n(&s_wm_owner_cpu, &expected, cpu,
                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&s_wm_lock, 1, __ATOMIC_RELEASE);
+        smp_preempt_disable();
         irq_restore(flags);
         return true;
     }
@@ -997,9 +1004,12 @@ static void wm_force_close_window(wm_window_t *win) {
     if (owner_pid != 0u && !wm_has_windows_for_pid(owner_pid)) {
         process_t *owner = process_find_by_pid(owner_pid);
         if (owner) {
-            owner->is_running = 0;
-            owner->completed_and_acknowledged = true;
+            process_mark_dead_nonblocking(owner);
         }
+    }
+    if (wm_sess_active && wm_count == 0 && process_is_batch_active() &&
+        !process_get_batch_wm_was_active() && !process_batch_has_live_work()) {
+        wm_session_stop();
     }
 }
 
@@ -2510,11 +2520,18 @@ static void wm_handle_close_button_click(void) {
         }
         wm_unlock();
         process_t *fg = process_get_displayed_foreground();
-        if (fg && (fg->is_wm_app || fg->wants_graphics)) {
+        bool kill_fg = (fg != NULL) &&
+            (fg->is_wm_app || fg->wants_graphics ||
+             (process_is_batch_active() && !process_get_separate_windows() &&
+              !process_get_batch_wm_was_active()));
+        if (kill_fg) {
             fg->is_running = 0;
             fg->completed_and_acknowledged = true;
         }
         wm_session_stop();
+        if (kill_fg) {
+            process_terminate_from_wm(fg);
+        }
     } else {
         process_t *fg = process_get_displayed_foreground();
         if (!fg) fg = process_get_foreground();
@@ -2526,6 +2543,9 @@ static void wm_handle_close_button_click(void) {
             vga_set_mode_text_hardware();
             dynamic_keymap_reapply_fonts();
             mouse_set_bounds_from_display();
+        }
+        if (fg) {
+            process_terminate_from_wm(fg);
         }
     }
 }
@@ -4800,9 +4820,18 @@ static bool wm_close_button_check_locked(bool from_ap) {
     return false;
 }
 
+static inline uint32_t wm_owner_cpu_id(void) {
+    return process_is_batch_active() ? process_get_batch_owner_cpu() : 0u;
+}
+
+static inline bool wm_is_owner_context(void) {
+    return (smp_get_current_cpu_id() == wm_owner_cpu_id()) &&
+           !process_in_process_context();
+}
+
 bool wm_close_button_service_loop(void) {
     /* Separate loop polling hardware/mouse queue strictly for taskbar Close [X] exit */
-    if (smp_get_current_cpu_id() == 0u && wm_consume_async_close_request()) {
+    if (wm_is_owner_context() && wm_consume_async_close_request()) {
         wm_handle_close_button_click();
         return true;
     }
@@ -4812,7 +4841,7 @@ bool wm_close_button_service_loop(void) {
         }
         keyboard_capture_ps2_hw();
         mouse_poll();
-        bool from_ap = (smp_get_current_cpu_id() != 0u);
+        bool from_ap = !wm_is_owner_context();
         bool closed = wm_close_button_check_locked(from_ap);
         wm_unlock();
         if (closed) {
@@ -4883,10 +4912,10 @@ void wm_independent_service_tick_from_ap(void) {
 }
 
 void wm_compositor_tick(void) {
-    if (smp_get_current_cpu_id() == 0u) {
+    if (smp_get_current_cpu_id() == wm_owner_cpu_id()) {
         terminal_poll_serial_commands();
     }
-    if (smp_get_current_cpu_id() == 0u &&
+    if (wm_is_owner_context() &&
         __atomic_exchange_n(&s_wm_async_close_requested, false, __ATOMIC_SEQ_CST)) {
         wm_lock();
         bool should_close = (wm_sess_active && process_wm_has_focus());
@@ -4912,7 +4941,7 @@ void wm_compositor_tick(void) {
     if (!wm_pump_keyboard_events() || process_has_pending_ws_switch()) {
         wm_unlock();
         if (process_has_pending_ws_switch()) {
-            if (smp_get_current_cpu_id() == 0u && !process_in_process_context()) {
+            if (wm_is_owner_context() && !process_in_ws_switch()) {
                 process_service_pending_ws_switch();
             } else if (process_in_process_context()) {
                 process_yield_kernel();
@@ -4946,7 +4975,7 @@ void wm_compositor_tick(void) {
     }
 
     {
-        bool from_ap = (smp_get_current_cpu_id() != 0u);
+        bool from_ap = !wm_is_owner_context();
         if (wm_close_button_check_locked(from_ap)) {
             wm_unlock();
             if (!from_ap) {
@@ -5046,7 +5075,7 @@ void wm_compositor_tick(void) {
         if (ms.y >= tb.y && !top_fullscreen) {
             bool in_tb_btn_y = (ms.y >= tb_box_y && ms.y < tb_box_y + tb_box_h);
             if (in_tb_btn_y && ms.x >= tb.close_x && ms.x < tb.close_x + tb.close_w) {
-                bool from_ap = (smp_get_current_cpu_id() != 0u);
+                bool from_ap = !wm_is_owner_context();
                 if (from_ap) {
                     __atomic_store_n(&s_wm_async_close_requested, true, __ATOMIC_SEQ_CST);
                     wm_unlock();

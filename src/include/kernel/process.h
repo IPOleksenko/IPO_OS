@@ -264,6 +264,7 @@ void process_list_print(void);
 int process_kill_by_pid(uint32_t pid);
 int process_kill_all(void);
 bool process_is_alive(uint32_t pid); /* true while PID is in the process list */
+bool process_is_running(const process_t *proc); /* true while proc->is_running != 0 */
 ipo_uarg_t process_signal_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                           ipo_uarg_t *argv);
 void process_signal_deliver_pending(void);
@@ -279,6 +280,9 @@ void process_thread_cleanup(process_t *proc);
 bool process_update_memory_mappings(process_t *proc, ipo_vaddr_t address,
                                     ipo_size_t length, bool allocated);
 void process_thread_main_exit(process_t *proc);
+void process_abort_threads_nonblocking(process_t *proc);
+void process_mark_dead_nonblocking(process_t *proc);
+void process_terminate_from_wm(process_t *proc);
 void process_thread_wake_sleepers(void);
 bool process_thread_wake_sleepers_for_proc(process_t *proc, uint64_t now_ns);
 bool process_thread_has_sleeper(process_t *proc);
@@ -309,6 +313,7 @@ int process_run_batch_ex(process_t **procs, int count, bool separate_windows);
 int process_run_batch_windows(process_t **procs, int count, const int *window_ids);
 int process_get_batch_exit_code(int idx);
 bool process_is_batch_active(void);
+uint32_t process_get_batch_owner_cpu(void);
 bool process_get_separate_windows(void);
 void process_init_text_screen(process_t *proc);
 bool process_is_foreground(void);
@@ -322,11 +327,13 @@ void process_switch_foreground_to_workspace(int target_wid);
 void process_request_ws_switch(int step);
 bool process_has_pending_ws_switch(void);
 void process_service_pending_ws_switch(void);
+bool process_in_ws_switch(void);
 bool process_is_interrupted_for(const process_t *p);
 int process_workspace_get_proc_count(int wid);
 bool process_heap_ensure_capacity(process_t *proc, uint32_t min_chunks);
 bool process_in_process_context(void);
 bool process_batch_has_terminal_procs(void);
+bool process_batch_has_live_work(void);
 bool process_wm_has_focus(void);
 bool process_get_batch_wm_was_active(void);
 bool process_close_current_workspace(void);

@@ -373,9 +373,9 @@ static int storage_pool_save_metadata_unlocked(void) {
 }
 
 int storage_pool_save_metadata(void) {
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     int res = storage_pool_save_metadata_unlocked();
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return res;
 }
 
@@ -723,14 +723,14 @@ static int storage_pool_recover_unlocked(void) {
 
 int storage_pool_recover(void) {
     if (!s_storage_pool.initialized) storage_pool_init();
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     int res = storage_pool_recover_unlocked();
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return res;
 }
 
 int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
 
     /* Validate target device before tearing down current pool state */
     block_device_t *target_bdev = NULL;
@@ -738,13 +738,13 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
         target_bdev = block_dev_get(bdev_name);
         if (!target_bdev || target_bdev->total_sectors == 0) {
             serial_printf("[storage_pool] Cannot create storage pool: specified device '%s' not found or empty.\n", bdev_name);
-            spin_unlock(&s_pool_lock);
+            spin_unlock_nopreempt(&s_pool_lock);
             return -2;
         }
     }
     uint8_t *sec_buf = (uint8_t *)kmalloc(512);
     if (!sec_buf) {
-        spin_unlock(&s_pool_lock);
+        spin_unlock_nopreempt(&s_pool_lock);
         return -1;
     }
     if (!target_bdev) {
@@ -783,7 +783,7 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
     if (!target_bdev || target_bdev->total_sectors == 0) {
         serial_printf("[storage_pool] Cannot create storage pool: no suitable block device found.\n");
         kfree(sec_buf);
-        spin_unlock(&s_pool_lock);
+        spin_unlock_nopreempt(&s_pool_lock);
         return -2;
     }
 
@@ -794,7 +794,7 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
     s_storage_pool.members = (pool_member_t *)kmalloc(s_storage_pool.member_capacity * sizeof(pool_member_t));
     if (!s_storage_pool.members) {
         kfree(sec_buf);
-        spin_unlock(&s_pool_lock);
+        spin_unlock_nopreempt(&s_pool_lock);
         return -1;
     }
     memset(s_storage_pool.members, 0, s_storage_pool.member_capacity * sizeof(pool_member_t));
@@ -843,7 +843,7 @@ int storage_pool_create_ex(const char *pool_uuid, const char *bdev_name) {
 
     storage_pool_save_metadata_unlocked();
 
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
 
     serial_printf("[storage_pool] Created persistent pool '%.16s' on '%s': %u members, %llu sectors (%llu MiB)\n",
                   s_storage_pool.pool_uuid ? (const char *)s_storage_pool.pool_uuid : "Unknown",
@@ -863,7 +863,7 @@ int storage_pool_init(void) {
     if (s_storage_pool.initialized) return 0;
 
     spinlock_init(&s_pool_lock);
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
 
     int load_res = storage_pool_load_metadata_unlocked();
 
@@ -871,7 +871,7 @@ int storage_pool_init(void) {
         s_storage_pool.initialized = true;
         storage_pool_recover_unlocked();
 
-        spin_unlock(&s_pool_lock);
+        spin_unlock_nopreempt(&s_pool_lock);
 
         printf("[storage_pool] Restored from persistent disk metadata: state=%s, %u member(s), %llu sectors (%llu MiB)\n",
                       storage_pool_get_state_str(),
@@ -881,7 +881,7 @@ int storage_pool_init(void) {
         return 0;
     }
 
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
 
     /* No superblock found on any device: initialize a fresh pool */
     printf("[storage_pool] No persistent superblock found on disk. Initializing default pool...\n");
@@ -950,7 +950,7 @@ int storage_pool_add_device(block_device_t *bdev) {
     if (!bdev || bdev->total_sectors == 0) return -1;
     if (!s_storage_pool.initialized) storage_pool_init();
 
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
 
     /* Re-attach offline member if already registered */
     for (uint32_t i = 0; i < s_storage_pool.member_count; i++) {
@@ -968,12 +968,12 @@ int storage_pool_add_device(block_device_t *bdev) {
                 }
                 if (all_online) s_storage_pool.state = STORAGE_POOL_STATE_ONLINE;
                 storage_pool_save_metadata_unlocked();
-                spin_unlock(&s_pool_lock);
+                spin_unlock_nopreempt(&s_pool_lock);
                 serial_printf("[storage_pool] Re-attached member '%s', state now %s\n",
                               bdev->name, storage_pool_get_state_str());
                 return 0;
             }
-            spin_unlock(&s_pool_lock);
+            spin_unlock_nopreempt(&s_pool_lock);
             return 0;
         }
     }
@@ -982,7 +982,7 @@ int storage_pool_add_device(block_device_t *bdev) {
         uint32_t new_cap = s_storage_pool.member_capacity ? s_storage_pool.member_capacity * 2 : 4;
         pool_member_t *nm = (pool_member_t *)krealloc(s_storage_pool.members, new_cap * sizeof(pool_member_t));
         if (!nm) {
-            spin_unlock(&s_pool_lock);
+            spin_unlock_nopreempt(&s_pool_lock);
             return -2;
         }
         s_storage_pool.members = nm;
@@ -1009,7 +1009,7 @@ int storage_pool_add_device(block_device_t *bdev) {
 
     storage_pool_save_metadata_unlocked();
 
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
 
     serial_printf("[storage_pool] Attached member '%s' (+%llu sectors, total %llu)\n",
                   bdev->name, bdev->total_sectors, s_storage_pool.total_capacity_sectors);
@@ -1089,9 +1089,9 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *
 
 bool storage_pool_read(uint64_t pool_lba, uint64_t count, void *buf) {
     if (!s_storage_pool.initialized) storage_pool_init();
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     bool ok = storage_pool_read_unlocked(pool_lba, count, buf);
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return ok;
 }
 
@@ -1199,37 +1199,37 @@ static bool storage_pool_write_unlocked(uint64_t pool_lba, uint64_t count, const
 
 bool storage_pool_write(uint64_t pool_lba, uint64_t count, const void *buf) {
     if (!s_storage_pool.initialized) storage_pool_init();
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     bool ok = storage_pool_write_unlocked(pool_lba, count, buf);
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return ok;
 }
 
 bool storage_pool_write_raw(uint64_t pool_lba, uint64_t count, const void *buf) {
     if (count == 0ULL || buf == NULL) return false;
     if (!s_storage_pool.initialized) storage_pool_init();
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     if (count > s_storage_pool.total_capacity_sectors ||
         pool_lba > s_storage_pool.total_capacity_sectors - count ||
         !storage_pool_verify_span_unlocked(pool_lba, count, "RawWrite")) {
-        spin_unlock(&s_pool_lock);
+        spin_unlock_nopreempt(&s_pool_lock);
         return false;
     }
     bool ok = storage_pool_write_members_unlocked(pool_lba, count, buf, false);
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return ok;
 }
 
 bool storage_pool_flush(void) {
     if (!s_storage_pool.initialized) return true;
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     for (uint32_t m = 0; m < s_storage_pool.member_count; m++) {
         if (s_storage_pool.members[m].online && s_storage_pool.members[m].bdev) {
             block_dev_flush(s_storage_pool.members[m].bdev);
         }
     }
     in_memory_journal_record(TX_OP_FLUSH, 0, 0, TX_STATE_COMMITTED, 0);
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     return true;
 }
 
@@ -1239,7 +1239,7 @@ int storage_pool_check(void) {
     uint8_t *sec_buf = (uint8_t *)kmalloc(512);
     if (!sec_buf) return -1;
 
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
 
     printf("=== Storage Pool Integrity Check ===\n");
     printf("  Pool UUID:       %.16s\n",
@@ -1366,7 +1366,7 @@ int storage_pool_check(void) {
         printf("  Result: Storage Pool has %d issue(s). Action required.\n", errors);
     }
 
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
     kfree(sec_buf);
     return errors;
 }
@@ -1374,7 +1374,7 @@ int storage_pool_check(void) {
 void storage_pool_print_status(void) {
     if (!s_storage_pool.initialized) storage_pool_init();
 
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     uint64_t cap = s_storage_pool.total_capacity_sectors;
     uint32_t cap_mb = (uint32_t)((cap * 512ull) / (1024ull * 1024ull));
 
@@ -1412,13 +1412,13 @@ void storage_pool_print_status(void) {
     printf("    Active Transactions: %u\n", s_storage_pool.journal.active_tx_count);
     printf("    Journal Capacity:    %u on-disk slots (%u in-memory entries)\n",
            (uint32_t)STORAGE_DISK_WAL_SLOTS, (uint32_t)s_storage_pool.journal.entries_cap);
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
 }
 
 void storage_pool_print_usage(void) {
     if (!s_storage_pool.initialized) storage_pool_init();
 
-    spin_lock(&s_pool_lock);
+    spin_lock_nopreempt(&s_pool_lock);
     uint64_t cap_sectors = s_storage_pool.total_capacity_sectors;
     uint32_t cap_mb = (uint32_t)((cap_sectors * 512ull) / (1024ull * 1024ull));
 
@@ -1459,7 +1459,7 @@ void storage_pool_print_usage(void) {
                mem->start_pool_lba + mem->capacity_sectors - 1, m_pct,
                mem->online ? "ONLINE" : "OFFLINE");
     }
-    spin_unlock(&s_pool_lock);
+    spin_unlock_nopreempt(&s_pool_lock);
 }
 
 void storage_pool_disk_member_init(storage_pool_disk_member_t *m) {

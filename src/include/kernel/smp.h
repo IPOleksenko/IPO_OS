@@ -138,6 +138,16 @@ void smp_preempt_disable(void);
 void smp_preempt_enable(void);
 bool smp_is_preempt_disabled(void);
 
+static inline void spin_lock_nopreempt(spinlock_t *sl) {
+    smp_preempt_disable();
+    spin_lock(sl);
+}
+
+static inline void spin_unlock_nopreempt(spinlock_t *sl) {
+    spin_unlock(sl);
+    smp_preempt_enable();
+}
+
 int  smp_submit_task(uint32_t target_cpu, smp_work_fn_t fn, ipo_uarg_t arg,
                      uint32_t flags, uint32_t *out_task_id);
 int  smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_res);
