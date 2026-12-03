@@ -1,5 +1,6 @@
 #include <driver/storage/block_dev.h>
 #include <kernel/smp.h>
+#include <memory/address_space.h>
 #include <memory/kmalloc.h>
 #include <string.h>
 #include <stdio.h>
@@ -222,9 +223,9 @@ uint32_t block_dev_count(void) {
     return count;
 }
 
-bool block_dev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *buf) {
+bool block_dev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf) {
     if (!bdev) { serial_printf("bdev_read: bdev NULL\n"); return false; }
-    if (count == 0) { serial_printf("bdev_read: count 0\n"); return false; }
+    if (count == 0ULL) { serial_printf("bdev_read: count 0\n"); return false; }
     if (!buf) { serial_printf("bdev_read: buf NULL\n"); return false; }
     if (!bdev->ops || !bdev->ops->read_sectors) {
         serial_printf("bdev_read: ops/read_sectors NULL\n");
@@ -232,8 +233,8 @@ bool block_dev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *bu
     }
 
     if (bdev->total_sectors > 0 &&
-        ((uint64_t)count > bdev->total_sectors || lba > bdev->total_sectors - (uint64_t)count)) {
-        serial_printf("[block_dev] Read out of bounds: lba=%llu count=%u total=%llu\n",
+        (count > bdev->total_sectors || lba > bdev->total_sectors - count)) {
+        serial_printf("[block_dev] Read out of bounds: lba=%llu count=%llu total=%llu\n",
                       lba, count, bdev->total_sectors);
         return false;
     }
@@ -241,8 +242,8 @@ bool block_dev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *bu
     return bdev->ops->read_sectors(bdev, lba, count, buf);
 }
 
-bool block_dev_write(block_device_t *bdev, uint64_t lba, uint16_t count, const void *buf) {
-    if (!bdev || count == 0 || !buf) return false;
+bool block_dev_write(block_device_t *bdev, uint64_t lba, uint64_t count, const void *buf) {
+    if (!bdev || count == 0ULL || !buf) return false;
     if (bdev->flags & BLOCK_DEV_READONLY) {
         serial_printf("[block_dev] Write rejected: device '%s' is read-only\n", bdev->name);
         return false;
@@ -250,13 +251,42 @@ bool block_dev_write(block_device_t *bdev, uint64_t lba, uint16_t count, const v
     if (!bdev->ops || !bdev->ops->write_sectors) return false;
 
     if (bdev->total_sectors > 0 &&
-        ((uint64_t)count > bdev->total_sectors || lba > bdev->total_sectors - (uint64_t)count)) {
-        serial_printf("[block_dev] Write out of bounds: lba=%llu count=%u total=%llu\n",
+        (count > bdev->total_sectors || lba > bdev->total_sectors - count)) {
+        serial_printf("[block_dev] Write out of bounds: lba=%llu count=%llu total=%llu\n",
                       lba, count, bdev->total_sectors);
         return false;
     }
 
     return bdev->ops->write_sectors(bdev, lba, count, buf);
+}
+
+bool block_dev_next_phys_run(const void *buf, size_t offset, size_t total_bytes,
+                             bool require_writable, uint64_t *out_paddr, size_t *out_len) {
+    if (!buf || !out_paddr || !out_len || offset >= total_bytes) return false;
+    ipo_vaddr_t vaddr = (ipo_vaddr_t)(uintptr_t)buf + (ipo_vaddr_t)offset;
+    ipo_paddr_t p0 = address_space_virt_to_phys(vaddr, require_writable);
+    if (p0 == 0u) return false;
+
+    size_t page_off = (size_t)(vaddr & 0xFFFu);
+    size_t run = 4096u - page_off;
+    if (run > total_bytes - offset) run = total_bytes - offset;
+
+    while (offset + run < total_bytes) {
+        ipo_vaddr_t next_va = vaddr + (ipo_vaddr_t)run;
+        ipo_paddr_t next_pa = address_space_virt_to_phys(next_va, require_writable);
+        if (next_pa != p0 + (ipo_paddr_t)run) {
+            break;
+        }
+        size_t step = 4096u;
+        if (step > total_bytes - (offset + run)) {
+            step = total_bytes - (offset + run);
+        }
+        run += step;
+    }
+
+    *out_paddr = (uint64_t)p0;
+    *out_len = run;
+    return true;
 }
 
 bool block_dev_flush(block_device_t *bdev) {

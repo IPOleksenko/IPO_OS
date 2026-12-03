@@ -3009,12 +3009,7 @@ static ipo_uarg_t syscall_builtin_vga_set_mode(ipo_uarg_t num, ipo_uarg_t argc, 
     process_t *cur = process_get_current();
     if (argv[0] == 1) {
         if (cur) cur->wants_graphics = true;
-        if (cur && process_is_batch_active() && process_get_separate_windows()) {
-            process_t *fg = process_get_foreground();
-            if (!fg || (!fg->is_wm_app && !fg->wants_graphics)) {
-                process_set_foreground(cur);
-            }
-        }
+        process_maybe_auto_focus_gfx(cur);
         if (syscall_cur_owns_foreground_vga(cur) && !vga_is_graphics_mode()) {
             vga_set_mode_13h_hardware();
         }
@@ -5255,9 +5250,13 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
     }
     if (curr && !curr->is_wm_app && !curr->wants_graphics &&
         !(curr->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C) &&
-        (keyboard_consume_ctrl_c_preempt() || system_is_interrupted()) &&
         process_in_process_context()) {
-        process_yield_kernel();
+        process_t *fg_sc = process_get_foreground();
+        bool same_ws = !process_is_batch_active() || !process_get_separate_windows() ||
+                       (fg_sc && curr->window_id == fg_sc->window_id);
+        if (same_ws && (keyboard_consume_ctrl_c_preempt() || system_is_interrupted())) {
+            process_yield_kernel();
+        }
     }
     process_thread_t *cur_th = process_get_current_thread();
     if (curr && cur_th) {

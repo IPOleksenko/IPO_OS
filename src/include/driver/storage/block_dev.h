@@ -14,8 +14,8 @@
 struct block_device;
 
 typedef struct block_device_ops {
-    bool (*read_sectors)(struct block_device *bdev, uint64_t lba, uint16_t count, void *buf);
-    bool (*write_sectors)(struct block_device *bdev, uint64_t lba, uint16_t count, const void *buf);
+    bool (*read_sectors)(struct block_device *bdev, uint64_t lba, uint64_t count, void *buf);
+    bool (*write_sectors)(struct block_device *bdev, uint64_t lba, uint64_t count, const void *buf);
     bool (*flush)(struct block_device *bdev);
     int  (*ioctl)(struct block_device *bdev, uint32_t cmd, void *arg);
 } block_device_ops_t;
@@ -40,9 +40,11 @@ block_device_t *block_dev_get_by_id(uint32_t id);
 block_device_t *block_dev_get_list(void);
 uint32_t block_dev_count(void);
 
-bool block_dev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *buf);
-bool block_dev_write(block_device_t *bdev, uint64_t lba, uint16_t count, const void *buf);
+bool block_dev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf);
+bool block_dev_write(block_device_t *bdev, uint64_t lba, uint64_t count, const void *buf);
 bool block_dev_flush(block_device_t *bdev);
+bool block_dev_next_phys_run(const void *buf, size_t offset, size_t total_bytes,
+                             bool require_writable, uint64_t *out_paddr, size_t *out_len);
 
 #endif /* _BLOCK_DEV_H */
 

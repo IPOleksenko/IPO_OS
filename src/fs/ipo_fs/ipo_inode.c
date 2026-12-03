@@ -714,10 +714,9 @@ int inode_read_bytes(struct ipo_inode *inode, void *buffer, uint32_t size, uint6
 
         uint64_t full_blocks = (size - copied) / IPO_FS_BLOCK_SIZE;
         uint64_t batch_blocks = (max_contig < full_blocks) ? max_contig : full_blocks;
-        if (batch_blocks > 0xFFFFULL) batch_blocks = 0xFFFFULL;
 
         if (batch_blocks > 0) {
-            if (!block_read_multi((uint64_t)phys, (uint16_t)batch_blocks, (uint8_t *)buffer + copied)) {
+            if (!block_read_multi((uint64_t)phys, batch_blocks, (uint8_t *)buffer + copied)) {
                 break;
             }
             copied += (uint32_t)(batch_blocks * IPO_FS_BLOCK_SIZE);
@@ -761,11 +760,10 @@ int inode_write_bytes(uint64_t inode_no, struct ipo_inode *inode, const void *bu
         uint32_t rem = size - written;
 
         if (block_offset == 0 && rem >= IPO_FS_BLOCK_SIZE) {
-            uint32_t rem_full_blocks = rem / IPO_FS_BLOCK_SIZE;
-            uint32_t chunk = (rem_full_blocks > 256u) ? 256u : rem_full_blocks;
+            uint32_t chunk = rem / IPO_FS_BLOCK_SIZE;
             if (existing >= 0) {
                 if ((uint64_t)chunk > contig) chunk = (uint32_t)contig;
-                if (!block_write_multi((uint64_t)existing, (uint16_t)chunk, (const uint8_t *)buffer + written)) {
+                if (!block_write_multi((uint64_t)existing, (uint64_t)chunk, (const uint8_t *)buffer + written)) {
                     break;
                 }
                 written += chunk * IPO_FS_BLOCK_SIZE;
@@ -790,7 +788,7 @@ int inode_write_bytes(uint64_t inode_no, struct ipo_inode *inode, const void *bu
                 break;
             }
             inode_dirty = true;
-            if (!block_write_multi((uint64_t)phys, (uint16_t)try_cnt, (const uint8_t *)buffer + written)) {
+            if (!block_write_multi((uint64_t)phys, (uint64_t)try_cnt, (const uint8_t *)buffer + written)) {
                 break;
             }
             written += try_cnt * IPO_FS_BLOCK_SIZE;

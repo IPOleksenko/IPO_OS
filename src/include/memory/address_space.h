@@ -69,6 +69,7 @@ bool address_space_range_mapped(address_space_t *space,
                                 ipo_vaddr_t virtual_address, ipo_size_t length,
                                 bool mapped);
 ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtual_address);
+ipo_paddr_t address_space_virt_to_phys(ipo_vaddr_t virtual_address, bool require_writable);
 
 /* Growable kernel trampoline stacks */
 void  address_space_trampoline_init(void);

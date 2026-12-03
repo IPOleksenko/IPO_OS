@@ -126,12 +126,15 @@ static inline process_t *active_separate_fg(void) {
 }
 
 static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
-    if (needed_lines <= 0 || (size_t)needed_lines > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
+    if (needed_lines <= 0) {
         return false;
     }
     const size_t row_bytes = (size_t)VGA_WIDTH * sizeof(uint16_t);
+    size_t max_lines = SIZE_MAX / row_bytes;
     process_t *fg = active_separate_fg();
     if (fg) {
+        if (max_lines > (size_t)INT32_MAX) max_lines = (size_t)INT32_MAX;
+        if ((size_t)needed_lines > max_lines) return false;
         uint16_t **bufp = top ? &fg->scroll_top_buffer : &fg->scroll_bottom_buffer;
         int *capp = top ? &fg->scroll_top_capacity : &fg->scroll_bottom_capacity;
         if (*bufp && needed_lines <= *capp) return true;
@@ -142,14 +145,11 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
         }
         size_t new_cap = (*capp > 0) ? (size_t)*capp : 128u;
         while (new_cap < (size_t)needed_lines) {
-            if (new_cap >= (size_t)TERMINAL_SCROLL_HISTORY_SIZE / 2u) {
-                new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
+            if (new_cap > max_lines / 2u) {
+                new_cap = (size_t)needed_lines;
                 break;
             }
             new_cap *= 2u;
-        }
-        if (new_cap > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
-            new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
         }
         size_t bytes = 0u;
         if (!ipo_size_mul_ok(new_cap, row_bytes, &bytes)) return false;
@@ -162,20 +162,18 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
         return true;
     }
 
+    if ((size_t)needed_lines > max_lines) return false;
     uint16_t **bufp = top ? &terminal_top_buffer : &terminal_bottom_buffer;
     size_t *capp = top ? &terminal_top_cap : &terminal_bottom_cap;
     if (*bufp && (size_t)needed_lines <= *capp) return true;
 
     size_t new_cap = *capp ? *capp : 128u;
     while (new_cap < (size_t)needed_lines) {
-        if (new_cap >= (size_t)TERMINAL_SCROLL_HISTORY_SIZE / 2u) {
-            new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
+        if (new_cap > max_lines / 2u) {
+            new_cap = (size_t)needed_lines;
             break;
         }
         new_cap *= 2u;
-    }
-    if (new_cap > (size_t)TERMINAL_SCROLL_HISTORY_SIZE) {
-        new_cap = (size_t)TERMINAL_SCROLL_HISTORY_SIZE;
     }
     size_t bytes = 0u;
     if (!ipo_size_mul_ok(new_cap, row_bytes, &bytes)) return false;

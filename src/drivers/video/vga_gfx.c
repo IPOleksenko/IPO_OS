@@ -1201,12 +1201,7 @@ static void vga_gfx_get_resolution_raw(int *out_w, int *out_h) {
 void vga_set_mode_13h(void) {
     process_t *cur = process_in_process_context() ? process_get_current() : NULL;
     if (cur) cur->wants_graphics = true;
-    if (cur && process_is_batch_active() && process_get_separate_windows()) {
-        process_t *fg = process_get_foreground();
-        if (!fg || (!fg->is_wm_app && !fg->wants_graphics)) {
-            process_set_foreground(cur);
-        }
-    }
+    process_maybe_auto_focus_gfx(cur);
     if (process_is_foreground() && !is_gfx) {
         vga_set_mode_13h_hardware();
     }

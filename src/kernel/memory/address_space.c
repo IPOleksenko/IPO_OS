@@ -1409,13 +1409,14 @@ bool address_space_range_mapped(address_space_t *space,
     return true;
 }
 
-ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtual_address) {
-    if (!space || space->root_paddr == 0u) return 0u;
+static ipo_paddr_t address_space_get_physical_from_root(ipo_paddr_t root_paddr, uint8_t levels,
+                                                      ipo_vaddr_t virtual_address, bool require_writable) {
+    if (root_paddr == 0u) return 0u;
     ipo_reg_t irq_flags = address_space_lock();
 
-    if (space->paging_levels == 2u) {
+    if (levels == 2u) {
         bool mpd = false;
-        const uint32_t *pd = (const uint32_t *)address_space_kmap_acquire(space->root_paddr, 2u, &mpd);
+        const uint32_t *pd = (const uint32_t *)address_space_kmap_acquire(root_paddr & PAGE_MASK_64, 2u, &mpd);
         uint32_t pde = pd[(uint32_t)(virtual_address >> 22)];
         address_space_kmap_release(2u, mpd);
         if (!(pde & PDE_PRESENT)) {
@@ -1424,6 +1425,7 @@ ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtu
         }
         if (pde & PDE_PAGE_SIZE) {
             address_space_unlock(irq_flags);
+            if (require_writable && !(pde & PDE_WRITABLE)) return 0u;
             return (ipo_paddr_t)((pde & PDE_LARGE_BASE) + (virtual_address & 0x003FFFFFu));
         }
         ipo_paddr_t pt_paddr = (ipo_paddr_t)(pde & PDE_ADDRESS);
@@ -1437,11 +1439,13 @@ ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtu
         address_space_kmap_release(2u, mpt);
         address_space_unlock(irq_flags);
         if (!(pte & PTE_PRESENT)) return 0u;
+        if (require_writable && (!(pde & PDE_WRITABLE) || !(pte & PTE_WRITABLE))) return 0u;
         return (ipo_paddr_t)((pte & PAGE_MASK_32) | (virtual_address & (PAGE_SIZE - 1u)));
     }
 
-    ipo_paddr_t tbl_paddr = space->root_paddr & PAGE_MASK_64;
-    uint8_t lvl = (uint8_t)(space->paging_levels - 1u);
+    ipo_paddr_t tbl_paddr = root_paddr & PAGE_MASK_64;
+    uint8_t lvl = (uint8_t)(levels - 1u);
+    bool writable = true;
     while (true) {
         unsigned shift = 12u + 9u * (unsigned)lvl;
         bool mt = false;
@@ -1452,15 +1456,37 @@ ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtu
             address_space_unlock(irq_flags);
             return 0u;
         }
+        if (!(entry & PTE_WRITABLE)) {
+            writable = false;
+        }
         if (lvl == 0u || (entry & PDE_PAGE_SIZE)) {
             uint64_t offset_mask = (1ULL << shift) - 1ULL;
             uint64_t base_mask = PAGE_MASK_64 & ~offset_mask;
             address_space_unlock(irq_flags);
+            if (require_writable && !writable) return 0u;
             return (ipo_paddr_t)((entry & base_mask) | ((uint64_t)virtual_address & offset_mask));
         }
         tbl_paddr = (ipo_paddr_t)(entry & PAGE_MASK_64);
         lvl--;
     }
+}
+
+ipo_paddr_t address_space_get_physical(address_space_t *space, ipo_vaddr_t virtual_address) {
+    if (!space || space->root_paddr == 0u) return 0u;
+    return address_space_get_physical_from_root(space->root_paddr, space->paging_levels,
+                                                virtual_address, false);
+}
+
+ipo_paddr_t address_space_virt_to_phys(ipo_vaddr_t virtual_address, bool require_writable) {
+    if (!arch_mmu_is_paging_enabled()) {
+        return (ipo_paddr_t)virtual_address;
+    }
+    ipo_paddr_t root = arch_mmu_get_root();
+    uint32_t levels = arch_mmu_get_paging_levels();
+    if (root == 0u || levels < 2u || levels > 5u) {
+        return (ipo_paddr_t)virtual_address;
+    }
+    return address_space_get_physical_from_root(root, (uint8_t)levels, virtual_address, require_writable);
 }
 
 extern uint8_t _kernel_text_start[];

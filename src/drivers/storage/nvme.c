@@ -1,6 +1,7 @@
 #include <driver/storage/nvme.h>
 #include <driver/storage/block_dev.h>
 #include <driver/pci.h>
+#include <memory/address_space.h>
 #include <memory/memory_map.h>
 #include <memory/kmalloc.h>
 #include <kernel/smp.h>
@@ -169,88 +170,180 @@ static bool nvme_io_cmd(nvme_ctrl_t *c, const nvme_sqe_t *cmd) {
                             &c->iosq_tail, &c->iocq_head, &c->iocq_phase, cmd, NULL);
 }
 
-static bool nvme_rw_chunk(nvme_ns_t *ns, uint64_t lba, uint16_t count, void *buf, bool is_write) {
-    nvme_ctrl_t *c = ns->ctrl;
-    size_t bytes = (size_t)count * (size_t)ns->sector_size;
-    if (bytes == 0u || bytes > 4096u) return false;
+static bool nvme_build_prps(nvme_ctrl_t *c, void *buf, size_t max_bytes, bool require_writable,
+                            uint64_t *out_prp1, uint64_t *out_prp2, size_t *out_bytes) {
+    if (!c || !buf || max_bytes == 0u || !out_prp1 || !out_prp2 || !out_bytes) return false;
+    ipo_vaddr_t base_va = (ipo_vaddr_t)(uintptr_t)buf;
+    size_t first_off = (size_t)(base_va & 0xFFFu);
+    size_t first_len = 4096u - first_off;
+    if (first_len > max_bytes) first_len = max_bytes;
 
-    if (is_write) {
-        memcpy(c->bounce_page, buf, bytes);
+    ipo_paddr_t pa0 = address_space_virt_to_phys(base_va, require_writable);
+    if (pa0 == 0u) return false;
+
+    *out_prp1 = (uint64_t)pa0;
+    *out_prp2 = 0ULL;
+    if (first_len >= max_bytes) {
+        *out_bytes = first_len;
+        return true;
+    }
+
+    size_t off = first_len;
+    size_t rem_pages = (max_bytes - off + 4095u) / 4096u;
+    if (rem_pages == 1u) {
+        ipo_paddr_t pa1 = address_space_virt_to_phys(base_va + (ipo_vaddr_t)off, require_writable);
+        if (pa1 == 0u || (pa1 & 0xFFFu) != 0u) {
+            *out_bytes = first_len;
+            return true;
+        }
+        *out_prp2 = (uint64_t)pa1;
+        *out_bytes = max_bytes;
+        return true;
+    }
+
+    if (!c->prp_list_page) {
+        ipo_paddr_t pa1 = address_space_virt_to_phys(base_va + (ipo_vaddr_t)off, require_writable);
+        if (pa1 != 0u && (pa1 & 0xFFFu) == 0u) {
+            *out_prp2 = (uint64_t)pa1;
+            size_t two_len = first_len + 4096u;
+            *out_bytes = (two_len < max_bytes) ? two_len : max_bytes;
+            return true;
+        }
+        *out_bytes = first_len;
+        return true;
+    }
+
+    size_t list_entries = (rem_pages > 512u) ? 512u : rem_pages;
+    size_t mapped_end = off;
+    size_t actual_entries = 0u;
+    for (size_t i = 0u; i < list_entries; i++) {
+        ipo_paddr_t pa = address_space_virt_to_phys(base_va + (ipo_vaddr_t)mapped_end, require_writable);
+        if (pa == 0u || (pa & 0xFFFu) != 0u) break;
+        c->prp_list_page[i] = (uint64_t)pa;
+        actual_entries++;
+        size_t step = max_bytes - mapped_end;
+        if (step > 4096u) step = 4096u;
+        mapped_end += step;
+    }
+    if (actual_entries == 0u) {
+        *out_bytes = first_len;
+        return true;
+    }
+    if (actual_entries == 1u) {
+        *out_prp2 = c->prp_list_page[0];
+    } else {
+        *out_prp2 = (uint64_t)(uintptr_t)c->prp_list_page;
+    }
+    *out_bytes = mapped_end;
+    return true;
+}
+
+static bool nvme_rw_chunk(nvme_ns_t *ns, uint64_t lba, uint64_t rem_sectors,
+                          void *buf, bool is_write, uint64_t *out_done_sectors) {
+    nvme_ctrl_t *c = ns->ctrl;
+    uint32_t sec_sz = ns->sector_size;
+    if (sec_sz == 0u || rem_sectors == 0ULL) return false;
+
+    uint64_t max_cmd_secs = (rem_sectors > 65536ULL) ? 65536ULL : rem_sectors;
+    size_t max_bytes = (max_cmd_secs > (uint64_t)(SIZE_MAX / sec_sz))
+        ? ((SIZE_MAX / sec_sz) * sec_sz)
+        : (size_t)(max_cmd_secs * sec_sz);
+    if (max_bytes < sec_sz) return false;
+
+    uint64_t prp1 = 0ULL, prp2 = 0ULL;
+    size_t prp_bytes = 0u;
+    uint8_t *raw_bounce = NULL;
+    uint8_t *aligned_bounce = NULL;
+
+    if (!nvme_build_prps(c, buf, max_bytes, !is_write, &prp1, &prp2, &prp_bytes) ||
+        prp_bytes < sec_sz) {
+        size_t b_try = max_bytes;
+        if (b_try > 512u * 4096u) b_try = 512u * 4096u;
+        while (b_try >= sec_sz) {
+            raw_bounce = (uint8_t *)kmalloc(b_try + 4096u);
+            if (raw_bounce) {
+                aligned_bounce = (uint8_t *)(((uintptr_t)raw_bounce + 4095u) & ~(uintptr_t)4095u);
+                if (nvme_build_prps(c, aligned_bounce, b_try, true, &prp1, &prp2, &prp_bytes) &&
+                    prp_bytes >= sec_sz) {
+                    break;
+                }
+                kfree(raw_bounce);
+                raw_bounce = NULL;
+                aligned_bounce = NULL;
+            }
+            if (b_try <= sec_sz) break;
+            b_try = ((b_try / (2u * sec_sz)) * sec_sz);
+            if (b_try < sec_sz) b_try = sec_sz;
+        }
+        if (!raw_bounce || prp_bytes < sec_sz) {
+            if (raw_bounce) kfree(raw_bounce);
+            return false;
+        }
+        if (is_write) {
+            memcpy(aligned_bounce, buf, (prp_bytes / sec_sz) * sec_sz);
+        }
+    }
+
+    uint32_t xfer_secs = (uint32_t)(prp_bytes / sec_sz);
+    if (xfer_secs == 0u || xfer_secs > 65536u) {
+        if (raw_bounce) kfree(raw_bounce);
+        return false;
     }
 
     nvme_sqe_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = is_write ? NVME_IO_WRITE : NVME_IO_READ;
     cmd.nsid = ns->nsid;
-    cmd.prp1 = (uint64_t)(uintptr_t)c->bounce_page;
+    cmd.prp1 = prp1;
+    cmd.prp2 = prp2;
     cmd.cdw10 = (uint32_t)(lba & 0xFFFFFFFFULL);
     cmd.cdw11 = (uint32_t)(lba >> 32);
-    cmd.cdw12 = (uint32_t)(count - 1u);
+    cmd.cdw12 = (uint32_t)(xfer_secs - 1u);
 
-    if (!nvme_io_cmd(c, &cmd)) {
-        return false;
+    bool ok = nvme_io_cmd(c, &cmd);
+    if (ok && raw_bounce && !is_write) {
+        memcpy(buf, aligned_bounce, (size_t)xfer_secs * sec_sz);
     }
-
-    if (!is_write) {
-        memcpy(buf, c->bounce_page, bytes);
+    if (raw_bounce) {
+        kfree(raw_bounce);
     }
-    return true;
+    if (ok && out_done_sectors) {
+        *out_done_sectors = (uint64_t)xfer_secs;
+    }
+    return ok;
 }
 
-static bool nvme_bdev_read(block_device_t *bdev, uint64_t lba, uint16_t count, void *buf) {
-    if (!bdev || !bdev->priv_data || !buf || count == 0u) return false;
+static bool nvme_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf, bool is_write) {
+    if (!bdev || !bdev->priv_data || !buf || count == 0ULL) return false;
     nvme_ns_t *ns = (nvme_ns_t *)bdev->priv_data;
     nvme_ctrl_t *c = ns->ctrl;
-    if (!c || !c->io_queues_ready || lba + count > ns->total_sectors) return false;
-
-    uint16_t max_per_page = (uint16_t)(4096u / ns->sector_size);
-    if (max_per_page == 0u) return false;
+    if (!c || !c->io_queues_ready || count > ns->total_sectors || lba > ns->total_sectors - count) return false;
 
     spin_lock(&c->lock);
-    uint8_t *dst = (uint8_t *)buf;
-    uint16_t rem = count;
+    uint8_t *ptr = (uint8_t *)buf;
+    uint64_t rem = count;
     uint64_t cur_lba = lba;
     bool ok = true;
-    while (rem > 0u) {
-        uint16_t chunk = (rem > max_per_page) ? max_per_page : rem;
-        if (!nvme_rw_chunk(ns, cur_lba, chunk, dst, false)) {
+    while (rem > 0ULL) {
+        uint64_t done = 0ULL;
+        if (!nvme_rw_chunk(ns, cur_lba, rem, ptr, is_write, &done) || done == 0ULL) {
             ok = false;
             break;
         }
-        dst += (size_t)chunk * (size_t)ns->sector_size;
-        cur_lba += chunk;
-        rem -= chunk;
+        ptr += (size_t)done * (size_t)ns->sector_size;
+        cur_lba += done;
+        rem -= done;
     }
     spin_unlock(&c->lock);
     return ok;
 }
 
-static bool nvme_bdev_write(block_device_t *bdev, uint64_t lba, uint16_t count, const void *buf) {
-    if (!bdev || !bdev->priv_data || !buf || count == 0u) return false;
-    nvme_ns_t *ns = (nvme_ns_t *)bdev->priv_data;
-    nvme_ctrl_t *c = ns->ctrl;
-    if (!c || !c->io_queues_ready || lba + count > ns->total_sectors) return false;
+static bool nvme_bdev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf) {
+    return nvme_rw_sectors(bdev, lba, count, buf, false);
+}
 
-    uint16_t max_per_page = (uint16_t)(4096u / ns->sector_size);
-    if (max_per_page == 0u) return false;
-
-    spin_lock(&c->lock);
-    const uint8_t *src = (const uint8_t *)buf;
-    uint16_t rem = count;
-    uint64_t cur_lba = lba;
-    bool ok = true;
-    while (rem > 0u) {
-        uint16_t chunk = (rem > max_per_page) ? max_per_page : rem;
-        if (!nvme_rw_chunk(ns, cur_lba, chunk, (void *)src, true)) {
-            ok = false;
-            break;
-        }
-        src += (size_t)chunk * (size_t)ns->sector_size;
-        cur_lba += chunk;
-        rem -= chunk;
-    }
-    spin_unlock(&c->lock);
-    return ok;
+static bool nvme_bdev_write(block_device_t *bdev, uint64_t lba, uint64_t count, const void *buf) {
+    return nvme_rw_sectors(bdev, lba, count, (void *)(uintptr_t)buf, true);
 }
 
 static bool nvme_bdev_flush(block_device_t *bdev) {
@@ -321,6 +414,7 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
     ctrl->iosq = (nvme_sqe_t *)memory_page_alloc();
     ctrl->iocq = (nvme_cqe_t *)memory_page_alloc();
     ctrl->bounce_page = (uint8_t *)memory_page_alloc();
+    ctrl->prp_list_page = (uint64_t *)memory_page_alloc();
     if (!ctrl->asq || !ctrl->acq || !ctrl->iosq || !ctrl->iocq || !ctrl->bounce_page) {
         kfree(ctrl);
         return;
@@ -359,7 +453,6 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
     }
     uint32_t nn = *(const uint32_t *)(id_buf + 516u);
     if (nn == 0u) nn = 1u;
-    if (nn > 16u) nn = 16u;
 
     /* Create I/O Completion Queue (QID=1) */
     nvme_sqe_t cq_cmd;

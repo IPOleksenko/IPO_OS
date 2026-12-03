@@ -158,14 +158,24 @@ static void ipo_format_log_progress(ipo_format_progress_t *prog, const char *sta
 
 static bool zero_blocks(uint64_t start_block, uint64_t num_blocks,
                         ipo_format_progress_t *prog, const char *stage) {
-    #define ZERO_CHUNK_BLOCKS 128
-    uint8_t *zero_chunk = (uint8_t *)kmalloc(ZERO_CHUNK_BLOCKS * IPO_FS_BLOCK_SIZE);
+    if (num_blocks == 0ULL) return storage_pool_flush();
+    uint64_t max_buf_blocks = 8192ULL; /* up to 4 MiB temporary staging buffer when RAM allows */
+    uint64_t chunk_blocks = (num_blocks < max_buf_blocks) ? num_blocks : max_buf_blocks;
+    uint8_t *zero_chunk = NULL;
+    while (chunk_blocks >= 1ULL) {
+        if (chunk_blocks <= (uint64_t)(SIZE_MAX / IPO_FS_BLOCK_SIZE)) {
+            zero_chunk = (uint8_t *)kmalloc((size_t)chunk_blocks * IPO_FS_BLOCK_SIZE);
+            if (zero_chunk) break;
+        }
+        if (chunk_blocks == 1ULL) break;
+        chunk_blocks /= 2ULL;
+    }
     if (!zero_chunk) return false;
-    memset(zero_chunk, 0, ZERO_CHUNK_BLOCKS * IPO_FS_BLOCK_SIZE);
+    memset(zero_chunk, 0, (size_t)chunk_blocks * IPO_FS_BLOCK_SIZE);
     uint64_t remaining = num_blocks;
     uint64_t curr = start_block;
-    while (remaining > 0) {
-        uint16_t chunk = (remaining > ZERO_CHUNK_BLOCKS) ? ZERO_CHUNK_BLOCKS : (uint16_t)remaining;
+    while (remaining > 0ULL) {
+        uint64_t chunk = (remaining > chunk_blocks) ? chunk_blocks : remaining;
         if (!storage_pool_write_raw(fs_start_lba + curr, chunk, zero_chunk)) {
             kfree(zero_chunk);
             return false;

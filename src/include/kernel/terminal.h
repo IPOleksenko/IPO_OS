@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define TERMINAL_SCROLL_HISTORY_SIZE 40960
-
 void print_header_row(volatile uint16_t *row, size_t width);
 void print_header(void);
 
