@@ -319,7 +319,7 @@ static bool nvme_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
     nvme_ctrl_t *c = ns->ctrl;
     if (!c || !c->io_queues_ready || count > ns->total_sectors || lba > ns->total_sectors - count) return false;
 
-    spin_lock(&c->lock);
+    spin_lock_nopreempt(&c->lock);
     uint8_t *ptr = (uint8_t *)buf;
     uint64_t rem = count;
     uint64_t cur_lba = lba;
@@ -334,7 +334,7 @@ static bool nvme_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
         cur_lba += done;
         rem -= done;
     }
-    spin_unlock(&c->lock);
+    spin_unlock_nopreempt(&c->lock);
     return ok;
 }
 
@@ -357,9 +357,9 @@ static bool nvme_bdev_flush(block_device_t *bdev) {
     cmd.opcode = NVME_IO_FLUSH;
     cmd.nsid = ns->nsid;
 
-    spin_lock(&c->lock);
+    spin_lock_nopreempt(&c->lock);
     bool ok = nvme_io_cmd(c, &cmd);
-    spin_unlock(&c->lock);
+    spin_unlock_nopreempt(&c->lock);
     return ok;
 }
 

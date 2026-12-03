@@ -6,6 +6,8 @@
 #include <wm.h>
 #include <kernel/process.h>
 #include <kernel/smp.h>
+#include <file_system/ipo_fs.h>
+#include <stdio.h>
 #include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
 #include <string.h>
@@ -16,8 +18,15 @@ static uint64_t s_gfx_direct_blits = 0u;
 static uint64_t s_gfx_pixels_converted = 0u;
 
 static void gfx_scr_lock(void) {
-    while (!spin_trylock(&s_scr_lock)) {
-        if (arch_irq_is_enabled() && process_get_current() != NULL) {
+    for (;;) {
+        smp_preempt_disable();
+        if (spin_trylock(&s_scr_lock)) {
+            return;
+        }
+        smp_preempt_enable();
+        if (arch_irq_is_enabled() && process_get_current() != NULL &&
+            !smp_is_preempt_disabled() && !wm_is_locked_by_current_cpu() &&
+            !putchar_is_locked() && !ipo_fs_is_locked()) {
             process_yield_kernel();
         } else {
             arch_cpu_pause();
@@ -27,6 +36,7 @@ static void gfx_scr_lock(void) {
 
 static void gfx_scr_unlock(void) {
     spin_unlock(&s_scr_lock);
+    smp_preempt_enable();
 }
 
 static ipo_color_format_id_t bpp_to_fmt_id(int bpp) {

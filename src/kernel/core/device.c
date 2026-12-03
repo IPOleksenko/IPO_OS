@@ -198,44 +198,44 @@ int device_node_copy(device_node_t *dst, const device_node_t *src) {
 
 device_node_t *device_find_by_name(const char *name) {
     if (!name || !*name) return NULL;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         if (curr->name && strcmp(curr->name, name) == 0) {
-            spin_unlock(&s_device_lock);
+            spin_unlock_nopreempt(&s_device_lock);
             return curr;
         }
         curr = curr->next;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return NULL;
 }
 
 device_node_t *device_find_by_id(uint32_t id) {
     if (id == 0) return NULL;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         if (curr->id == id) {
-            spin_unlock(&s_device_lock);
+            spin_unlock_nopreempt(&s_device_lock);
             return curr;
         }
         curr = curr->next;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return NULL;
 }
 
 device_node_t *device_register(const device_node_t *dev) {
     if (!dev) return NULL;
 
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
 
     if (dev->id != 0) {
         device_node_t *dup = s_device_head;
         while (dup) {
             if (dup->id == dev->id) {
-                spin_unlock(&s_device_lock);
+                spin_unlock_nopreempt(&s_device_lock);
                 return NULL;
             }
             dup = dup->next;
@@ -244,7 +244,7 @@ device_node_t *device_register(const device_node_t *dev) {
 
     device_node_t *node = (device_node_t *)kmalloc(sizeof(device_node_t));
     if (!node) {
-        spin_unlock(&s_device_lock);
+        spin_unlock_nopreempt(&s_device_lock);
         return NULL;
     }
 
@@ -252,7 +252,7 @@ device_node_t *device_register(const device_node_t *dev) {
     if (device_node_copy(node, dev) != 0) {
         device_node_free(node);
         kfree(node);
-        spin_unlock(&s_device_lock);
+        spin_unlock_nopreempt(&s_device_lock);
         return NULL;
     }
     node->id = (dev->id != 0) ? dev->id : s_next_id++;
@@ -271,13 +271,13 @@ device_node_t *device_register(const device_node_t *dev) {
         tail->next = node;
     }
 
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return node;
 }
 
 int device_unregister(uint32_t id) {
     if (id == 0) return -1;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
 
     device_node_t *curr = s_device_head;
     device_node_t *prev = NULL;
@@ -289,7 +289,7 @@ int device_unregister(uint32_t id) {
             } else {
                 s_device_head = curr->next;
             }
-            spin_unlock(&s_device_lock);
+            spin_unlock_nopreempt(&s_device_lock);
             device_node_free(curr);
             kfree(curr);
             return 0;
@@ -298,12 +298,12 @@ int device_unregister(uint32_t id) {
         curr = curr->next;
     }
 
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return -2; /* Not found */
 }
 
 int device_set_state(uint32_t id, device_state_t state) {
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *node = NULL;
     device_node_t *curr = s_device_head;
     while (curr) {
@@ -311,16 +311,16 @@ int device_set_state(uint32_t id, device_state_t state) {
         curr = curr->next;
     }
     if (!node) {
-        spin_unlock(&s_device_lock);
+        spin_unlock_nopreempt(&s_device_lock);
         return -1;
     }
     node->state = state;
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return 0;
 }
 
 int device_set_driver(uint32_t id, const char *driver_name, void *driver_ptr) {
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *node = NULL;
     device_node_t *curr = s_device_head;
     while (curr) {
@@ -328,7 +328,7 @@ int device_set_driver(uint32_t id, const char *driver_name, void *driver_ptr) {
         curr = curr->next;
     }
     if (!node) {
-        spin_unlock(&s_device_lock);
+        spin_unlock_nopreempt(&s_device_lock);
         return -1;
     }
     if (driver_name) {
@@ -338,43 +338,43 @@ int device_set_driver(uint32_t id, const char *driver_name, void *driver_ptr) {
     if (node->state == DEVICE_STATE_DISCOVERED) {
         node->state = DEVICE_STATE_DRIVER_ATTACHED;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return 0;
 }
 
 uint32_t device_get_count(void) {
     uint32_t count = 0;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         count++;
         curr = curr->next;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return count;
 }
 
 uint32_t device_get_count_by_type(device_type_t type) {
     uint32_t count = 0;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         if (curr->type == type) count++;
         curr = curr->next;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return count;
 }
 
 uint32_t device_get_count_by_state(device_state_t state) {
     uint32_t count = 0;
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         if (curr->state == state) count++;
         curr = curr->next;
     }
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
     return count;
 }
 
@@ -937,7 +937,7 @@ static void scan_acpi_and_platform_subsystem(void) {
 }
 
 static void device_registry_clear(void) {
-    spin_lock(&s_device_lock);
+    spin_lock_nopreempt(&s_device_lock);
     device_node_t *curr = s_device_head;
     while (curr) {
         device_node_t *next = curr->next;
@@ -947,7 +947,7 @@ static void device_registry_clear(void) {
     }
     s_device_head = NULL;
     s_next_id = 1;
-    spin_unlock(&s_device_lock);
+    spin_unlock_nopreempt(&s_device_lock);
 }
 
 typedef struct {

@@ -382,14 +382,14 @@ static bool ahci_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
     uint64_t rem = count;
     uint64_t cur_lba = lba;
 
-    spin_lock(&dev->lock);
+    spin_lock_nopreempt(&dev->lock);
     while (rem > 0ULL) {
         uint64_t hw_secs = (rem > 65536ULL) ? 65536ULL : rem;
         uint64_t wanted64 = hw_secs * 512ULL;
         size_t max_bytes = (wanted64 > (uint64_t)SIZE_MAX)
             ? ((SIZE_MAX / 512u) * 512u) : (size_t)wanted64;
         if (max_bytes < 512u) {
-            spin_unlock(&dev->lock);
+            spin_unlock_nopreempt(&dev->lock);
             return false;
         }
 
@@ -417,7 +417,7 @@ static bool ahci_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
             if (!bounce || prdt_cnt == 0u || xfer_bytes < 512u) {
                 if (prdt) kfree(prdt);
                 if (bounce) kfree(bounce);
-                spin_unlock(&dev->lock);
+                spin_unlock_nopreempt(&dev->lock);
                 return false;
             }
             if (is_write) {
@@ -434,14 +434,14 @@ static bool ahci_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
         }
         if (bounce) kfree(bounce);
         if (!ok) {
-            spin_unlock(&dev->lock);
+            spin_unlock_nopreempt(&dev->lock);
             return false;
         }
         ptr += xfer_bytes;
         cur_lba += done_secs;
         rem -= done_secs;
     }
-    spin_unlock(&dev->lock);
+    spin_unlock_nopreempt(&dev->lock);
     return true;
 }
 
@@ -458,10 +458,10 @@ static bool ahci_bdev_flush(block_device_t *bdev) {
     uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
     if (idx >= s_ahci_count) return false;
     ahci_port_dev_t *dev = &s_ahci_devs[idx];
-    spin_lock(&dev->lock);
+    spin_lock_nopreempt(&dev->lock);
     uint8_t cmd = (dev->total_sectors > 0x0FFFFFFFULL) ? AHCI_ATA_FLUSH_EXT : AHCI_ATA_FLUSH;
     bool ok = ahci_exec_cmd(dev, cmd, 0ULL, 0u, NULL, 0u, false, true);
-    spin_unlock(&dev->lock);
+    spin_unlock_nopreempt(&dev->lock);
     return ok;
 }
 

@@ -31,7 +31,8 @@ static ipo_reg_t acquire_output_lock(void) {
             return flags;
         }
         irq_restore(flags);
-        if ((flags & 0x200u) && process_is_batch_active() && process_in_process_context()) {
+        if ((flags & 0x200u) && process_is_batch_active() && process_in_process_context() &&
+            !smp_is_preempt_disabled() && !wm_is_locked_by_current_cpu()) {
             process_yield();
         } else {
             __builtin_ia32_pause();

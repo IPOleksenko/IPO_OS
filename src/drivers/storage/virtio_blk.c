@@ -262,18 +262,18 @@ static bool vblk_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
     uint64_t rem = count;
     uint64_t cur_lba = lba;
 
-    spin_lock(&dev->lock);
+    spin_lock_nopreempt(&dev->lock);
     while (rem > 0ULL) {
         uint64_t done = 0ULL;
         if (!vblk_exec_sg(dev, is_write ? VBLK_T_OUT : VBLK_T_IN, cur_lba, ptr, rem, &done) || done == 0ULL) {
-            spin_unlock(&dev->lock);
+            spin_unlock_nopreempt(&dev->lock);
             return false;
         }
         ptr += (size_t)done * 512u;
         cur_lba += done;
         rem -= done;
     }
-    spin_unlock(&dev->lock);
+    spin_unlock_nopreempt(&dev->lock);
     return true;
 }
 
@@ -290,9 +290,9 @@ static bool vblk_bdev_flush(block_device_t *bdev) {
     uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
     if (idx >= s_vblk_count) return false;
     vblk_dev_t *dev = &s_vblk_devs[idx];
-    spin_lock(&dev->lock);
+    spin_lock_nopreempt(&dev->lock);
     bool ok = vblk_exec_flush(dev);
-    spin_unlock(&dev->lock);
+    spin_unlock_nopreempt(&dev->lock);
     return ok;
 }
 
@@ -485,12 +485,12 @@ void virtio_blk_init(void) {
         vblk_dev_t *d = &s_vblk_devs[dev_idx];
         uint8_t *mbr_buf = (uint8_t *)kmalloc(512u);
         uint64_t mbr_done = 0ULL;
-        spin_lock(&d->lock);
+        spin_lock_nopreempt(&d->lock);
         bool has_mbr = (mbr_buf != NULL &&
                         vblk_exec_sg(d, VBLK_T_IN, 0ULL, mbr_buf, 1ULL, &mbr_done) &&
                         mbr_done == 1ULL &&
                         mbr_buf[510] == 0x55u && mbr_buf[511] == 0xAAu);
-        spin_unlock(&d->lock);
+        spin_unlock_nopreempt(&d->lock);
         if (mbr_buf) kfree(mbr_buf);
 
         size_t name_cap = 16u;

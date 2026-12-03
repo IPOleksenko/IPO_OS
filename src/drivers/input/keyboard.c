@@ -402,7 +402,8 @@ void keyboard_poll(void) {
     }
     spin_unlock(&s_kbd_poll_lock);
     if (pending_ws_step != 0) {
-        if (smp_get_current_cpu_id() != 0u || wm_is_locked_by_current_cpu() || process_in_process_context()) {
+        if (smp_get_current_cpu_id() != 0u || wm_is_locked_by_current_cpu() ||
+            process_in_process_context() || process_in_ws_switch()) {
             process_request_ws_switch(pending_ws_step);
         } else if (pending_ws_step < 0) {
             process_switch_foreground_prev();

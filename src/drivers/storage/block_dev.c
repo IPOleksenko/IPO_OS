@@ -28,7 +28,7 @@ int block_dev_register(block_device_t *bdev) {
         block_dev_init();
     }
 
-    spin_lock(&s_block_dev_lock);
+    spin_lock_nopreempt(&s_block_dev_lock);
 
     block_device_t *curr = s_block_dev_head;
     while (curr) {
@@ -40,7 +40,7 @@ int block_dev_register(block_device_t *bdev) {
             curr->ops = bdev->ops;
             curr->priv_data = bdev->priv_data;
             curr->device_node_id = bdev->device_node_id;
-            spin_unlock(&s_block_dev_lock);
+            spin_unlock_nopreempt(&s_block_dev_lock);
             serial_printf("[block_dev] Updated device '%s' (%llu sectors)\n",
                           curr->name, curr->total_sectors);
             return 0;
@@ -76,7 +76,7 @@ int block_dev_register(block_device_t *bdev) {
     block_device_t *node = (block_device_t *)kmalloc(sizeof(block_device_t));
     if (!node) {
         if (unique_name) kfree(unique_name);
-        spin_unlock(&s_block_dev_lock);
+        spin_unlock_nopreempt(&s_block_dev_lock);
         return -2;
     }
 
@@ -84,7 +84,7 @@ int block_dev_register(block_device_t *bdev) {
     node->name = unique_name ? unique_name : (char *)kmalloc(base_len + 1u);
     if (!node->name) {
         kfree(node);
-        spin_unlock(&s_block_dev_lock);
+        spin_unlock_nopreempt(&s_block_dev_lock);
         return -2;
     }
     if (!unique_name) {
@@ -107,7 +107,7 @@ int block_dev_register(block_device_t *bdev) {
         tail->next = node;
     }
 
-    spin_unlock(&s_block_dev_lock);
+    spin_unlock_nopreempt(&s_block_dev_lock);
 
     serial_printf("[block_dev] Registered '%s' (id=%u, %llu sectors, %u bytes/sec)\n",
                   node->name, node->id, node->total_sectors, node->sector_size);
@@ -117,7 +117,7 @@ int block_dev_register(block_device_t *bdev) {
 int block_dev_unregister(const char *name) {
     if (!name || !*name) return -1;
 
-    spin_lock(&s_block_dev_lock);
+    spin_lock_nopreempt(&s_block_dev_lock);
     block_device_t *curr = s_block_dev_head;
     block_device_t *prev = NULL;
 
@@ -128,7 +128,7 @@ int block_dev_unregister(const char *name) {
             } else {
                 s_block_dev_head = curr->next;
             }
-            spin_unlock(&s_block_dev_lock);
+            spin_unlock_nopreempt(&s_block_dev_lock);
             if (curr->name) {
                 kfree(curr->name);
                 curr->name = NULL;
@@ -141,18 +141,18 @@ int block_dev_unregister(const char *name) {
         curr = curr->next;
     }
 
-    spin_unlock(&s_block_dev_lock);
+    spin_unlock_nopreempt(&s_block_dev_lock);
     return -2;
 }
 
 block_device_t *block_dev_get(const char *name) {
     if (!name || !*name) return NULL;
 
-    spin_lock(&s_block_dev_lock);
+    spin_lock_nopreempt(&s_block_dev_lock);
     block_device_t *curr = s_block_dev_head;
     while (curr) {
         if (curr->name && strcmp(curr->name, name) == 0) {
-            spin_unlock(&s_block_dev_lock);
+            spin_unlock_nopreempt(&s_block_dev_lock);
             return curr;
         }
         curr = curr->next;
@@ -179,7 +179,7 @@ block_device_t *block_dev_get(const char *name) {
             curr = s_block_dev_head;
             while (curr) {
                 if ((uint32_t)(uintptr_t)curr->priv_data == idx) {
-                    spin_unlock(&s_block_dev_lock);
+                    spin_unlock_nopreempt(&s_block_dev_lock);
                     return curr;
                 }
                 curr = curr->next;
@@ -187,23 +187,23 @@ block_device_t *block_dev_get(const char *name) {
         }
     }
 
-    spin_unlock(&s_block_dev_lock);
+    spin_unlock_nopreempt(&s_block_dev_lock);
     return NULL;
 }
 
 block_device_t *block_dev_get_by_id(uint32_t id) {
     if (id == 0) return NULL;
 
-    spin_lock(&s_block_dev_lock);
+    spin_lock_nopreempt(&s_block_dev_lock);
     block_device_t *curr = s_block_dev_head;
     while (curr) {
         if (curr->id == id) {
-            spin_unlock(&s_block_dev_lock);
+            spin_unlock_nopreempt(&s_block_dev_lock);
             return curr;
         }
         curr = curr->next;
     }
-    spin_unlock(&s_block_dev_lock);
+    spin_unlock_nopreempt(&s_block_dev_lock);
     return NULL;
 }
 
@@ -212,14 +212,14 @@ block_device_t *block_dev_get_list(void) {
 }
 
 uint32_t block_dev_count(void) {
-    spin_lock(&s_block_dev_lock);
+    spin_lock_nopreempt(&s_block_dev_lock);
     uint32_t count = 0;
     block_device_t *curr = s_block_dev_head;
     while (curr) {
         count++;
         curr = curr->next;
     }
-    spin_unlock(&s_block_dev_lock);
+    spin_unlock_nopreempt(&s_block_dev_lock);
     return count;
 }
 

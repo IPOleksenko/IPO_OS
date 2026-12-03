@@ -10,6 +10,7 @@
 #include <ioport.h>
 #include <kernel/process.h>
 #include <kernel/smp.h>
+#include <file_system/ipo_fs.h>
 #include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
 #include <system/timer.h>
@@ -464,24 +465,33 @@ static size_t s_pid_override_count = 0u;
 static size_t s_pid_override_cap   = 0u;
 
 static void vgpu_lock(void) {
-    while (!spin_trylock(&s_gpu_lock)) {
-        if (arch_irq_is_enabled() && process_get_current() != NULL) {
+    for (;;) {
+        smp_preempt_disable();
+        if (spin_trylock(&s_gpu_lock)) {
+            __atomic_store_n(&s_gpu_lock_owner_proc, (void *)process_get_current(), __ATOMIC_RELEASE);
+            __atomic_store_n(&s_gpu_lock_owner_cpu, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
+            return;
+        }
+        smp_preempt_enable();
+        if (arch_irq_is_enabled() && process_get_current() != NULL &&
+            !smp_is_preempt_disabled() && !wm_is_locked_by_current_cpu() &&
+            !putchar_is_locked() && !ipo_fs_is_locked()) {
             process_yield_kernel();
         } else {
             __asm__ volatile("pause" ::: "memory");
         }
     }
-    __atomic_store_n(&s_gpu_lock_owner_proc, (void *)process_get_current(), __ATOMIC_RELEASE);
-    __atomic_store_n(&s_gpu_lock_owner_cpu, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
 }
 
 static bool vgpu_trylock_bounded(uint32_t max_spins) {
     for (uint32_t i = 0u; i <= max_spins; i++) {
+        smp_preempt_disable();
         if (spin_trylock(&s_gpu_lock)) {
             __atomic_store_n(&s_gpu_lock_owner_proc, (void *)process_get_current(), __ATOMIC_RELEASE);
             __atomic_store_n(&s_gpu_lock_owner_cpu, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
             return true;
         }
+        smp_preempt_enable();
         __asm__ volatile("pause" ::: "memory");
     }
     return false;
@@ -491,6 +501,7 @@ static void vgpu_unlock(void) {
     __atomic_store_n(&s_gpu_lock_owner_cpu, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&s_gpu_lock_owner_proc, NULL, __ATOMIC_RELEASE);
     spin_unlock(&s_gpu_lock);
+    smp_preempt_enable();
 }
 
 void virtio_gpu_force_unlock_self(void) {
@@ -713,13 +724,6 @@ static int vgpu_ctrl_exec(const void *cmd, uint32_t cmd_len,
     while (s_used->idx != s_avail_shadow) {
         __asm__ volatile("pause" ::: "memory");
         spin++;
-        /* Spin briefly before yielding so sub-millisecond VirtIO replies do not pay a 1 ms timer tick stall */
-        if (spin >= 32768u && (spin & 0xFFFu) == 0u &&
-            arch_irq_is_enabled() && process_get_current() != NULL) {
-            __atomic_store_n(&s_gpu_lock_owner_cpu, -1, __ATOMIC_RELEASE);
-            process_yield_kernel();
-            __atomic_store_n(&s_gpu_lock_owner_cpu, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
-        }
         if ((spin & 0x3FFu) == 0u) {
             if ((uint32_t)(timer_millis() - start_ms) > 3000u || spin > 80000000u) {
                 serial_printf("[gpu] VirtIO controlq timeout (cmd=0x%x)\n", ((const vgpu_ctrl_hdr_t *)cmd)->type);

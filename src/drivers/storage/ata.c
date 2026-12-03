@@ -805,9 +805,9 @@ static bool ata_read_drive_sectors_lba28_unlocked(uint32_t drive_idx, uint32_t l
 }
 
 bool ata_read_drive_sectors_lba28(uint32_t drive_idx, uint32_t lba, uint8_t count, void *buf) {
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     bool ok = ata_read_drive_sectors_lba28_unlocked(drive_idx, lba, (uint16_t)count, buf);
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
 
@@ -824,9 +824,9 @@ static bool ata_write_lba28_impl_unlocked(uint32_t drive_idx, uint32_t lba, uint
 }
 
 bool ata_write_drive_sectors_lba28(uint32_t drive_idx, uint32_t lba, uint8_t count, const void *buf) {
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     bool ok = ata_write_lba28_impl_unlocked(drive_idx, lba, (uint16_t)count, buf, true);
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
 
@@ -848,9 +848,9 @@ static bool ata_read_drive_sectors_lba48_unlocked(uint32_t drive_idx, uint64_t l
 }
 
 bool ata_read_drive_sectors_lba48(uint32_t drive_idx, uint64_t lba, uint64_t count, void *buf) {
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     bool ok = ata_read_drive_sectors_lba48_unlocked(drive_idx, lba, count, buf);
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
 
@@ -882,9 +882,9 @@ static bool ata_write_lba48_impl_unlocked(uint32_t drive_idx, uint64_t lba, uint
 }
 
 bool ata_write_drive_sectors_lba48(uint32_t drive_idx, uint64_t lba, uint64_t count, const void *buf) {
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     bool ok = ata_write_lba48_impl_unlocked(drive_idx, lba, count, buf, true);
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
 
@@ -906,7 +906,7 @@ static bool ata_rw_pio_unlocked(uint32_t drive_idx, uint64_t lba, uint64_t count
 static bool ata_rw_drive_sectors_impl(uint32_t drive_idx, uint64_t lba, uint64_t count,
                                       void *buf, bool is_write, bool flush) {
     if (count == 0ULL || !buf) return false;
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     uint64_t cur_lba = lba;
     uint64_t rem = count;
     uint8_t *ptr = (uint8_t *)buf;
@@ -964,7 +964,7 @@ static bool ata_rw_drive_sectors_impl(uint32_t drive_idx, uint64_t lba, uint64_t
             ok = ata_flush_cache(base, ctrl, lba48_flush ? 0xEA : 0xE7);
         }
     }
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
 
@@ -1090,17 +1090,17 @@ static bool ata_bdev_write(block_device_t *bdev, uint64_t lba, uint64_t count, c
 
 static bool ata_bdev_flush(block_device_t *bdev) {
     uint32_t drive_idx = (uint32_t)(uintptr_t)bdev->priv_data;
-    spin_lock(&s_ata_lock);
+    spin_lock_nopreempt(&s_ata_lock);
     uint16_t base, ctrl;
     uint8_t drive_bit;
     if (!ata_select_drive(drive_idx, &base, &ctrl, &drive_bit)) {
-        spin_unlock(&s_ata_lock);
+        spin_unlock_nopreempt(&s_ata_lock);
         return false;
     }
     bool is_lba48 = (ata_devices[drive_idx].capacity_sectors > 0x0FFFFFFFULL);
     outb(base + ATA_REG_HDDEVSEL, (is_lba48 ? 0x40 : 0xE0) | drive_bit);
     ata_io_wait_port(ctrl);
     bool ok = ata_flush_cache(base, ctrl, is_lba48 ? 0xEA : 0xE7);
-    spin_unlock(&s_ata_lock);
+    spin_unlock_nopreempt(&s_ata_lock);
     return ok;
 }
