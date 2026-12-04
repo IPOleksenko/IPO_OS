@@ -33,6 +33,10 @@ bool keyboard_is_left_shift_pressed(void);
 bool keyboard_is_right_shift_pressed(void);
 bool keyboard_is_alt_pressed(void);
 void keyboard_clear_key_state(void);
+void keyboard_clear_key_state_force(void);
+void keyboard_set_held_modifiers(bool lctrl, bool rctrl,
+                                 bool lshift, bool rshift,
+                                 bool lalt, bool ralt);
 
 extern bool shift_mode;
 

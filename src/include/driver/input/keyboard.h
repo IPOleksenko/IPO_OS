@@ -41,6 +41,9 @@ void keyboard_flush_app_queue(void);
 /* Drain pending scancodes directly from the controller I/O port */
 void keyboard_flush_hardware(void);
 
+/* Reset keyboard queues/state across workspace switch while keeping held modifiers */
+void keyboard_reset_for_ws_switch(void);
+
 /* Route incoming scancodes to app_queue when enabled */
 void keyboard_set_app_input_mode(bool enabled);
 

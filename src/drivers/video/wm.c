@@ -457,6 +457,14 @@ void wm_force_unlock_self(void) {
     irq_restore(flags);
 }
 
+void wm_acquire_lock(void) {
+    wm_lock();
+}
+
+void wm_release_lock(void) {
+    wm_unlock();
+}
+
 static inline bool wm_trylock(void) {
     ipo_reg_t flags = irq_save();
     uint32_t cpu = smp_get_current_cpu_id();
@@ -675,20 +683,6 @@ wm_window_t *wm_create_window(const wm_window_options_t *opts) {
 
     wm_lock();
     process_t *cur_proc = process_get_current();
-    if (cur_proc) {
-        cur_proc->is_wm_app = true;
-        cur_proc->wants_graphics = true;
-    }
-    process_on_wm_window_created(cur_proc);
-
-    if (!wm_sess_active) {
-        wm_session_start();
-    } else if (!vga_is_graphics_mode() && process_wm_has_focus()) {
-        vga_set_mode_13h_hardware();
-        vga_gfx_init_default_palette();
-        mouse_set_bounds_from_display();
-        wm_invalidate_all();
-    }
 
     int sw = 0, sh = 0;
     wm_get_dims(&sw, &sh);
@@ -798,7 +792,25 @@ wm_window_t *wm_create_window(const wm_window_options_t *opts) {
         memset(win->framebuf, win->bg_color, fsz);
     }
 
+    if (cur_proc) {
+        cur_proc->is_wm_app = true;
+        cur_proc->wants_graphics = true;
+    }
     list_append(win);
+
+    /* Ensure wm_sess_active and window visibility are established before notifying
+     * process scheduler or inspecting workspace focus. */
+    if (!wm_sess_active) {
+        wm_session_start();
+    }
+    process_on_wm_window_created(cur_proc);
+    if (wm_sess_active && !vga_is_graphics_mode() && process_wm_has_focus()) {
+        vga_set_mode_13h_hardware();
+        vga_gfx_init_default_palette();
+        mouse_set_bounds_from_display();
+        wm_invalidate_all();
+    }
+
     wm_unlock();
     return win;
 }
@@ -1066,6 +1078,39 @@ void wm_set_focus(wm_window_t *win) {
     if (!win) return;
     wm_lock();
     if (!wm_is_window_valid(win)) {
+        wm_unlock();
+        return;
+    }
+    if (process_is_batch_active() && process_get_separate_windows() &&
+        !wm_window_is_visible_for_fg(win)) {
+        int win_wid = win->window_id;
+        if (win->owner_pid != 0u) {
+            process_t *owner = process_find_by_pid(win->owner_pid);
+            if (owner) win_wid = owner->window_id;
+        }
+        wm_window_t *old_ws = NULL;
+        for (wm_window_t *w = wm_tail; w; w = w->prev) {
+            int wid = w->window_id;
+            if (w->owner_pid != 0u) {
+                process_t *o = process_find_by_pid(w->owner_pid);
+                if (o) wid = o->window_id;
+            }
+            if (wid == win_wid && !w->minimized) {
+                old_ws = w;
+                break;
+            }
+        }
+        if (old_ws != win) {
+            bool prev_dirty = wm_surface_dirty;
+            if (old_ws) {
+                old_ws->dirty = true;
+                wm_push_event(old_ws, WM_EVENT_FOCUS_OUT, 0);
+            }
+            list_front(win);
+            wm_surface_dirty = prev_dirty;
+            win->dirty = true;
+            wm_push_event(win, WM_EVENT_FOCUS_IN, 0);
+        }
         wm_unlock();
         return;
     }
@@ -2550,6 +2595,28 @@ static void wm_handle_close_button_click(void) {
     }
 }
 
+static void wm_draw_minimized_tab_icon(uint8_t *bb, int bw, int bh, int ix, int iy) {
+    /* Downward arrow indicating minimized-to-taskbar state */
+    wm_buf_put_pixel(bb, bw, bh, ix + 3, iy + 0, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 3, iy + 1, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 1, iy + 2, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 3, iy + 2, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 5, iy + 2, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 2, iy + 3, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 3, iy + 3, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 4, iy + 3, WIN_CLR_DKSHADOW);
+    wm_buf_put_pixel(bb, bw, bh, ix + 3, iy + 4, WIN_CLR_DKSHADOW);
+
+    /* Mini window emblem underneath the arrow */
+    for (int x = 0; x < 7; x++) {
+        uint8_t top_c = (x == 5) ? WIN_CLR_HILIGHT : WIN_CLR_ACTIVE_TITLE;
+        wm_buf_put_pixel(bb, bw, bh, ix + x, iy + 6, top_c);
+        uint8_t mid_c = (x == 0 || x == 6) ? WIN_CLR_DKSHADOW : WIN_CLR_HILIGHT;
+        wm_buf_put_pixel(bb, bw, bh, ix + x, iy + 7, mid_c);
+        wm_buf_put_pixel(bb, bw, bh, ix + x, iy + 8, WIN_CLR_DKSHADOW);
+    }
+}
+
 static void draw_taskbar(uint8_t *bb, int bw, int bh) {
     (void)wm_refresh_clock_text();
     wm_taskbar_layout_t tb;
@@ -2590,38 +2657,29 @@ static void draw_taskbar(uint8_t *bb, int bw, int bh) {
         }
 
         int close_pad = wm_window_has_close_button(w) ? 10 : 2;
-        int max_tab_chars = (tab_w - 2 - close_pad) / 6;
+        int avail_px = tab_w - 2 - close_pad;
+        bool show_min_badge = (w->minimized && avail_px >= 16);
+        int text_x = tx + 2;
+        if (show_min_badge) {
+            wm_draw_minimized_tab_icon(bb, bw, bh, tx + 2, ty + 4);
+            text_x += 9;
+            avail_px -= 9;
+        }
+        int max_tab_chars = avail_px / 6;
         if (max_tab_chars < 1) max_tab_chars = 1;
         const char *src_title = w->title ? w->title : "Win";
         uint8_t text_color = is_active ? WIN_CLR_ACTIVE_TEXT : (w->minimized ? WIN_CLR_SHADOW : WIN_CLR_DKSHADOW);
 
-        int vis_title_chars = (w->minimized && max_tab_chars > 1) ? (max_tab_chars - 1) : max_tab_chars;
-        if (vis_title_chars < 1) vis_title_chars = 1;
-
         size_t title_cp_cnt = wm_utf8_char_count(src_title);
-        if ((int)title_cp_cnt > vis_title_chars) {
+        if ((int)title_cp_cnt > max_tab_chars) {
             s_tb_tabs_overflow = true;
         }
 
         uint32_t now = timer_millis();
         uint32_t tab_marquee_off = now / 180u;
-        char *scrolled_title = wm_make_marquee_utf8_alloc(src_title, vis_title_chars, tab_marquee_off);
+        char *scrolled_title = wm_make_marquee_utf8_alloc(src_title, max_tab_chars, tab_marquee_off);
         if (scrolled_title) {
-            if (w->minimized && max_tab_chars > 1) {
-                size_t st_len = strlen(scrolled_title);
-                char *min_buf = (char *)kmalloc(st_len + 2u);
-                if (min_buf) {
-                    min_buf[0] = '_';
-                    if (st_len > 0u) memcpy(min_buf + 1, scrolled_title, st_len);
-                    min_buf[1u + st_len] = '\0';
-                    wm_buf_draw_string(bb, bw, bh, tx + 2, ty + 5, min_buf, text_color);
-                    kfree(min_buf);
-                } else {
-                    wm_buf_draw_string(bb, bw, bh, tx + 2, ty + 5, scrolled_title, text_color);
-                }
-            } else {
-                wm_buf_draw_string(bb, bw, bh, tx + 2, ty + 5, scrolled_title, text_color);
-            }
+            wm_buf_draw_string(bb, bw, bh, text_x, ty + 5, scrolled_title, text_color);
             kfree(scrolled_title);
         }
 
@@ -4318,7 +4376,7 @@ rgba64f_general:
     s_wm_dirty_updates++;
     s_wm_pixels_converted += (uint64_t)(conv_x1 - conv_x0) * (uint64_t)(conv_y1 - conv_y0);
 
-    if (wm_sess_active &&
+    if (wm_sess_active && !win->minimized &&
         process_is_foreground() && wm_window_is_visible_for_fg(win)) {
         volatile void *hw_fb = NULL;
         int hw_w = 0, hw_h = 0, hw_bpp = 8;
@@ -5118,11 +5176,15 @@ void wm_compositor_tick(void) {
                             }
                             if (w->minimized) {
                                 w->minimized = false;
+                                wm_surface_dirty = true;
+                                s_taskbar_dirty = true;
                                 wm_set_focus(w);
                             } else if (w != wm_get_focused()) {
                                 wm_set_focus(w);
                             } else {
                                 w->minimized = true;
+                                wm_surface_dirty = true;
+                                s_taskbar_dirty = true;
                                 for (wm_window_t *pw = wm_tail; pw; pw = pw->prev) {
                                     if (wm_window_is_visible_for_fg(pw) && !pw->minimized) {
                                         wm_set_focus(pw);

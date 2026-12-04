@@ -263,7 +263,8 @@ static inline void vga_gfx_invalidate_hw_shadow(void) {
     s_hw_shadow_fb = NULL;
 }
 
-static spinlock_t s_vga_gfx_lock = {0};
+static volatile uint32_t s_vga_owner_cpu = 0xFFFFFFFFu;
+static volatile int32_t  s_vga_lock_depth = 0;
 static uint32_t *s_headless_fb = NULL;
 static size_t    s_headless_cap = 0u;
 static int       s_headless_w = 0, s_headless_h = 0;
@@ -271,14 +272,25 @@ static bool      s_headless_active = false;
 
 static void vga_gfx_lock(void) {
     for (;;) {
-        smp_preempt_disable();
-        if (spin_trylock(&s_vga_gfx_lock)) {
+        ipo_reg_t flags = irq_save();
+        uint32_t cpu = smp_get_current_cpu_id();
+        if (__atomic_load_n(&s_vga_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+            __atomic_add_fetch(&s_vga_lock_depth, 1, __ATOMIC_RELAXED);
+            irq_restore(flags);
             return;
         }
-        smp_preempt_enable();
+        uint32_t expected = 0xFFFFFFFFu;
+        if (__atomic_compare_exchange_n(&s_vga_owner_cpu, &expected, cpu,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_vga_lock_depth, 1, __ATOMIC_RELEASE);
+            smp_preempt_disable();
+            irq_restore(flags);
+            return;
+        }
+        irq_restore(flags);
         if (arch_irq_is_enabled() && process_get_current() != NULL &&
             !smp_is_preempt_disabled() && !wm_is_locked_by_current_cpu() &&
-            !putchar_is_locked() && !ipo_fs_is_locked()) {
+            !putchar_is_locked() && !ipo_fs_is_locked() && !process_in_ws_switch()) {
             process_yield_kernel();
         } else {
             __asm__ volatile("pause" ::: "memory");
@@ -287,8 +299,31 @@ static void vga_gfx_lock(void) {
 }
 
 static void vga_gfx_unlock(void) {
-    spin_unlock(&s_vga_gfx_lock);
-    smp_preempt_enable();
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_vga_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        int32_t depth = __atomic_sub_fetch(&s_vga_lock_depth, 1, __ATOMIC_ACQ_REL);
+        if (depth <= 0) {
+            __atomic_store_n(&s_vga_lock_depth, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_vga_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            smp_preempt_enable();
+        }
+    }
+    irq_restore(flags);
+}
+
+void vga_gfx_force_unlock_self(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_vga_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        bool was_locked = (__atomic_load_n(&s_vga_lock_depth, __ATOMIC_ACQUIRE) > 0);
+        __atomic_store_n(&s_vga_lock_depth, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_vga_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        if (was_locked) {
+            smp_preempt_enable();
+        }
+    }
+    irq_restore(flags);
 }
 
 static bool vga_legacy_hw_present(void) {
@@ -555,7 +590,7 @@ static bool vga_bga_matches_request(int req_w, int req_h) {
     return actual_w == req_w || (req_w >= 8 && actual_w == (req_w & ~7));
 }
 
-void vga_set_mode_13h_hardware(void) {
+static void vga_set_mode_13h_hardware_locked(void) {
     if (!s_gfx_initialized || requested_gfx_width <= 0 || requested_gfx_height <= 0) {
         vga_gfx_init();
     }
@@ -755,7 +790,13 @@ void vga_set_mode_13h_hardware(void) {
     mouse_set_bounds_from_display();
 }
 
-void vga_set_mode_text_hardware(void) {
+void vga_set_mode_13h_hardware(void) {
+    vga_gfx_lock();
+    vga_set_mode_13h_hardware_locked();
+    vga_gfx_unlock();
+}
+
+static void vga_set_mode_text_hardware_locked(void) {
     vga_gfx_invalidate_hw_shadow();
     bool was_gfx = is_gfx || vbe_bga_is_enabled() || s_vgpu_active || s_headless_active;
     serial_printf("[vga] text hardware mode set (is_gfx=%d)\n", (int)is_gfx);
@@ -923,6 +964,12 @@ void vga_set_mode_text_hardware(void) {
     mouse_set_bounds_from_display();
 }
 
+void vga_set_mode_text_hardware(void) {
+    vga_gfx_lock();
+    vga_set_mode_text_hardware_locked();
+    vga_gfx_unlock();
+}
+
 bool vga_is_graphics_mode(void) {
     if (vbe_bga_is_enabled() || s_vgpu_active || s_headless_active) return true;
     return is_gfx;
@@ -1016,17 +1063,19 @@ static bool vga_gfx_parse_dec_u64_sat(const char *s, uint64_t *out_val) {
 void vga_gfx_reset_default_resolution(void) {
     if (!s_gfx_initialized) vga_gfx_init();
     bool output_was_active = vga_is_graphics_mode() || vbe_bga_is_enabled();
+    bool notify_wm = false;
     vga_gfx_lock();
     s_user_locked_resolution = false;
     vga_gfx_clear_res_strs();
     vga_gfx_reset_requested_to_terminal();
     if (output_was_active && process_is_foreground()) {
         vga_set_mode_13h_hardware();
-        if (wm_session_active()) {
-            wm_on_resolution_changed();
-        }
+        notify_wm = wm_session_active();
     }
     vga_gfx_unlock();
+    if (notify_wm) {
+        wm_on_resolution_changed();
+    }
 }
 
 static bool vga_gfx_apply_resolution_common(const char *w_str, const char *h_str,
@@ -1062,10 +1111,11 @@ static bool vga_gfx_apply_resolution_common(const char *w_str, const char *h_str
         bool ok = vbe_bga_is_enabled() || s_vgpu_active || s_headless_active ||
                   (hw_w == vga_gfx_get_mode13h_width() &&
                    hw_h == vga_gfx_get_mode13h_height());
-        if (wm_session_active()) {
+        bool notify_wm = wm_session_active();
+        vga_gfx_unlock();
+        if (notify_wm) {
             wm_on_resolution_changed();
         }
-        vga_gfx_unlock();
         return ok;
     }
     vga_gfx_unlock();
@@ -1249,9 +1299,11 @@ void vga_gfx_restore_palette(const uint8_t *dac768) {
         vga_gfx_init_default_palette();
         return;
     }
+    vga_gfx_lock();
     for (int i = 0; i < 256; i++) {
         vga_dac_write_entry((uint8_t)i, dac768[i * 3 + 0], dac768[i * 3 + 1], dac768[i * 3 + 2]);
     }
+    vga_gfx_unlock();
 }
 
 const uint32_t *vga_gfx_get_palette_xrgb8888(void) {
@@ -1285,10 +1337,15 @@ void vga_gfx_set_palette(uint8_t idx, uint8_t r, uint8_t g, uint8_t b) {
     }
     if (!process_is_foreground()) return;
     if (wm_session_active() && cur && cur->is_wm_app) return;
-    vga_dac_write_entry(idx, r, g, b);
+    vga_gfx_lock();
+    if (process_is_foreground()) {
+        vga_dac_write_entry(idx, r, g, b);
+    }
+    vga_gfx_unlock();
 }
 
 void vga_gfx_init_default_palette(void) {
+    vga_gfx_lock();
     /* 16 standard colors */
     vga_dac_write_entry(0,  0,  0,  0);
     vga_dac_write_entry(1,  0,  0, 42);
@@ -1325,6 +1382,7 @@ void vga_gfx_init_default_palette(void) {
             }
         }
     }
+    vga_gfx_unlock();
 }
 
 static void vga_mmio_write_row(volatile uint8_t *dst, const uint8_t *src, size_t len) {
@@ -1622,13 +1680,15 @@ bool vga_gfx_set_mode_ex(int width, int height, int bpp) {
     requested_gfx_height = height;
     requested_gfx_bpp = bpp;
     s_resolution_configured = true;
+    bool notify_wm = false;
     if ((vga_is_graphics_mode() || vbe_bga_is_enabled()) && process_is_foreground()) {
         vga_set_mode_13h_hardware();
-        if (wm_session_active()) {
-            wm_on_resolution_changed();
-        }
+        notify_wm = wm_session_active();
     }
     vga_gfx_unlock();
+    if (notify_wm) {
+        wm_on_resolution_changed();
+    }
     return true;
 }
 

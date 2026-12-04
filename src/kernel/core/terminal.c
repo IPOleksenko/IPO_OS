@@ -3929,7 +3929,8 @@ void terminal_auto_scroll(void) {
     }
 
     if (process_is_batch_active() && process_get_separate_windows()) {
-        process_t *fg = process_get_foreground();
+        process_t *fg = process_get_displayed_foreground();
+        if (!fg) fg = process_get_foreground();
         if (fg && fg->text_vram_backup) {
             memcpy(fg->text_vram_backup, (const void *)vga, (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT * sizeof(uint16_t));
         }

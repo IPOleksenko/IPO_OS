@@ -186,10 +186,7 @@ void hot_key_handler(uint8_t scancode) {
 static bool e0_prefix = false;
 static bool layout_switch_triggered = false;
 
-void keyboard_clear_key_state(void) {
-    if (process_is_batch_active() && !process_is_foreground()) {
-        return;
-    }
+static void keymap_clear_key_state_internal(void) {
     if (key_state && key_state_cap > 0) {
         memset(key_state, 0, key_state_cap * sizeof(bool));
     }
@@ -203,6 +200,37 @@ void keyboard_clear_key_state(void) {
     layout_switch_triggered = false;
     input_ext_clear_key_state();
     driver_clear_key_state();
+}
+
+void keyboard_clear_key_state(void) {
+    if (process_is_batch_active() && !process_is_foreground()) {
+        return;
+    }
+    keymap_clear_key_state_internal();
+}
+
+void keyboard_clear_key_state_force(void) {
+    keymap_clear_key_state_internal();
+}
+
+void keyboard_set_held_modifiers(bool lctrl, bool rctrl,
+                                 bool lshift, bool rshift,
+                                 bool lalt, bool ralt) {
+    key_state_ensure_capacity(0x38u);
+    if (key_state) {
+        if (SC_PRESS_CTRL < key_state_cap)        key_state[SC_PRESS_CTRL] = lctrl;
+        if (SC_PRESS_LEFT_SHIFT < key_state_cap)  key_state[SC_PRESS_LEFT_SHIFT] = lshift;
+        if (SC_PRESS_RIGHT_SHIFT < key_state_cap) key_state[SC_PRESS_RIGHT_SHIFT] = rshift;
+        if (SC_PRESS_ALT < key_state_cap)         key_state[SC_PRESS_ALT] = (lalt || ralt);
+    } else {
+        early_key_set(SC_PRESS_CTRL, lctrl);
+        early_key_set(SC_PRESS_LEFT_SHIFT, lshift);
+        early_key_set(SC_PRESS_RIGHT_SHIFT, rshift);
+        early_key_set(SC_PRESS_ALT, (lalt || ralt));
+    }
+    right_ctrl_pressed = rctrl;
+    shift_mode = (lshift || rshift);
+    input_ext_set_held_modifiers(lctrl, rctrl, lshift, rshift, lalt, ralt);
 }
 
 void update_hot_key_state(uint8_t scancode) {
