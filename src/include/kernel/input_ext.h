@@ -205,6 +205,9 @@ typedef struct {
 void input_ext_init(void);
 void input_ext_cleanup_pid(uint32_t pid);
 void input_ext_clear_key_state(void);
+void input_ext_set_held_modifiers(bool lctrl, bool rctrl,
+                                  bool lshift, bool rshift,
+                                  bool lalt, bool ralt);
 
 void ipo_key_decoder_reset(ipo_key_decoder_t *dec);
 void ipo_key_decoder_free(ipo_key_decoder_t *dec);

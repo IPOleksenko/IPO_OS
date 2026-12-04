@@ -122,13 +122,13 @@ static uint16_t putchar_render_glyph(process_t *curr, bool has_virtual, bool is_
 
 static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg, uint8_t bg,
                                     bool capture_buf) {
+    ipo_reg_t irq_flags = acquire_output_lock();
+
     process_t *curr = process_get_current();
     bool has_virtual = (process_get_separate_windows() && curr != NULL && curr->text_vram_backup != NULL);
     process_t *active_disp = process_get_separate_windows() ? process_get_displayed_foreground() : process_get_foreground();
     bool is_fg = (!has_virtual || curr == active_disp ||
                   (curr != NULL && active_disp != NULL && curr->window_id == active_disp->window_id));
-
-    ipo_reg_t irq_flags = acquire_output_lock();
 
     if (capture_buf && process_is_batch_active() && curr && !curr->wants_graphics && !curr->is_wm_app) {
         process_append_text_output(curr, str, len);

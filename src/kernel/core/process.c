@@ -782,6 +782,60 @@ process_t *process_get_foreground(void) {
 }
 
 static volatile int s_ws_switch_depth = 0;
+static volatile uint32_t s_ws_lock_owner_cpu = 0xFFFFFFFFu;
+static volatile int32_t  s_ws_lock_depth = 0;
+
+static void ws_switch_lock(void) {
+    wm_acquire_lock();
+    for (;;) {
+        ipo_reg_t flags = irq_save();
+        uint32_t cpu = smp_get_current_cpu_id();
+        if (__atomic_load_n(&s_ws_lock_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+            __atomic_add_fetch(&s_ws_lock_depth, 1, __ATOMIC_RELAXED);
+            irq_restore(flags);
+            return;
+        }
+        uint32_t expected = 0xFFFFFFFFu;
+        if (__atomic_compare_exchange_n(&s_ws_lock_owner_cpu, &expected, cpu,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_ws_lock_depth, 1, __ATOMIC_RELEASE);
+            smp_preempt_disable();
+            irq_restore(flags);
+            return;
+        }
+        irq_restore(flags);
+        arch_cpu_pause();
+    }
+}
+
+static void ws_switch_unlock(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_ws_lock_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        int32_t depth = __atomic_sub_fetch(&s_ws_lock_depth, 1, __ATOMIC_ACQ_REL);
+        if (depth <= 0) {
+            __atomic_store_n(&s_ws_lock_depth, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_ws_lock_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+            smp_preempt_enable();
+        }
+    }
+    irq_restore(flags);
+    wm_release_lock();
+}
+
+static void ws_switch_force_unlock_self(void) {
+    ipo_reg_t flags = irq_save();
+    uint32_t cpu = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_ws_lock_owner_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        bool was_locked = (__atomic_load_n(&s_ws_lock_depth, __ATOMIC_ACQUIRE) > 0);
+        __atomic_store_n(&s_ws_lock_depth, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_ws_lock_owner_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+        if (was_locked) {
+            smp_preempt_enable();
+        }
+    }
+    irq_restore(flags);
+}
 
 bool process_in_ws_switch(void) {
     return __atomic_load_n(&s_ws_switch_depth, __ATOMIC_ACQUIRE) > 0;
@@ -791,14 +845,17 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
     if (old_fg == new_fg) return;
     if (!process_get_separate_windows()) return;
 
+    process_shared_ctx_t *ctx = process_get_shared_context();
+
     /* Same workspace shares screen state; skip mode switch and VRAM swap. */
     if (old_fg && new_fg && old_fg->window_id == new_fg->window_id) {
+        batch_foreground_proc = new_fg;
         batch_displayed_fg = new_fg;
-        process_shared_ctx_t *ctx = process_get_shared_context();
         if (ctx && ctx->magic == PROCESS_SHARED_MAGIC) {
+            ctx->batch_foreground_proc = new_fg;
             ctx->batch_displayed_fg = new_fg;
         }
-        process_sync_shared_context();
+        process_sync_shared_context_ex(true);
         if (wm_session_active() && (new_fg->is_wm_app || workspace_has_wm_or_bridge(new_fg->window_id))) {
             wm_focus_window_for_pid(new_fg->pid);
             wm_invalidate_all();
@@ -810,12 +867,8 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
                   old_fg ? old_fg->name : "none",
                   new_fg ? new_fg->name : "none");
 
-    keyboard_clear_key_state();
-    keyboard_flush_hardware();
-    keyboard_flush_queue();
-    keyboard_flush_app_queue();
-
-    /* Save outgoing screen state */
+    /* Save outgoing screen state before flipping batch_displayed_fg or VGA mode */
+    bool published_under_lock = false;
     if (old_fg && !old_fg->completed_and_acknowledged) {
         bool old_uses_wm = old_fg->is_wm_app ||
                            workspace_has_wm_or_bridge(old_fg->window_id);
@@ -854,27 +907,41 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
                 }
             }
             process_sync_workspace_text_state(old_fg);
-        } else {
-            if (old_fg->scroll_bottom_count > 0) {
-                terminal_return_to_present();
+        } else if (!vga_is_graphics_mode()) {
+            ipo_reg_t out_flags = putchar_acquire_lock();
+            if (!vga_is_graphics_mode()) {
+                if (old_fg->scroll_bottom_count > 0) {
+                    terminal_return_to_present();
+                }
+                if (old_fg->text_vram_backup) {
+                    memcpy(old_fg->text_vram_backup, (const void *)VGA_MEMORY, (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT * sizeof(uint16_t));
+                    old_fg->text_cursor_pos = vga_get_cursor_position();
+                    old_fg->text_cursor_visible = vga_is_cursor_visible();
+                    process_sync_workspace_text_state(old_fg);
+                }
             }
-            if (old_fg->text_vram_backup) {
-                memcpy(old_fg->text_vram_backup, (const void *)VGA_MEMORY, (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT * sizeof(uint16_t));
-                old_fg->text_cursor_pos = vga_get_cursor_position();
-                old_fg->text_cursor_visible = vga_is_cursor_visible();
-                process_sync_workspace_text_state(old_fg);
+            batch_foreground_proc = new_fg;
+            batch_displayed_fg = new_fg;
+            if (ctx && ctx->magic == PROCESS_SHARED_MAGIC) {
+                ctx->batch_foreground_proc = new_fg;
+                ctx->batch_displayed_fg = new_fg;
             }
+            published_under_lock = true;
+            putchar_release_lock(out_flags);
         }
     }
 
-    /* Publish the new workspace before callbacks such as wm_set_focus can
-       call process_set_foreground() again. */
-    process_shared_ctx_t *ctx = process_get_shared_context();
-    if (ctx && ctx->magic == PROCESS_SHARED_MAGIC) {
-        ctx->batch_displayed_fg = new_fg;
+    if (!published_under_lock) {
+        batch_foreground_proc = new_fg;
+        batch_displayed_fg = new_fg;
+        if (ctx && ctx->magic == PROCESS_SHARED_MAGIC) {
+            ctx->batch_foreground_proc = new_fg;
+            ctx->batch_displayed_fg = new_fg;
+        }
     }
-    batch_displayed_fg = new_fg;
-    process_sync_shared_context();
+    process_sync_shared_context_ex(true);
+
+    keyboard_reset_for_ws_switch();
 
     /* Restore incoming screen state */
     if (new_fg == NULL) {
@@ -925,6 +992,7 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
                 mouse_set_bounds_from_display();
             }
             if (new_fg->text_vram_backup) {
+                ipo_reg_t out_flags = putchar_acquire_lock();
                 memcpy((void *)VGA_MEMORY, new_fg->text_vram_backup, (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT * sizeof(uint16_t));
                 vga_set_cursor(new_fg->text_cursor_pos);
                 if (new_fg->text_cursor_visible) {
@@ -932,6 +1000,7 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
                 } else {
                     vga_hide_cursor();
                 }
+                putchar_release_lock(out_flags);
             }
         }
     }
@@ -940,15 +1009,16 @@ static void process_switch_workspace_screen_impl(process_t *old_fg, process_t *n
 
 static void process_switch_workspace_screen(process_t *old_fg, process_t *new_fg) {
     if (old_fg == new_fg || !process_get_separate_windows()) return;
+    ws_switch_lock();
     __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
     process_switch_workspace_screen_impl(old_fg, new_fg);
     __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+    ws_switch_unlock();
 }
 
 void process_set_foreground(process_t *proc) {
     if (!proc) return;
-    batch_foreground_proc = proc;
-    process_sync_shared_context();
+    ws_switch_lock();
     if (process_is_batch_active()) {
         for (int i = 0; i < batch_proc_count; i++) {
             if (batch_procs && batch_procs[i] == proc) {
@@ -959,12 +1029,25 @@ void process_set_foreground(process_t *proc) {
         }
         if (process_get_separate_windows()) {
             process_shared_ctx_t *ctx = process_get_shared_context();
-            process_t *cur_disp = (ctx && ctx->magic == PROCESS_SHARED_MAGIC) ? ctx->batch_displayed_fg : batch_displayed_fg;
+            process_t *cur_disp = (ctx && ctx->magic == PROCESS_SHARED_MAGIC && ctx->batch_displayed_fg)
+                                  ? ctx->batch_displayed_fg : batch_displayed_fg;
             if (cur_disp != proc) {
-                process_switch_workspace_screen(cur_disp, proc);
+                __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+                process_switch_workspace_screen_impl(cur_disp, proc);
+                __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+            } else {
+                batch_foreground_proc = proc;
+                process_sync_shared_context_ex(true);
             }
+        } else {
+            batch_foreground_proc = proc;
+            process_sync_shared_context_ex(true);
         }
+    } else {
+        batch_foreground_proc = proc;
+        process_sync_shared_context_ex(true);
     }
+    ws_switch_unlock();
 }
 
 bool process_is_batch_active(void) {
@@ -1105,8 +1188,7 @@ static void process_switch_foreground_step_impl(int step) {
             mouse_set_bounds_from_display();
             wm_invalidate_all();
         }
-        process_sync_shared_context();
-        process_yield_kernel();
+        process_sync_shared_context_ex(true);
         return;
     }
     process_t *cur_fg = process_get_foreground();
@@ -1168,9 +1250,11 @@ static void process_switch_foreground_step_impl(int step) {
 
 static void process_switch_foreground_step(int step) {
     if (!batch_active || batch_proc_count <= 1) return;
+    ws_switch_lock();
     __atomic_add_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
     process_switch_foreground_step_impl(step);
     __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+    ws_switch_unlock();
     process_yield_kernel();
 }
 
@@ -1180,12 +1264,15 @@ void process_maybe_auto_focus_gfx(process_t *proc) {
     if (!proc || !batch_active || !batch_separate_windows) {
         return;
     }
+    ws_switch_lock();
     process_t *fg = process_get_foreground();
     if (!fg) {
         process_set_foreground(proc);
+        ws_switch_unlock();
         return;
     }
     if (__atomic_load_n(&s_batch_user_selected_ws, __ATOMIC_ACQUIRE)) {
+        ws_switch_unlock();
         return;
     }
     if (proc->window_id != fg->window_id &&
@@ -1193,6 +1280,7 @@ void process_maybe_auto_focus_gfx(process_t *proc) {
         !workspace_wants_graphics(fg->window_id)) {
         process_set_foreground(proc);
     }
+    ws_switch_unlock();
 }
 
 void process_request_ws_switch(int step) {
@@ -1269,11 +1357,19 @@ void process_switch_foreground_prev(void) {
 void process_switch_foreground_to_workspace(int target_wid) {
     if (!batch_active || batch_proc_count <= 1) return;
     if (!batch_separate_windows) return;
+
+    ws_switch_lock();
     process_t *cur_fg = process_get_foreground();
-    if (cur_fg && cur_fg->window_id == target_wid) return;
+    if (cur_fg && cur_fg->window_id == target_wid) {
+        ws_switch_unlock();
+        return;
+    }
 
     process_t *target_proc = pick_workspace_active_proc(target_wid);
-    if (!target_proc) return;
+    if (!target_proc) {
+        ws_switch_unlock();
+        return;
+    }
 
     serial_printf("[proc] switch_to_workspace: %s (win %d) -> %s (win %d)\n",
         cur_fg ? cur_fg->name : "none",
@@ -1289,6 +1385,7 @@ void process_switch_foreground_to_workspace(int target_wid) {
         wm_invalidate_all();
     }
     __atomic_sub_fetch(&s_ws_switch_depth, 1, __ATOMIC_ACQ_REL);
+    ws_switch_unlock();
     process_yield_kernel();
 }
 
@@ -1456,22 +1553,20 @@ bool process_is_foreground(void) {
         return true;
     }
     process_t *cur = process_get_current();
+    if (batch_separate_windows) {
+        process_t *fg = process_get_displayed_foreground();
+        if (!fg) fg = process_get_foreground();
+        if (!fg || !cur) return true;
+        return (cur == fg || cur->window_id == fg->window_id);
+    }
     if (process_wm_has_focus()) {
         if (!cur) return false;
         return (cur->is_wm_app || cur->wants_graphics);
     }
-    if (!batch_separate_windows) {
-        if (cur && (cur->is_wm_app || cur->wants_graphics)) {
-            return false;
-        }
-        return true;
+    if (cur && (cur->is_wm_app || cur->wants_graphics)) {
+        return false;
     }
-    process_t *fg = process_get_displayed_foreground();
-    if (!fg) fg = process_get_foreground();
-    if (!fg || !cur) return true;
-    if (cur == fg) return true;
-    if (cur->window_id == fg->window_id) return true;
-    return false;
+    return true;
 }
 
 void process_yield(void) {
@@ -4818,6 +4913,8 @@ void process_emergency_crash_exit(void) {
     ipc_force_unlock();
     ipo_fs_force_unlock_self();
     audio_force_unlock();
+    vga_gfx_force_unlock_self();
+    ws_switch_force_unlock_self();
     wm_force_unlock_self();
     virtio_gpu_force_unlock_self();
     process_t *proc = process_cur_slot();
@@ -5642,8 +5739,7 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         spin_unlock_irqrestore(&s_sched_lock, sflags);
     }
     process_ensure_cpu_sched();
-    process_sync_shared_context();
-    process_signal_ap_work_available();
+    process_sync_shared_context_ex(true);
     bool had_graphics = false;
     for (int i = 0; i < count; i++) {
         if (procs[i] && procs[i]->wants_graphics) {
@@ -5711,10 +5807,13 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         process_set_foreground(fg_init);
     }
 
-    process_t *last_fg = NULL;
+    process_t *last_fg = process_get_foreground();
     __atomic_store_n(&s_batch_user_selected_ws, false, __ATOMIC_RELEASE);
     system_clear_interrupt();
     bool was_interrupted = false;
+
+    process_sync_shared_context_ex(true);
+    process_signal_ap_work_available();
 
     while (1) {
         if (__atomic_load_n(&s_batch_owner_cpu, __ATOMIC_ACQUIRE) != my_cpu) {
@@ -5813,72 +5912,115 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         }
 
         if (fg != last_fg) {
-            serial_printf("[proc] batch fg changed: %s -> %s (wants_gfx=%d)\n",
-                          last_fg ? last_fg->name : "none",
-                          fg ? fg->name : "none",
-                          fg ? (int)fg->wants_graphics : -1);
-            if (fg && fg != batch_displayed_fg) {
-                process_set_foreground(fg);
-            }
-
-            if (fg == NULL) {
-                keyboard_set_app_input_mode(false);
-                if (!old_batch_active && !batch_wm_was_active &&
-                    wm_session_active() && wm_get_window_count() == 0) {
-                    wm_session_stop();
-                } else if (process_wm_has_focus()) {
-                    vga_set_mode_13h_hardware();
-                    vga_gfx_init_default_palette();
-                    mouse_set_bounds_from_display();
-                    wm_invalidate_all();
-                } else if (vga_is_graphics_mode()) {
-                    vga_set_mode_text_hardware();
-                    mouse_set_bounds_from_display();
+            ws_switch_lock();
+            fg = process_get_foreground();
+            if (fg != last_fg) {
+                fg_ws_has_wm = fg ? (workspace_has_wm_or_bridge(fg->window_id) ||
+                                      (fg->is_wm_app && process_proc_wants_active_gfx(fg))) : false;
+                fg_ws_wants_gfx = fg ? (process_proc_wants_active_gfx(fg) ||
+                                        workspace_wants_graphics(fg->window_id)) : false;
+                serial_printf("[proc] batch fg changed: %s -> %s (wants_gfx=%d)\n",
+                              last_fg ? last_fg->name : "none",
+                              fg ? fg->name : "none",
+                              fg ? (int)fg->wants_graphics : -1);
+                bool switched_disp = false;
+                if (fg && fg != batch_displayed_fg) {
+                    process_set_foreground(fg);
+                    switched_disp = true;
                 }
-            } else {
-                fg->waiting_for_input = false;
-                keyboard_set_app_input_mode(true);
-                if (process_wm_has_focus() && (fg_ws_has_wm || !process_get_separate_windows())) {
-                    vga_set_mode_13h_hardware();
+
+                if (fg == NULL) {
+                    keyboard_set_app_input_mode(false);
+                    if (!old_batch_active && !batch_wm_was_active &&
+                        wm_session_active() && wm_get_window_count() == 0) {
+                        wm_session_stop();
+                    } else if (process_wm_has_focus()) {
+                        vga_set_mode_13h_hardware();
+                        vga_gfx_init_default_palette();
+                        mouse_set_bounds_from_display();
+                        wm_invalidate_all();
+                    } else if (vga_is_graphics_mode()) {
+                        vga_set_mode_text_hardware();
+                        mouse_set_bounds_from_display();
+                    }
+                } else {
+                    fg->waiting_for_input = false;
+                    keyboard_set_app_input_mode(true);
+                    if (!separate_windows) {
+                        if (process_wm_has_focus() && (fg_ws_has_wm || !process_get_separate_windows())) {
+                            vga_set_mode_13h_hardware();
+                            vga_gfx_init_default_palette();
+                            mouse_set_bounds_from_display();
+                            wm_focus_window_for_pid(fg->pid);
+                            wm_invalidate_all();
+                            wm_compositor_tick();
+                        } else if (!fg_ws_wants_gfx && !process_wm_has_focus() && vga_is_graphics_mode()) {
+                            vga_set_mode_text_hardware();
+                            dynamic_keymap_reapply_fonts();
+                            mouse_set_bounds_from_display();
+                        }
+                    } else if (!switched_disp) {
+                        if (process_wm_has_focus() && fg_ws_has_wm && !vga_is_graphics_mode()) {
+                            vga_set_mode_13h_hardware();
+                            vga_gfx_init_default_palette();
+                            mouse_set_bounds_from_display();
+                            wm_focus_window_for_pid(fg->pid);
+                            wm_invalidate_all();
+                            wm_compositor_tick();
+                        } else if (!fg_ws_wants_gfx && !process_wm_has_focus() && vga_is_graphics_mode()) {
+                            vga_set_mode_text_hardware();
+                            dynamic_keymap_reapply_fonts();
+                            mouse_set_bounds_from_display();
+                            if (fg->text_vram_backup) {
+                                ipo_reg_t out_flags = putchar_acquire_lock();
+                                memcpy((void *)VGA_MEMORY, fg->text_vram_backup, (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT * sizeof(uint16_t));
+                                vga_set_cursor(fg->text_cursor_pos);
+                                if (fg->text_cursor_visible) vga_show_cursor(); else vga_hide_cursor();
+                                putchar_release_lock(out_flags);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < count; i++) {
+                        if (procs[i] == fg) {
+                            batch_current_idx = i;
+                            break;
+                        }
+                    }
+                }
+                last_fg = fg;
+            }
+            ws_switch_unlock();
+        } else if (fg && fg_ws_wants_gfx && !vga_is_graphics_mode() &&
+                   (!batch_shared_console_view || separate_windows)) {
+            ws_switch_lock();
+            fg = process_get_foreground();
+            fg_ws_has_wm = fg ? (workspace_has_wm_or_bridge(fg->window_id) ||
+                                  (fg->is_wm_app && process_proc_wants_active_gfx(fg))) : false;
+            fg_ws_wants_gfx = fg ? (process_proc_wants_active_gfx(fg) ||
+                                    workspace_wants_graphics(fg->window_id)) : false;
+            if (fg && fg == last_fg && fg_ws_wants_gfx && !vga_is_graphics_mode() &&
+                (!batch_shared_console_view || separate_windows)) {
+                /* Switch to graphics mode if the foreground switched to WM/graphics after launch. */
+                vga_set_mode_13h_hardware();
+                if (fg_ws_has_wm || (!process_get_separate_windows() && process_wm_has_focus())) {
                     vga_gfx_init_default_palette();
                     mouse_set_bounds_from_display();
                     wm_focus_window_for_pid(fg->pid);
                     wm_invalidate_all();
                     wm_compositor_tick();
-                } else if (!fg_ws_wants_gfx && !process_wm_has_focus() && vga_is_graphics_mode()) {
-                    vga_set_mode_text_hardware();
-                    dynamic_keymap_reapply_fonts();
+                } else if (!fg->is_wm_app) {
+                    vga_gfx_restore_palette(fg->gfx_palette_backup);
                     mouse_set_bounds_from_display();
-                }
-                for (int i = 0; i < count; i++) {
-                    if (procs[i] == fg) {
-                        batch_current_idx = i;
-                        break;
+                    if (fg->gfx_vram_backup &&
+                        fg->gfx_vram_backup_w > 0 &&
+                        fg->gfx_vram_backup_h > 0) {
+                        vga_gfx_blit_hardware(fg->gfx_vram_backup, true,
+                                              fg->gfx_vram_backup_w,
+                                              fg->gfx_vram_backup_h);
                     }
                 }
             }
-            last_fg = fg;
-        } else if (fg && fg_ws_wants_gfx && !vga_is_graphics_mode() &&
-                   (!batch_shared_console_view || separate_windows)) {
-            /* Switch to graphics mode if the foreground switched to WM/graphics after launch. */
-            vga_set_mode_13h_hardware();
-            if (fg_ws_has_wm || (!process_get_separate_windows() && process_wm_has_focus())) {
-                vga_gfx_init_default_palette();
-                mouse_set_bounds_from_display();
-                wm_focus_window_for_pid(fg->pid);
-                wm_invalidate_all();
-                wm_compositor_tick();
-            } else if (!fg->is_wm_app) {
-                vga_gfx_restore_palette(fg->gfx_palette_backup);
-                mouse_set_bounds_from_display();
-                if (fg->gfx_vram_backup &&
-                    fg->gfx_vram_backup_w > 0 &&
-                    fg->gfx_vram_backup_h > 0) {
-                    vga_gfx_blit_hardware(fg->gfx_vram_backup, true,
-                                          fg->gfx_vram_backup_w,
-                                          fg->gfx_vram_backup_h);
-                }
-            }
+            ws_switch_unlock();
         }
 
         int active_count = 0;

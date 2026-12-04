@@ -77,6 +77,7 @@ int  vga_gfx_get_active_bpp(void);
 int  vga_gfx_get_requested_bpp(void);
 
 void vga_gfx_init(void);
+void vga_gfx_force_unlock_self(void);
 void vga_gfx_refresh_virtio_display(void);
 void vga_gfx_get_screen_bounds(int *out_w, int *out_h);
 int  vga_gfx_get_width(void);

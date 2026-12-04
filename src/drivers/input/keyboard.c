@@ -32,6 +32,13 @@ static volatile bool s_kbd_ctrl_c_preempt = false;
 static volatile bool s_irq_lctrl_down = false;
 static volatile bool s_irq_rctrl_down = false;
 static volatile uint8_t s_irq_ext_state = 0u;
+static volatile bool s_phys_lctrl = false;
+static volatile bool s_phys_rctrl = false;
+static volatile bool s_phys_lshift = false;
+static volatile bool s_phys_rshift = false;
+static volatile bool s_phys_lalt = false;
+static volatile bool s_phys_ralt = false;
+static volatile uint8_t s_phys_ext_state = 0u;
 static spinlock_t s_kbd_hw_lock = {0};
 static spinlock_t s_kbd_poll_lock = {0};
 static bool s_kbd_irq_registered = false;
@@ -109,6 +116,87 @@ static inline bool is_background_batch(void) {
 }
 
 static ipo_key_decoder_t s_kbd_decoder = {0};
+
+static void kbd_track_irq_ctrl_byte(uint8_t data) {
+    if (s_irq_ext_state == 0u) {
+        if (data == 0xE0u) {
+            s_irq_ext_state = 1u;
+        } else if (data == 0xE1u) {
+            s_irq_ext_state = 2u;
+        } else if (data == 0x1Du) {
+            s_irq_lctrl_down = true;
+        } else if (data == 0x9Du) {
+            s_irq_lctrl_down = false;
+        }
+    } else if (s_irq_ext_state == 1u) {
+        if (data == 0x1Du) s_irq_rctrl_down = true;
+        else if (data == 0x9Du) s_irq_rctrl_down = false;
+        s_irq_ext_state = 0u;
+    } else {
+        s_irq_ext_state++;
+        if (s_irq_ext_state >= 4u) s_irq_ext_state = 0u;
+    }
+}
+
+static void kbd_track_phys_mods_byte(uint8_t data) {
+    if (data == 0x00u) return;
+    if (s_phys_ext_state == 0u) {
+        if (data == 0xE0u) {
+            s_phys_ext_state = 1u;
+        } else if (data == 0xE1u) {
+            s_phys_ext_state = 2u;
+        } else if (data == 0x1Du) {
+            s_phys_lctrl = true;
+        } else if (data == 0x9Du) {
+            s_phys_lctrl = false;
+        } else if (data == 0x2Au) {
+            s_phys_lshift = true;
+        } else if (data == 0xAAu) {
+            s_phys_lshift = false;
+        } else if (data == 0x36u) {
+            s_phys_rshift = true;
+        } else if (data == 0xB6u) {
+            s_phys_rshift = false;
+        } else if (data == 0x38u) {
+            s_phys_lalt = true;
+        } else if (data == 0xB8u) {
+            s_phys_lalt = false;
+        }
+    } else if (s_phys_ext_state == 1u) {
+        if (data == 0x1Du)      s_phys_rctrl = true;
+        else if (data == 0x9Du) s_phys_rctrl = false;
+        else if (data == 0x38u) s_phys_ralt = true;
+        else if (data == 0xB8u) s_phys_ralt = false;
+        s_phys_ext_state = 0u;
+    } else {
+        s_phys_ext_state++;
+        if (s_phys_ext_state >= 4u) s_phys_ext_state = 0u;
+    }
+}
+
+static void kbd_flush_hw_internal(void) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    while (s_hw_tail != s_hw_head) {
+        hw_ps2_sample_t smp = s_hw_ring[s_hw_tail];
+        s_hw_tail = (s_hw_tail + 1u) % s_hw_ring_cap;
+        if ((smp.status & 0x20u) == 0u && smp.data != 0x00u) {
+            kbd_track_phys_mods_byte(smp.data);
+        }
+    }
+    s_hw_head = 0u;
+    s_hw_tail = 0u;
+    s_kbd_wakeup_pending = false;
+    while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
+        uint8_t status = inb(KBD_STATUS_PORT);
+        if (!(status & KBD_STATUS_OUTPUT_BUFFER)) break;
+        uint8_t data = inb(KBD_DATA_PORT);
+        if ((status & 0x20u) == 0u && data != 0x00u) {
+            kbd_track_irq_ctrl_byte(data);
+            kbd_track_phys_mods_byte(data);
+        }
+    }
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+}
 
 static inline void hw_ring_push_locked(uint8_t status, uint8_t data) {
     if (!s_hw_ring || s_hw_ring_cap == 0u) {
@@ -224,6 +312,16 @@ void keyboard_init(void) {
     s_hw_head = 0u;
     s_hw_tail = 0u;
     s_kbd_wakeup_pending = false;
+    s_irq_lctrl_down = false;
+    s_irq_rctrl_down = false;
+    s_irq_ext_state = 0u;
+    s_phys_lctrl = false;
+    s_phys_rctrl = false;
+    s_phys_lshift = false;
+    s_phys_rshift = false;
+    s_phys_lalt = false;
+    s_phys_ralt = false;
+    s_phys_ext_state = 0u;
     while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
         (void)inb(KBD_DATA_PORT);
         io_wait();
@@ -307,6 +405,7 @@ void keyboard_poll(void) {
                     mouse_handle_byte(data);
                 }
             } else {
+                kbd_track_phys_mods_byte(data);
                 if (ipo_ps2_dispatch_byte(false, data)) {
                     continue;
                 }
@@ -415,14 +514,20 @@ void keyboard_poll(void) {
 
 void keyboard_flush_hardware(void) {
     if (is_background_batch()) return;
-    ipo_reg_t flags = irq_save();
-    s_hw_head = 0u;
-    s_hw_tail = 0u;
-    s_kbd_wakeup_pending = false;
-    while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
-        (void)inb(KBD_DATA_PORT);
-    }
-    irq_restore(flags);
+    kbd_flush_hw_internal();
+}
+
+void keyboard_reset_for_ws_switch(void) {
+    keyboard_clear_key_state_force();
+    kbd_flush_hw_internal();
+    shell_queue.head = 0;
+    shell_queue.tail = 0;
+    app_queue.head   = 0;
+    app_queue.tail   = 0;
+    ipo_key_decoder_reset(&s_kbd_decoder);
+    keyboard_set_held_modifiers(s_phys_lctrl, s_phys_rctrl,
+                                s_phys_lshift, s_phys_rshift,
+                                s_phys_lalt, s_phys_ralt);
 }
 
 void keyboard_flush_queue(void) {
@@ -451,6 +556,9 @@ void keyboard_set_app_input_mode(bool enabled) {
         keyboard_flush_queue();
         keyboard_flush_app_queue();
         keyboard_clear_key_state();
+        keyboard_set_held_modifiers(s_phys_lctrl, s_phys_rctrl,
+                                    s_phys_lshift, s_phys_rshift,
+                                    s_phys_lalt, s_phys_ralt);
     }
 }
 

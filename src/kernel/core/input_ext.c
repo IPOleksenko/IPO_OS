@@ -418,6 +418,36 @@ void input_ext_clear_key_state(void) {
     }
 }
 
+void input_ext_set_held_modifiers(bool lctrl, bool rctrl,
+                                  bool lshift, bool rshift,
+                                  bool lalt, bool ralt) {
+    bool dummy = false;
+    if (lctrl) {
+        pressed_add(0x1Du, &dummy);
+        s_ext_modifiers |= IPO_MOD_CTRL;
+    }
+    if (rctrl) {
+        pressed_add(IPO_KEY_MAKE_EXT_E0(0x1Du), &dummy);
+        s_ext_modifiers |= IPO_MOD_CTRL;
+    }
+    if (lshift) {
+        pressed_add(0x2Au, &dummy);
+        s_ext_modifiers |= IPO_MOD_SHIFT;
+    }
+    if (rshift) {
+        pressed_add(0x36u, &dummy);
+        s_ext_modifiers |= IPO_MOD_SHIFT;
+    }
+    if (lalt) {
+        pressed_add(0x38u, &dummy);
+        s_ext_modifiers |= IPO_MOD_ALT;
+    }
+    if (ralt) {
+        pressed_add(IPO_KEY_MAKE_EXT_E0(0x38u), &dummy);
+        s_ext_modifiers |= IPO_MOD_ALT;
+    }
+}
+
 #define DEFINE_RING_PUSH(FN_NAME, SLOT_T, ELEM_T, INITIAL_CAP)                  \
 static bool FN_NAME(SLOT_T *q, const ELEM_T *ev) {                              \
     if (!q->ring) {                                                             \
@@ -1219,6 +1249,28 @@ uint32_t ipo_ps2_hook_poll(uint32_t handle, uint32_t caller_pid,
     return 0u;
 }
 
+static bool ps2_hook_owner_is_foreground(const ps2_hook_slot_t *slot) {
+    if (!slot || !slot->active) return false;
+    if (slot->owner_pid == 0u || !process_is_batch_active()) {
+        return true;
+    }
+    process_t *owner = process_find_by_pid(slot->owner_pid);
+    if (!owner) {
+        return false;
+    }
+    if (process_get_separate_windows()) {
+        process_t *fg = process_get_displayed_foreground();
+        if (!fg) fg = process_get_foreground();
+        if (!fg) return false;
+        return (owner == fg || owner->window_id == fg->window_id);
+    }
+    if (!process_wm_has_focus()) {
+        return false;
+    }
+    process_t *fg = process_get_foreground();
+    return (!fg || owner == fg || owner->is_wm_app || owner->wants_graphics);
+}
+
 bool ipo_ps2_dispatch_byte(bool is_aux, uint8_t data) {
     uint32_t chan = is_aux ? IPO_PS2_CHAN_AUX : IPO_PS2_CHAN_KBD;
     bool consumed = false;
@@ -1231,7 +1283,9 @@ bool ipo_ps2_dispatch_byte(bool is_aux, uint8_t data) {
     ev.timestamp_ms = timer_millis();
 
     for (uint32_t i = 0; i < s_ps2_hook_cap; i++) {
-        if (s_ps2_hooks[i].active && (s_ps2_hooks[i].chan_mask & chan) != 0u) {
+        if (s_ps2_hooks[i].active &&
+            (s_ps2_hooks[i].chan_mask & chan) != 0u &&
+            ps2_hook_owner_is_foreground(&s_ps2_hooks[i])) {
             ps2_ring_push(&s_ps2_hooks[i], &ev);
             if (s_ps2_hooks[i].flags & IPO_PS2_HOOK_EXCLUSIVE) {
                 consumed = true;
