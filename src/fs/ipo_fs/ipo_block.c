@@ -3,6 +3,8 @@
 #include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
+#include <system/timer.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -15,8 +17,24 @@ static ipo_blk_tag_t  *s_blk_tags = NULL;
 static uint8_t        *s_blk_data = NULL;
 static size_t          s_blk_cache_cap = 0u;
 static uint32_t        s_blk_gen  = 1u;
+static volatile uint32_t s_fs_ext_gen = 1u;
 static bool            s_blk_alloc_failed = false;
 static uint64_t        s_alloc_hint_bitmap_blk = 0u;
+
+static volatile int    s_ext_poll_busy = 0;
+static bool            s_ext_seeded = false;
+static uint64_t        s_ext_seed_bmap_cur = 0ULL;
+static uint64_t        s_ext_bmap_frontier = 0ULL;
+static uint64_t        s_ext_scan_bmap_cur = 0ULL;
+static uint64_t        s_ext_scan_ino_cur  = 0ULL;
+static size_t          s_ext_scan_tag_cur  = 0u;
+static uint32_t        s_ext_scan_stage    = 0u;
+static uint64_t        s_ext_trigger_lba   = 0ULL;
+static uint64_t        s_ext_last_bg_ms    = 0ULL;
+static uint64_t        s_ext_last_sync_ms  = 0ULL;
+static uint8_t         s_ext_raw_blk[IPO_FS_BLOCK_SIZE];
+static uint8_t         s_ext_cache_blk[IPO_FS_BLOCK_SIZE];
+static uint8_t         s_ext_batch[64 * IPO_FS_BLOCK_SIZE];
 
 static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
     size_t base_slots = (memory_map_get_total_ram() >= 256ULL * 1024ULL * 1024ULL) ? 32768u : 2048u;
@@ -53,6 +71,326 @@ void ipo_fs_block_cache_invalidate(void) {
         memset(s_blk_tags, 0, s_blk_cache_cap * sizeof(ipo_blk_tag_t));
     }
     spin_unlock_nopreempt(&s_blk_cache_lock);
+    s_ext_seeded = false;
+    s_ext_seed_bmap_cur = 0ULL;
+    s_ext_bmap_frontier = 0ULL;
+}
+
+uint32_t ipo_fs_get_generation(void) {
+    return __atomic_load_n(&s_fs_ext_gen, __ATOMIC_ACQUIRE);
+}
+
+static uint64_t ext_fnv1a(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t ext_bmap_blocks(void) {
+    if (sb.fs_size_blocks <= sb.data_blocks_start) return 0ULL;
+    uint64_t total = sb.fs_size_blocks - sb.data_blocks_start;
+    uint64_t bb = (total + ((uint64_t)IPO_FS_BLOCK_SIZE * 8ULL) - 1ULL) / ((uint64_t)IPO_FS_BLOCK_SIZE * 8ULL);
+    if (bb > 16384ULL) bb = 16384ULL;
+    return bb;
+}
+
+static uint64_t ext_inobmap_blocks(void) {
+    uint64_t ic = sb.primary_inodes ? (uint64_t)sb.primary_inodes : sb.inode_count;
+    uint64_t ib = (ic + ((uint64_t)IPO_FS_BLOCK_SIZE * 8ULL) - 1ULL) / ((uint64_t)IPO_FS_BLOCK_SIZE * 8ULL);
+    if (ib == 0ULL) ib = 1ULL;
+    if (ib > 16ULL) ib = 16ULL;
+    return ib;
+}
+
+static uint64_t ext_inotbl_blocks(void) {
+    uint64_t ic = sb.primary_inodes ? (uint64_t)sb.primary_inodes : sb.inode_count;
+    uint64_t it = (ic + 3ULL) / 4ULL;
+    if (it > 512ULL) it = 512ULL;
+    return it;
+}
+
+static bool ext_abs_lba_diverged(uint64_t abs_lba) {
+    bool hit = false;
+    uint32_t gen_before = 0u;
+    spin_lock_nopreempt(&s_blk_cache_lock);
+    gen_before = s_blk_gen;
+    if (fs_mounted && s_blk_tags && s_blk_data && s_blk_cache_cap > 0u) {
+        size_t idx = (size_t)(abs_lba & (uint64_t)(s_blk_cache_cap - 1u));
+        if (s_blk_tags[idx].valid && s_blk_tags[idx].abs_lba == abs_lba) {
+            memcpy(s_ext_cache_blk, s_blk_data + idx * (size_t)IPO_FS_BLOCK_SIZE, IPO_FS_BLOCK_SIZE);
+            hit = true;
+        }
+    }
+    spin_unlock_nopreempt(&s_blk_cache_lock);
+    if (!hit) return false;
+    if (!storage_pool_read(abs_lba, 1ULL, s_ext_raw_blk)) return false;
+    spin_lock_nopreempt(&s_blk_cache_lock);
+    bool stale = (s_blk_gen != gen_before) || !fs_mounted;
+    spin_unlock_nopreempt(&s_blk_cache_lock);
+    if (stale) return false;
+    return (memcmp(s_ext_raw_blk, s_ext_cache_blk, IPO_FS_BLOCK_SIZE) != 0);
+}
+
+static uint64_t ext_range_diverged(uint64_t fs_blk_start, uint64_t count) {
+    uint64_t off = 0ULL;
+    while (off < count) {
+        uint64_t batch = count - off;
+        if (batch > 64ULL) batch = 64ULL;
+        uint64_t abs_start = fs_start_lba + fs_blk_start + off;
+        uint32_t gen_before = 0u;
+        spin_lock_nopreempt(&s_blk_cache_lock);
+        gen_before = s_blk_gen;
+        spin_unlock_nopreempt(&s_blk_cache_lock);
+        if (!storage_pool_read(abs_start, batch, s_ext_batch)) return (uint64_t)-1;
+        uint64_t mismatch = (uint64_t)-1;
+        spin_lock_nopreempt(&s_blk_cache_lock);
+        if (fs_mounted && s_blk_gen == gen_before && s_blk_tags && s_blk_data && s_blk_cache_cap > 0u) {
+            for (uint64_t i = 0ULL; i < batch; i++) {
+                uint64_t lba = abs_start + i;
+                size_t idx = (size_t)(lba & (uint64_t)(s_blk_cache_cap - 1u));
+                if (s_blk_tags[idx].valid && s_blk_tags[idx].abs_lba == lba) {
+                    if (memcmp(s_ext_batch + (size_t)i * IPO_FS_BLOCK_SIZE,
+                               s_blk_data + idx * (size_t)IPO_FS_BLOCK_SIZE,
+                               IPO_FS_BLOCK_SIZE) != 0) {
+                        mismatch = lba;
+                        break;
+                    }
+                }
+            }
+        }
+        spin_unlock_nopreempt(&s_blk_cache_lock);
+        if (mismatch != (uint64_t)-1) return mismatch;
+        off += batch;
+    }
+    return (uint64_t)-1;
+}
+
+static uint64_t ext_sample_raw_digest(void) {
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t base = fs_start_lba;
+    if (storage_pool_read(base, 1ULL, s_ext_raw_blk)) {
+        h = ext_fnv1a(h, s_ext_raw_blk, sizeof(sb));
+    }
+    uint64_t ib = ext_inobmap_blocks();
+    if (ib > 0ULL && storage_pool_read(base + sb.inode_bitmap_start, ib > 16ULL ? 16ULL : ib, s_ext_batch)) {
+        h = ext_fnv1a(h, s_ext_batch, (size_t)(ib > 16ULL ? 16ULL : ib) * IPO_FS_BLOCK_SIZE);
+    }
+    uint64_t bb = ext_bmap_blocks();
+    if (bb > 0ULL) {
+        uint64_t f = (s_ext_bmap_frontier < bb) ? s_ext_bmap_frontier : 0ULL;
+        uint64_t bb_lim = (bb - f > 32ULL) ? 32ULL : (bb - f);
+        if (bb_lim > 0ULL && storage_pool_read(base + sb.block_bitmap_start + f, bb_lim, s_ext_batch)) {
+            h = ext_fnv1a(h, s_ext_batch, (size_t)bb_lim * IPO_FS_BLOCK_SIZE);
+        }
+    }
+    if (s_ext_trigger_lba != 0ULL && storage_pool_read(s_ext_trigger_lba, 1ULL, s_ext_raw_blk)) {
+        h = ext_fnv1a(h, s_ext_raw_blk, IPO_FS_BLOCK_SIZE);
+    }
+    return h;
+}
+
+static void ext_commit_sync(uint64_t found_lba, bool blocking) {
+    s_ext_trigger_lba = found_lba;
+    /* Confirm host write is settled using inline back-to-back reads (zero timer sleep) */
+    uint64_t d_prev = ext_sample_raw_digest();
+    for (uint32_t tries = 0u; tries < 4u; tries++) {
+        uint64_t d_cur = ext_sample_raw_digest();
+        if (d_cur == d_prev) break;
+        d_prev = d_cur;
+    }
+
+    if (blocking) {
+        ipo_fs_lock();
+    } else if (!ipo_fs_try_lock()) {
+        return;
+    }
+
+    if (fs_mounted && ipo_fs_mount(fs_start_lba)) {
+        s_ext_seeded = false;
+        s_ext_seed_bmap_cur = 0ULL;
+        s_ext_bmap_frontier = 0ULL;
+        uint32_t ng = __atomic_add_fetch(&s_fs_ext_gen, 1u, __ATOMIC_RELEASE);
+        serial_printf("[ipo_fs] External disk change synced immediately (gen=%u, lba=%llu).\n",
+                      (unsigned)ng, (unsigned long long)found_lba);
+    }
+    s_ext_trigger_lba = 0ULL;
+    ipo_fs_unlock();
+}
+
+static void ext_seed_step_locked(uint64_t bb, uint64_t ib, uint64_t it) {
+    if (s_ext_seed_bmap_cur == 0ULL) {
+        (void)block_read(0ULL, s_ext_cache_blk);
+        if (ib > 0ULL) (void)block_read_multi(sb.inode_bitmap_start, ib, s_ext_batch);
+        uint64_t it_seed = (it > 64ULL) ? 64ULL : it;
+        if (it_seed > 0ULL) (void)block_read_multi(sb.inode_table_start, it_seed, s_ext_batch);
+    }
+    if (s_ext_seed_bmap_cur < bb) {
+        uint64_t batch = bb - s_ext_seed_bmap_cur;
+        if (batch > 64ULL) batch = 64ULL;
+        if (block_read_multi(sb.block_bitmap_start + s_ext_seed_bmap_cur, batch, s_ext_batch)) {
+            bool found_free = false;
+            for (uint64_t s = 0ULL; s < batch; s++) {
+                const uint8_t *sec = s_ext_batch + (size_t)s * IPO_FS_BLOCK_SIZE;
+                for (size_t b = 0u; b < IPO_FS_BLOCK_SIZE; b++) {
+                    if (sec[b] != 0xFFu) {
+                        s_ext_bmap_frontier = s_ext_seed_bmap_cur + s;
+                        found_free = true;
+                        break;
+                    }
+                }
+                if (found_free) break;
+            }
+            s_ext_seed_bmap_cur += batch;
+            if (found_free || s_ext_seed_bmap_cur >= bb) {
+                uint64_t f_cnt = (bb - s_ext_bmap_frontier > 32ULL) ? 32ULL : (bb - s_ext_bmap_frontier);
+                if (f_cnt > 0ULL) (void)block_read_multi(sb.block_bitmap_start + s_ext_bmap_frontier, f_cnt, s_ext_batch);
+                s_ext_seeded = true;
+                s_ext_scan_bmap_cur = 0ULL;
+                s_ext_scan_ino_cur = 0ULL;
+            }
+        } else {
+            s_ext_seeded = true;
+        }
+    } else {
+        s_ext_seeded = true;
+    }
+}
+
+static void ipo_fs_sync_impl(bool full_sync) {
+    if (!full_sync && smp_get_current_cpu_id() != 0u) return;
+    if (__atomic_exchange_n(&s_ext_poll_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
+
+    uint64_t now = timer_millis();
+    if (s_ext_seeded) {
+        if (full_sync) {
+            /* Coalesce burst stat/open calls occurring within the exact same millisecond */
+            if (s_ext_last_sync_ms != 0ULL && now == s_ext_last_sync_ms) {
+                __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+                return;
+            }
+        } else {
+            if (s_ext_last_bg_ms != 0ULL && (now - s_ext_last_bg_ms) < 2ULL) {
+                __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+                return;
+            }
+            s_ext_last_bg_ms = now;
+        }
+    }
+
+    if (!fs_mounted || sb.block_size != IPO_FS_BLOCK_SIZE) {
+        s_ext_seeded = false;
+        s_ext_seed_bmap_cur = 0ULL;
+        s_ext_bmap_frontier = 0ULL;
+        __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+
+    uint64_t bb = ext_bmap_blocks();
+    uint64_t ib = ext_inobmap_blocks();
+    uint64_t it = ext_inotbl_blocks();
+
+    if (!s_ext_seeded) {
+        if (!ipo_fs_try_lock()) {
+            __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        ext_seed_step_locked(bb, ib, it);
+        ipo_fs_unlock();
+        __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (!ipo_fs_try_lock()) {
+        __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    ipo_fs_unlock();
+
+    uint64_t found_lba = (uint64_t)-1;
+    uint32_t stage = full_sync ? 0u : (s_ext_scan_stage++ % 5u);
+
+    /* Stage 0 (or full_sync): Superblock + active inode bitmap */
+    if (full_sync || stage == 0u) {
+        if (storage_pool_read(fs_start_lba, 1ULL, s_ext_raw_blk)) {
+            if (memcmp(&sb, s_ext_raw_blk, sizeof(sb)) != 0) {
+                found_lba = fs_start_lba;
+            }
+        }
+        if (found_lba == (uint64_t)-1 && ib > 0ULL) {
+            found_lba = ext_range_diverged(sb.inode_bitmap_start, ib);
+        }
+    }
+
+    /* Stage 1 (or full_sync): Active free-block frontier */
+    if (found_lba == (uint64_t)-1 && (full_sync || stage == 1u) && bb > 0ULL) {
+        if (s_ext_bmap_frontier < bb) {
+            uint64_t f_cnt = bb - s_ext_bmap_frontier;
+            if (f_cnt > 32ULL) f_cnt = 32ULL;
+            found_lba = ext_range_diverged(sb.block_bitmap_start + s_ext_bmap_frontier, f_cnt);
+        }
+    }
+
+    /* Stage 2: Rolling slice of whole block bitmap */
+    if (found_lba == (uint64_t)-1 && !full_sync && stage == 2u && bb > 0ULL) {
+        if (s_ext_scan_bmap_cur >= bb) s_ext_scan_bmap_cur = 0ULL;
+        uint64_t cnt = bb - s_ext_scan_bmap_cur;
+        if (cnt > 16ULL) cnt = 16ULL;
+        found_lba = ext_range_diverged(sb.block_bitmap_start + s_ext_scan_bmap_cur, cnt);
+        s_ext_scan_bmap_cur += cnt;
+    }
+
+    /* Stage 3: Rolling slice of inode table */
+    if (found_lba == (uint64_t)-1 && !full_sync && stage == 3u && it > 0ULL) {
+        if (s_ext_scan_ino_cur >= it) s_ext_scan_ino_cur = 0ULL;
+        uint64_t cnt = it - s_ext_scan_ino_cur;
+        if (cnt > 16ULL) cnt = 16ULL;
+        found_lba = ext_range_diverged(sb.inode_table_start + s_ext_scan_ino_cur, cnt);
+        s_ext_scan_ino_cur += cnt;
+    }
+
+    /* Stage 4: Rolling probe of cached directory/file blocks */
+    if (found_lba == (uint64_t)-1 && !full_sync && stage == 4u && s_blk_tags && s_blk_cache_cap > 0u) {
+        uint64_t probes = 0ULL;
+        for (size_t scanned = 0u; scanned < 512u && scanned < s_blk_cache_cap && probes < 2ULL; scanned++) {
+            if (s_ext_scan_tag_cur >= s_blk_cache_cap) s_ext_scan_tag_cur = 0u;
+            uint64_t cand_lba = 0ULL;
+            bool valid = false;
+            spin_lock_nopreempt(&s_blk_cache_lock);
+            if (s_blk_tags[s_ext_scan_tag_cur].valid) {
+                cand_lba = s_blk_tags[s_ext_scan_tag_cur].abs_lba;
+                valid = true;
+            }
+            spin_unlock_nopreempt(&s_blk_cache_lock);
+            s_ext_scan_tag_cur++;
+            if (valid && cand_lba >= fs_start_lba) {
+                probes++;
+                if (ext_abs_lba_diverged(cand_lba)) {
+                    found_lba = cand_lba;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (found_lba != (uint64_t)-1) {
+        ext_commit_sync(found_lba, full_sync);
+        s_ext_last_sync_ms = 0ULL;
+    } else if (full_sync) {
+        s_ext_last_sync_ms = timer_millis();
+    }
+
+    __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+}
+
+void ipo_fs_poll_external_changes(void) {
+    ipo_fs_sync_impl(false);
+}
+
+void ipo_fs_sync_now(void) {
+    ipo_fs_sync_impl(true);
 }
 
 static bool ipo_blk_cache_lookup(uint64_t abs_lba, void *dst, uint32_t *out_gen) {

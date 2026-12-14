@@ -56,30 +56,61 @@ uint32_t bitmap_count_set(uint64_t bitmap_start, uint64_t total_bits) {
     if (total_bits == 0) return 0;
 
     uint64_t total_blocks = (total_bits + (IPO_FS_BLOCK_SIZE * 8) - 1) / (IPO_FS_BLOCK_SIZE * 8);
-    uint8_t *buf = (uint8_t *)kmalloc(IPO_FS_BLOCK_SIZE);
-    if (!buf) return 0;
+    uint64_t batch_cap = (total_blocks > 64ULL) ? 64ULL : total_blocks;
+    uint8_t *buf = (uint8_t *)kmalloc((size_t)(batch_cap * IPO_FS_BLOCK_SIZE));
+    if (!buf) {
+        batch_cap = 1ULL;
+        buf = (uint8_t *)kmalloc(IPO_FS_BLOCK_SIZE);
+        if (!buf) return 0;
+    }
     uint32_t count = 0;
+    uint64_t bits_in_block = IPO_FS_BLOCK_SIZE * 8;
 
-    for (uint64_t b = 0; b < total_blocks; b++) {
-        if (!bitmap_block_io(bitmap_start + b, buf, false)) continue;
+    for (uint64_t base_b = 0; base_b < total_blocks; base_b += batch_cap) {
+        uint64_t n = total_blocks - base_b;
+        if (n > batch_cap) n = batch_cap;
 
-        uint64_t bits_in_block = IPO_FS_BLOCK_SIZE * 8;
-        uint64_t bits_left = total_bits - (b * bits_in_block);
-        uint64_t valid_bits = (bits_left < bits_in_block) ? bits_left : bits_in_block;
-
-        uint32_t full_words = (uint32_t)(valid_bits / 32);
-        uint32_t rem_bits = (uint32_t)(valid_bits % 32);
-        uint32_t *words = (uint32_t *)buf;
-
-        for (uint32_t w = 0; w < full_words; w++) {
-            if (words[w] != 0) {
-                count += popcount32(words[w]);
+        bool ok = (n > 1ULL) ? block_read_multi(bitmap_start + base_b, n, buf)
+                             : bitmap_block_io(bitmap_start + base_b, buf, false);
+        if (!ok && n > 1ULL) {
+            for (uint64_t sub = 0; sub < n; sub++) {
+                uint64_t b = base_b + sub;
+                if (!bitmap_block_io(bitmap_start + b, buf, false)) continue;
+                uint64_t bits_left = total_bits - (b * bits_in_block);
+                uint64_t valid_bits = (bits_left < bits_in_block) ? bits_left : bits_in_block;
+                uint32_t full_words = (uint32_t)(valid_bits / 32);
+                uint32_t rem_bits = (uint32_t)(valid_bits % 32);
+                uint32_t *words = (uint32_t *)buf;
+                for (uint32_t w = 0; w < full_words; w++) {
+                    if (words[w] != 0) count += popcount32(words[w]);
+                }
+                if (rem_bits > 0) {
+                    count += popcount32(words[full_words] & ((1u << rem_bits) - 1u));
+                }
             }
+            continue;
         }
+        if (!ok) continue;
 
-        if (rem_bits > 0) {
-            uint32_t mask = (1u << rem_bits) - 1u;
-            count += popcount32(words[full_words] & mask);
+        for (uint64_t sub = 0; sub < n; sub++) {
+            uint64_t b = base_b + sub;
+            uint64_t bits_left = total_bits - (b * bits_in_block);
+            uint64_t valid_bits = (bits_left < bits_in_block) ? bits_left : bits_in_block;
+
+            uint32_t full_words = (uint32_t)(valid_bits / 32);
+            uint32_t rem_bits = (uint32_t)(valid_bits % 32);
+            uint32_t *words = (uint32_t *)(buf + (size_t)(sub * IPO_FS_BLOCK_SIZE));
+
+            for (uint32_t w = 0; w < full_words; w++) {
+                if (words[w] != 0) {
+                    count += popcount32(words[w]);
+                }
+            }
+
+            if (rem_bits > 0) {
+                uint32_t mask = (1u << rem_bits) - 1u;
+                count += popcount32(words[full_words] & mask);
+            }
         }
     }
 

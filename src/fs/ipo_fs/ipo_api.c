@@ -69,6 +69,25 @@ void ipo_fs_unlock(void) {
     irq_restore(flags);
 }
 
+bool ipo_fs_try_lock(void) {
+    ipo_reg_t flags = irq_save();
+    uint64_t token = ipo_fs_owner_token();
+    if (__atomic_load_n(&s_fs_owner_token, __ATOMIC_ACQUIRE) == token) {
+        __atomic_add_fetch(&s_fs_lock_depth, 1, __ATOMIC_RELAXED);
+        irq_restore(flags);
+        return true;
+    }
+    uint64_t expected = 0ULL;
+    if (__atomic_compare_exchange_n(&s_fs_owner_token, &expected, token,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_fs_lock_depth, 1, __ATOMIC_RELEASE);
+        irq_restore(flags);
+        return true;
+    }
+    irq_restore(flags);
+    return false;
+}
+
 extern struct ipo_inode_chunk_desc cached_chunk;
 extern bool cached_chunk_valid;
 
@@ -540,6 +559,7 @@ static int ipo_fs_open_locked(const char *path) {
 }
 
 int ipo_fs_open(const char *path) {
+    ipo_fs_sync_now();
     ipo_fs_lock();
     int fd = ipo_fs_open_locked(path);
     ipo_fs_unlock();
@@ -804,6 +824,7 @@ static bool ipo_fs_stat_locked(const char *path, struct ipo_inode *out) {
 }
 
 bool ipo_fs_stat(const char *path, struct ipo_inode *out) {
+    ipo_fs_sync_now();
     ipo_fs_lock();
     bool res = ipo_fs_stat_locked(path, out);
     ipo_fs_unlock();
@@ -1051,6 +1072,7 @@ static int ipo_fs_list_dir_locked(const char *path, char *out, int out_size) {
 }
 
 int ipo_fs_list_dir(const char *path, char *out, int out_size) {
+    ipo_fs_sync_now();
     ipo_fs_lock();
     int res = ipo_fs_list_dir_locked(path, out, out_size);
     ipo_fs_unlock();

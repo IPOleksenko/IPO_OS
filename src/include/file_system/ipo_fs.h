@@ -152,6 +152,9 @@ bool ipo_fs_get_inode_stats(uint64_t *out_total, uint64_t *out_used, uint64_t *o
 bool ipo_fs_get_block_stats(uint64_t *out_total, uint64_t *out_used, uint64_t *out_free);
 
 void ipo_fs_block_cache_invalidate(void);
+void ipo_fs_poll_external_changes(void);
+void ipo_fs_sync_now(void);
+uint32_t ipo_fs_get_generation(void);
 bool block_read(uint64_t fs_block_index, void *buffer);
 bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer);
 bool block_write(uint64_t fs_block_index, const void *buffer);
@@ -193,6 +196,7 @@ int path_resolve(const char *path, uint64_t *out_inode);
 
 void ipo_fs_init(void);
 void ipo_fs_lock(void);
+bool ipo_fs_try_lock(void);
 void ipo_fs_unlock(void);
 bool ipo_fs_is_locked(void);
 void ipo_fs_force_unlock_self(void);

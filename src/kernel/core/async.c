@@ -1,6 +1,7 @@
 #include <kernel/async.h>
 
 #include <kernel/process.h>
+#include <file_system/ipo_fs.h>
 #include <memory/kmalloc.h>
 #include <system/timer.h>
 
@@ -225,6 +226,8 @@ void async_stop_all_tasks(void)
 
 void async_scheduler_tick(void)
 {
+    ipo_fs_poll_external_changes();
+
     if (!async_initialized ||
         async_task_list == NULL) {
         return;

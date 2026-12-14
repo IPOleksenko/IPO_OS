@@ -142,6 +142,7 @@ void kmain(ipo_paddr_t handover_paddr) {
     
     for (;;) {
         timer_tick();
+        ipo_fs_poll_external_changes();
         audio_service_pending();
         rtc_poll();
         async_scheduler_tick();
