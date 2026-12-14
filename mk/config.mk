@@ -129,12 +129,34 @@ else
   QEMU_GPU_FLAGS := -vga std
 endif
 
+BT_HOST_VID ?=
+BT_HOST_PID ?=
+
+ifeq ($(and $(BT_HOST_VID),$(BT_HOST_PID)),)
+  QEMU_BT_FLAGS :=
+else
+  QEMU_BT_FLAGS := -device usb-host,bus=xhci.0,port=1.5,vendorid=$(BT_HOST_VID),productid=$(BT_HOST_PID)
+endif
+
 QEMU_FLAGS := 	-M pc -cpu $(CPU) -smp $(SMP) -m $(MEM) \
 				$(QEMU_BIOS_FLAGS) \
 				$(QEMU_GPU_FLAGS) \
 				-device virtio-tablet-pci \
+				-device virtio-keyboard-pci \
+				-device virtio-rng-pci \
+				-device virtio-serial-pci \
+				-device virtio-balloon-pci \
+				-device qemu-xhci,id=xhci \
+				-device usb-hub,bus=xhci.0,port=1 \
+				-device usb-kbd,bus=xhci.0,port=1.1 \
+				-device usb-audio,bus=xhci.0,port=1.4,audiodev=snd \
+				$(QEMU_BT_FLAGS) \
+				-chardev null,id=com2 -device isa-serial,index=1,chardev=com2 \
+				-device sdhci-pci \
+				-device i6300esb -watchdog-action none \
 				-drive format=raw,file=$(DISK_IMG),if=ide,index=0,file.locking=off \
                	-device sb16,audiodev=snd \
+               	-device intel-hda -device hda-micro,audiodev=snd \
                	-audiodev $(AUDIODEV),id=snd -machine pcspk-audiodev=snd \
                	$(QEMU_NET_FLAGS) \
 				$(QEMU_SERIAL_FLAGS)
