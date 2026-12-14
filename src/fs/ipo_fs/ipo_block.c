@@ -1,5 +1,6 @@
 #include <file_system/ipo_fs.h>
 #include <storage/storage_pool.h>
+#include <kernel/process.h>
 #include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
@@ -259,15 +260,51 @@ static void ext_seed_step_locked(uint64_t bb, uint64_t ib, uint64_t it) {
     }
 }
 
-static void ipo_fs_sync_impl(bool full_sync) {
+static void ipo_fs_wait_host_write_idle(void) {
+    if (!fs_mounted || sb.block_size != IPO_FS_BLOCK_SIZE) return;
+    uint8_t sb_blk[IPO_FS_BLOCK_SIZE];
+    if (!storage_pool_read(fs_start_lba, 1ULL, sb_blk)) return;
+    struct ipo_superblock raw_sb;
+    memcpy(&raw_sb, sb_blk, sizeof(raw_sb));
+    if ((raw_sb.reserved & IPO_FS_SB_HOST_BUSY) == 0u) return;
+
+    uint32_t last_seq = raw_sb.reserved & IPO_FS_SB_HOST_SEQ_MASK;
+    uint64_t t_start = timer_millis();
+    uint64_t t_last_prog = t_start;
+    for (;;) {
+        ipo_reg_t flags = irq_save();
+        irq_restore(flags);
+        if ((flags & 0x200u) == 0u) break;
+        uint64_t now = timer_millis();
+        /* Wait briefly while host batch-writer is making progress, with strict timeout */
+        if ((now - t_last_prog) >= 600ULL || (now - t_start) >= 3500ULL) break;
+        if (process_get_current_thread() != NULL) {
+            process_yield_kernel();
+        } else {
+            arch_cpu_pause();
+        }
+        if (!storage_pool_read(fs_start_lba, 1ULL, sb_blk)) break;
+        memcpy(&raw_sb, sb_blk, sizeof(raw_sb));
+        if ((raw_sb.reserved & IPO_FS_SB_HOST_BUSY) == 0u) break;
+        uint32_t cur_seq = raw_sb.reserved & IPO_FS_SB_HOST_SEQ_MASK;
+        if (cur_seq != last_seq) {
+            last_seq = cur_seq;
+            t_last_prog = timer_millis();
+        }
+    }
+}
+
+static void ipo_fs_sync_impl(bool full_sync, bool bypass_ms_throttle) {
     if (!full_sync && smp_get_current_cpu_id() != 0u) return;
     if (__atomic_exchange_n(&s_ext_poll_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
 
+    static uint32_t s_busy_seq = 0u;
+    static uint64_t s_busy_since_ms = 0ULL;
     uint64_t now = timer_millis();
     if (s_ext_seeded) {
         if (full_sync) {
             /* Coalesce burst stat/open calls occurring within the exact same millisecond */
-            if (s_ext_last_sync_ms != 0ULL && now == s_ext_last_sync_ms) {
+            if (!bypass_ms_throttle && s_ext_last_sync_ms != 0ULL && now == s_ext_last_sync_ms) {
                 __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
                 return;
             }
@@ -284,15 +321,37 @@ static void ipo_fs_sync_impl(bool full_sync) {
         s_ext_seeded = false;
         s_ext_seed_bmap_cur = 0ULL;
         s_ext_bmap_frontier = 0ULL;
+        s_busy_seq = 0u;
+        s_busy_since_ms = 0ULL;
         __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
         return;
+    }
+
+    /* While host tool holds active write fence on superblock, defer background remounts unless stalled */
+    if (!full_sync && storage_pool_read(fs_start_lba, 1ULL, s_ext_raw_blk)) {
+        struct ipo_superblock raw_sb;
+        memcpy(&raw_sb, s_ext_raw_blk, sizeof(raw_sb));
+        if ((raw_sb.reserved & IPO_FS_SB_HOST_BUSY) != 0u) {
+            uint32_t cur_seq = raw_sb.reserved & IPO_FS_SB_HOST_SEQ_MASK;
+            if (cur_seq != s_busy_seq || s_busy_since_ms == 0ULL) {
+                s_busy_seq = cur_seq;
+                s_busy_since_ms = now;
+            }
+            if ((now - s_busy_since_ms) < 800ULL) {
+                __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
+                return;
+            }
+        } else {
+            s_busy_seq = 0u;
+            s_busy_since_ms = 0ULL;
+        }
     }
 
     uint64_t bb = ext_bmap_blocks();
     uint64_t ib = ext_inobmap_blocks();
     uint64_t it = ext_inotbl_blocks();
 
-    if (!s_ext_seeded) {
+    if (!s_ext_seeded && !full_sync) {
         if (!ipo_fs_try_lock()) {
             __atomic_store_n(&s_ext_poll_busy, 0, __ATOMIC_RELEASE);
             return;
@@ -386,11 +445,17 @@ static void ipo_fs_sync_impl(bool full_sync) {
 }
 
 void ipo_fs_poll_external_changes(void) {
-    ipo_fs_sync_impl(false);
+    ipo_fs_sync_impl(false, false);
 }
 
 void ipo_fs_sync_now(void) {
-    ipo_fs_sync_impl(true);
+    ipo_fs_wait_host_write_idle();
+    ipo_fs_sync_impl(true, false);
+}
+
+void ipo_fs_sync_for_write(void) {
+    ipo_fs_wait_host_write_idle();
+    ipo_fs_sync_impl(true, true);
 }
 
 static bool ipo_blk_cache_lookup(uint64_t abs_lba, void *dst, uint32_t *out_gen) {

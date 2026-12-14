@@ -435,6 +435,7 @@ static int64_t ipo_fs_create_locked(const char *path, uint8_t type) {
 }
 
 int64_t ipo_fs_create(const char *path, uint8_t type) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     int64_t res = ipo_fs_create_locked(path, type);
     ipo_fs_unlock();
@@ -655,6 +656,7 @@ static int ipo_fs_write64_locked(int fd, const void *buffer, uint32_t size, uint
 }
 
 int ipo_fs_write64(int fd, const void *buffer, uint32_t size, uint64_t offset) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     int res = ipo_fs_write64_locked(fd, buffer, size, offset);
     ipo_fs_unlock();
@@ -687,6 +689,7 @@ static bool ipo_fs_ftruncate_locked(int fd, uint64_t size) {
 }
 
 bool ipo_fs_ftruncate(int fd, uint64_t size) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_ftruncate_locked(fd, size);
     ipo_fs_unlock();
@@ -707,6 +710,7 @@ static bool ipo_fs_truncate_locked(const char *path, uint64_t size) {
 }
 
 bool ipo_fs_truncate(const char *path, uint64_t size) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_truncate_locked(path, size);
     ipo_fs_unlock();
@@ -759,6 +763,7 @@ static bool ipo_fs_rmdir_locked(const char *path) {
 }
 
 bool ipo_fs_rmdir(const char *path) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_rmdir_locked(path);
     ipo_fs_unlock();
@@ -810,6 +815,7 @@ static bool ipo_fs_delete_locked(const char *path) {
 }
 
 bool ipo_fs_delete(const char *path) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_delete_locked(path);
     ipo_fs_unlock();
@@ -864,6 +870,7 @@ static bool ipo_fs_write_text_locked(const char *path, const char *text, bool ap
 }
 
 bool ipo_fs_write_text(const char *path, const char *text, bool append) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_write_text_locked(path, text, append);
     ipo_fs_unlock();
@@ -1036,6 +1043,7 @@ cleanup:
 }
 
 bool ipo_fs_rename(const char *oldpath, const char *newpath) {
+    ipo_fs_sync_for_write();
     ipo_fs_lock();
     bool res = ipo_fs_rename_locked(oldpath, newpath);
     ipo_fs_unlock();

@@ -18,6 +18,10 @@
 #define IPO_FS_FLAG_LINKED_EXTENTS 0x0001u
 #define IPO_FS_FLAG_DYNAMIC_INODES 0x0002u
 
+/* Host offline-tool coordination stored in sb.reserved while externally writing */
+#define IPO_FS_SB_HOST_BUSY        0x80000000u
+#define IPO_FS_SB_HOST_SEQ_MASK    0x7FFFFFFFu
+
 #define IPO_FS_OK               0
 #define IPO_FS_ERR_NO_SPACE     1
 #define IPO_FS_ERR_INODE_LIMIT  2
@@ -154,6 +158,7 @@ bool ipo_fs_get_block_stats(uint64_t *out_total, uint64_t *out_used, uint64_t *o
 void ipo_fs_block_cache_invalidate(void);
 void ipo_fs_poll_external_changes(void);
 void ipo_fs_sync_now(void);
+void ipo_fs_sync_for_write(void);
 uint32_t ipo_fs_get_generation(void);
 bool block_read(uint64_t fs_block_index, void *buffer);
 bool block_read_multi(uint64_t fs_block_index, uint64_t count, void *buffer);
