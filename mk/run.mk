@@ -29,6 +29,9 @@ ifeq ($(NET_MODE),tap)
 		exit $$?; \
 	}
 endif
+	@if [ "$(AUDIODEV)" = "auto" ] && [ "$(QEMU_AUDIODEV)" != "pa" ]; then \
+		echo "[audio] PulseAudio unavailable; falling back to AUDIODEV=$(QEMU_AUDIODEV)."; \
+	fi
 	$(QEMU) $(QEMU_FLAGS)
 
 .PHONY: setup-tap run

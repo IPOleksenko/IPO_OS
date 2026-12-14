@@ -90,7 +90,22 @@ else
   QEMU_NET_FLAGS := -netdev user,id=net0,net=192.168.7.0/24,host=192.168.7.1,dns=192.168.7.3,dhcpstart=192.168.7.2,hostfwd=tcp::8080-:8080,hostfwd=tcp::8000-:8000 -device rtl8139,netdev=net0
 endif
 
-AUDIODEV ?= pa
+AUDIODEV ?= auto
+
+ifeq ($(AUDIODEV),auto)
+  QEMU_AUDIODEV := $(shell \
+    if command -v pactl >/dev/null 2>&1 && timeout 1 pactl info >/dev/null 2>&1; then \
+      echo pa; \
+    elif command -v pw-cli >/dev/null 2>&1 && timeout 1 pw-cli ls Node >/dev/null 2>&1; then \
+      echo pipewire; \
+    elif [ -r /proc/asound/cards ] && grep -qE '^[[:space:]]*[0-9]+' /proc/asound/cards 2>/dev/null; then \
+      echo alsa; \
+    else \
+      echo none; \
+    fi)
+else
+  QEMU_AUDIODEV := $(AUDIODEV)
+endif
 
 QEMU_SERIAL_FLAGS := -serial stdio
 
@@ -157,6 +172,6 @@ QEMU_FLAGS := 	-M pc -cpu $(CPU) -smp $(SMP) -m $(MEM) \
 				-drive format=raw,file=$(DISK_IMG),if=ide,index=0,file.locking=off \
                	-device sb16,audiodev=snd \
                	-device intel-hda -device hda-micro,audiodev=snd \
-               	-audiodev $(AUDIODEV),id=snd -machine pcspk-audiodev=snd \
+               	-audiodev $(QEMU_AUDIODEV),id=snd -machine pcspk-audiodev=snd \
                	$(QEMU_NET_FLAGS) \
 				$(QEMU_SERIAL_FLAGS)
