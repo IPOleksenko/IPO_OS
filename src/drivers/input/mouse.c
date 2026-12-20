@@ -97,14 +97,22 @@ static void mouse_wait_write(void) {
     }
 }
 
-static uint8_t mouse_wait_read(void) {
+static uint8_t mouse_wait_read_ex(bool expect_aux) {
     for (int timeout = 0; timeout < 100000; timeout++) {
-        if (inb(KBD_STATUS_PORT) & KBD_STATUS_OBF) {
-            return inb(KBD_DATA_PORT);
+        uint8_t st = inb(KBD_STATUS_PORT);
+        if (st == 0xFFu) return 0u; /* no 8042 controller */
+        if (st & KBD_STATUS_OBF) {
+            uint8_t data = inb(KBD_DATA_PORT);
+            if (!expect_aux) return data;
+            if (st & 0x20u) return data; /* AUX (mouse) byte only; skip stale kbd bytes */
         }
         io_wait();
     }
     return 0;
+}
+
+static uint8_t mouse_wait_read(void) {
+    return mouse_wait_read_ex(true);
 }
 
 static void mouse_write(uint8_t byte) {
@@ -144,14 +152,15 @@ void mouse_init(void) {
     mouse_wait_write();
     outb(KBD_CMD_PORT, 0xA8);
 
-    /* Read controller config byte */
+    /* Read controller config byte (comes from 8042 controller, NOT AUX bit 0x20!) */
     mouse_wait_write();
     outb(KBD_CMD_PORT, 0x20);
-    uint8_t status = mouse_wait_read();
+    uint8_t status = mouse_wait_read_ex(false);
 
-    /* Polled mode: mask IRQ12 (bit 1) and enable mouse clock (clear bit 5) */
+    /* Polled mode: mask IRQ12 (bit 1), preserve keyboard IRQ1/translation, enable mouse clock (clear bit 5) */
     status &= ~0x02;
     status &= ~0x20;
+    status |= 0x01; /* ensure keyboard IRQ1 stays enabled */
     mouse_wait_write();
     outb(KBD_CMD_PORT, 0x60);
     mouse_wait_write();
@@ -231,8 +240,8 @@ void mouse_init(void) {
     /* Enable PS/2 auxiliary IRQ12 after command-ACK handshake completes */
     mouse_wait_write();
     outb(KBD_CMD_PORT, 0x20);
-    status = mouse_wait_read();
-    status |= 0x02;
+    status = mouse_wait_read_ex(false);
+    status |= 0x03; /* IRQ12 (bit 1) + keyboard IRQ1 (bit 0) */
     status &= ~0x20;
     mouse_wait_write();
     outb(KBD_CMD_PORT, 0x60);
@@ -241,6 +250,7 @@ void mouse_init(void) {
     if (!s_mouse_irq_registered) {
         if (irq_register_handler(12u, mouse_irq12_handler, NULL, 0u) != 0u) {
             s_mouse_irq_registered = true;
+            irq_enable(12u);
         }
     }
     printf("[mouse] PS/2 mouse initialization complete (IRQ12 enabled).\n");

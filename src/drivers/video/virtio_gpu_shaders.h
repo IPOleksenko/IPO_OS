@@ -179,7 +179,6 @@ static const char *const k_tgsi_fs_tonemap =
     "  TEX TEMP[15], IN[1], SAMP[1], 2D\n"
     "ENDIF\n"
     "MOV TEMP[11], TEMP[0]\n"
-    TM_FINISH_RGB("TEMP[0]", "TEMP[15]", "TEMP[12]", "TEMP[13]")
     /* Perceptual 8-neighbor FXAA in tone-mapped display luminance space when inv_w > 0.0001 */
     "SGT TEMP[1].x, CONST[1].yyyy, IMM[2].xxxx\n"
     "IF TEMP[1].xxxx\n"
@@ -266,9 +265,9 @@ static const char *const k_tgsi_fs_tonemap =
     "    ELSE\n"
     "      MOV TEMP[0].xyz, TEMP[14]\n"
     "    ENDIF\n"
-    TM_FINISH_RGB("TEMP[0]", "TEMP[15]", "TEMP[12]", "TEMP[13]")
     "  ENDIF\n"
     "ENDIF\n"
+    TM_FINISH_RGB("TEMP[0]", "TEMP[15]", "TEMP[12]", "TEMP[13]")
     /* Radial photographic vignette + micro IGN dither applied after FXAA */
     "SGT TEMP[1].x, CONST[1].wwww, IMM[2].xxxx\n"
     "IF TEMP[1].xxxx\n"

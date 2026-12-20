@@ -6,22 +6,29 @@
 /* IEEE 802.3 CRC32 (poly 0xEDB88320) */
 uint32_t partition_crc32(const void *data, size_t length) {
     static uint32_t *table = NULL;
+    static volatile int s_crc_lock = 0;
 
-    if (!table) {
-        uint32_t *allocated = (uint32_t *)kmalloc(256u * sizeof(uint32_t));
-        if (allocated) {
-            for (uint32_t i = 0; i < 256u; i++) {
-                uint32_t rem = i;
-                for (int j = 0; j < 8; j++) {
-                    if (rem & 1u)
-                        rem = (rem >> 1) ^ 0xEDB88320u;
-                    else
-                        rem >>= 1;
-                }
-                allocated[i] = rem;
-            }
-            table = allocated;
+    if (!__atomic_load_n(&table, __ATOMIC_ACQUIRE)) {
+        while (__atomic_test_and_set(&s_crc_lock, __ATOMIC_ACQUIRE)) {
+            __asm__ volatile("pause" ::: "memory");
         }
+        if (!table) {
+            uint32_t *allocated = (uint32_t *)kmalloc(256u * sizeof(uint32_t));
+            if (allocated) {
+                for (uint32_t i = 0; i < 256u; i++) {
+                    uint32_t rem = i;
+                    for (int j = 0; j < 8; j++) {
+                        if (rem & 1u)
+                            rem = (rem >> 1) ^ 0xEDB88320u;
+                        else
+                            rem >>= 1;
+                    }
+                    allocated[i] = rem;
+                }
+                __atomic_store_n(&table, allocated, __ATOMIC_RELEASE);
+            }
+        }
+        __atomic_clear(&s_crc_lock, __ATOMIC_RELEASE);
     }
 
     const uint8_t *p = (const uint8_t *)data;
@@ -146,6 +153,10 @@ static int parse_gpt(block_device_t *bdev, partition_table_t *table) {
     table->count = 0;
 
     uint32_t entries_per_sector = 512u / hdr.sizeof_partition_entry;
+    if (entries_per_sector == 0u || hdr.num_partition_entries == 0u) {
+        kfree(sector_buf);
+        return -5;
+    }
     uint32_t total_sectors = (hdr.num_partition_entries - 1u) / entries_per_sector + 1u;
     uint32_t scanned = 0;
 

@@ -47,17 +47,21 @@ static bool ipo_blk_cache_ensure_locked(size_t min_slots) {
         if (new_cap > SIZE_MAX / (2u * (size_t)IPO_FS_BLOCK_SIZE)) return (s_blk_tags && s_blk_data);
         new_cap *= 2u;
     }
-    ipo_blk_tag_t *tags = (ipo_blk_tag_t *)krealloc(s_blk_tags, new_cap * sizeof(ipo_blk_tag_t));
+    ipo_blk_tag_t *tags = (ipo_blk_tag_t *)kmalloc(new_cap * sizeof(ipo_blk_tag_t));
     if (!tags) {
         s_blk_alloc_failed = true;
         return (s_blk_tags && s_blk_data);
     }
-    s_blk_tags = tags;
-    uint8_t *data = (uint8_t *)krealloc(s_blk_data, new_cap * (size_t)IPO_FS_BLOCK_SIZE);
+    uint8_t *data = (uint8_t *)kmalloc(new_cap * (size_t)IPO_FS_BLOCK_SIZE);
     if (!data) {
+        kfree(tags);
         s_blk_alloc_failed = true;
-        return false;
+        return (s_blk_tags && s_blk_data);
     }
+    /* Swap both cache arrays atomically only after both allocations succeed */
+    if (s_blk_tags) kfree(s_blk_tags);
+    if (s_blk_data) kfree(s_blk_data);
+    s_blk_tags = tags;
     s_blk_data = data;
     memset(s_blk_tags, 0, new_cap * sizeof(ipo_blk_tag_t));
     s_blk_cache_cap = new_cap;
@@ -750,4 +754,20 @@ bool free_block(uint64_t phys_block) {
         s_alloc_hint_bitmap_blk = blk_idx;
     }
     return bitmap_set(sb.block_bitmap_start, i, false);
+}
+
+bool free_blocks_range(uint64_t phys_block, uint32_t count) {
+    if (count == 0u) return true;
+    if (phys_block < sb.data_blocks_start || phys_block >= sb.fs_size_blocks) {
+        return false;
+    }
+    uint64_t max_cnt = sb.fs_size_blocks - phys_block;
+    uint64_t actual = (uint64_t)count;
+    if (actual > max_cnt) actual = max_cnt;
+    uint64_t start_bit = phys_block - sb.data_blocks_start;
+    uint64_t blk_idx = start_bit / ((uint64_t)IPO_FS_BLOCK_SIZE * 8u);
+    if (blk_idx < s_alloc_hint_bitmap_blk) {
+        s_alloc_hint_bitmap_blk = blk_idx;
+    }
+    return bitmap_clear_range(sb.block_bitmap_start, start_bit, actual);
 }

@@ -1,6 +1,7 @@
 #include "audio_hw.h"
 #include <driver/pci.h>
 #include <memory/memory_map.h>
+#include <memory/address_space.h>
 #include <kernel/irq.h>
 #include <system/timer.h>
 #include <ioport.h>
@@ -192,7 +193,8 @@ static uint32_t hda_get_hw_frame(void) {
 static bool hda_start(void) {
     if (!s_hda.initialized || s_hda.out_running) return s_hda.out_running;
     hda_reset_stream(s_hda.osd_off);
-    uint64_t bd_phys = (uint64_t)(uintptr_t)s_hda.out_bdl;
+    uint64_t bd_phys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_hda.out_bdl, false);
+    if (bd_phys == 0u) return false;
     hda_wr32(s_hda.osd_off + HDA_SD_BDPL, (uint32_t)bd_phys);
     hda_wr32(s_hda.osd_off + HDA_SD_BDPU, (uint32_t)(bd_phys >> 32));
     hda_wr32(s_hda.osd_off + HDA_SD_CBL, HDA_RING_FRAMES * 4u);
@@ -245,7 +247,8 @@ static bool hda_capture_start(void) {
     if (s_hda.in_running) return true;
     memset(s_hda.in_ring, 0, HDA_RING_FRAMES * 4u);
     hda_reset_stream(s_hda.isd_off);
-    uint64_t bd_phys = (uint64_t)(uintptr_t)s_hda.in_bdl;
+    uint64_t bd_phys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_hda.in_bdl, false);
+    if (bd_phys == 0u) return false;
     hda_wr32(s_hda.isd_off + HDA_SD_BDPL, (uint32_t)bd_phys);
     hda_wr32(s_hda.isd_off + HDA_SD_BDPU, (uint32_t)(bd_phys >> 32));
     hda_wr32(s_hda.isd_off + HDA_SD_CBL, HDA_RING_FRAMES * 4u);
@@ -335,8 +338,8 @@ static bool hda_setup_corb_rirb(void) {
     s_hda.rirb_cnt = (rsz_bits == 2u) ? 256u : (rsz_bits == 1u) ? 16u : 2u;
     hda_wr8(HDA_REG_RIRBSIZE, rsz_bits);
 
-    uint64_t cphys = (uint64_t)(uintptr_t)s_hda.corb;
-    uint64_t rphys = (uint64_t)(uintptr_t)s_hda.rirb;
+    uint64_t cphys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_hda.corb, false);
+    uint64_t rphys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_hda.rirb, false);
     hda_wr32(HDA_REG_CORBLBASE, (uint32_t)cphys);
     hda_wr32(HDA_REG_CORBUBASE, (uint32_t)(cphys >> 32));
     hda_wr32(HDA_REG_RIRBLBASE, (uint32_t)rphys);
@@ -451,6 +454,8 @@ const audio_hw_ops_t *hda_probe(void) {
         }
     }
     if (found_cad == 0xFFu) {
+        hda_wr8(HDA_REG_CORBCTL, 0x00u);
+        hda_wr8(HDA_REG_RIRBCTL, 0x00u);
         memset(&s_hda, 0, sizeof(s_hda));
         return NULL;
     }
@@ -470,6 +475,8 @@ const audio_hw_ops_t *hda_probe(void) {
         }
     }
     if (afg_nid == 0u) {
+        hda_wr8(HDA_REG_CORBCTL, 0x00u);
+        hda_wr8(HDA_REG_RIRBCTL, 0x00u);
         memset(&s_hda, 0, sizeof(s_hda));
         return NULL;
     }
@@ -513,6 +520,8 @@ const audio_hw_ops_t *hda_probe(void) {
     }
 
     if (s_hda.dac_nid == 0u) {
+        hda_wr8(HDA_REG_CORBCTL, 0x00u);
+        hda_wr8(HDA_REG_RIRBCTL, 0x00u);
         memset(&s_hda, 0, sizeof(s_hda));
         return NULL;
     }
@@ -532,16 +541,20 @@ const audio_hw_ops_t *hda_probe(void) {
     s_hda.out_bdl  = (hda_bdl_entry_t *)memory_map_alloc(4096u, 4096u);
     s_hda.out_ring = (int16_t *)memory_map_alloc(HDA_RING_FRAMES * 4u, 4096u);
     if (!s_hda.out_bdl || !s_hda.out_ring) {
+        hda_wr8(HDA_REG_CORBCTL, 0x00u);
+        hda_wr8(HDA_REG_RIRBCTL, 0x00u);
         memset(&s_hda, 0, sizeof(s_hda));
         return NULL;
     }
     memset(s_hda.out_bdl, 0, 4096u);
     memset(s_hda.out_ring, 0, HDA_RING_FRAMES * 4u);
-    uint64_t out_phys = (uint64_t)(uintptr_t)s_hda.out_ring;
+    /* Translate each 512-frame period entry via virt_to_phys and fire IOC every period (512 frames) */
     for (uint32_t i = 0u; i < HDA_BDL_ENTRIES; i++) {
-        s_hda.out_bdl[i].addr  = out_phys + (uint64_t)i * (HDA_PERIOD_FRAMES * 4u);
+        uint64_t seg_phys = (uint64_t)address_space_virt_to_phys(
+            (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_hda.out_ring + (size_t)i * (HDA_PERIOD_FRAMES * 4u)), false);
+        s_hda.out_bdl[i].addr  = seg_phys;
         s_hda.out_bdl[i].len   = HDA_PERIOD_FRAMES * 4u;
-        s_hda.out_bdl[i].flags = ((i & 3u) == 3u) ? 1u : 0u;
+        s_hda.out_bdl[i].flags = 1u; /* IOC every 512-frame period */
     }
 
     bool capture_ok = false;
@@ -551,11 +564,12 @@ const audio_hw_ops_t *hda_probe(void) {
         if (s_hda.in_bdl && s_hda.in_ring) {
             memset(s_hda.in_bdl, 0, 4096u);
             memset(s_hda.in_ring, 0, HDA_RING_FRAMES * 4u);
-            uint64_t in_phys = (uint64_t)(uintptr_t)s_hda.in_ring;
             for (uint32_t i = 0u; i < HDA_BDL_ENTRIES; i++) {
-                s_hda.in_bdl[i].addr  = in_phys + (uint64_t)i * (HDA_PERIOD_FRAMES * 4u);
+                uint64_t seg_phys = (uint64_t)address_space_virt_to_phys(
+                    (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_hda.in_ring + (size_t)i * (HDA_PERIOD_FRAMES * 4u)), false);
+                s_hda.in_bdl[i].addr  = seg_phys;
                 s_hda.in_bdl[i].len   = HDA_PERIOD_FRAMES * 4u;
-                s_hda.in_bdl[i].flags = ((i & 3u) == 3u) ? 1u : 0u;
+                s_hda.in_bdl[i].flags = 1u; /* IOC every 512-frame period */
             }
             hda_verb_corb(s_hda.codec_cad, s_hda.adc_nid, 0x70620u, NULL);
             hda_verb_corb(s_hda.codec_cad, s_hda.adc_nid, 0x20000u | (uint32_t)s_hda.sd_fmt, NULL);

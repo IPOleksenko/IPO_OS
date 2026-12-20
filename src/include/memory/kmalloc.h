@@ -6,9 +6,10 @@
 #include <stdbool.h>
 #include <types.h>
 
-#define KMALLOC_HEAP_START  ((ipo_vaddr_t)0x4000000u)  /* 64 MiB */
+ipo_vaddr_t kmalloc_get_heap_start(void);
 size_t kmalloc_get_heap_capacity(void);
 
+#define KMALLOC_HEAP_START  (kmalloc_get_heap_start())
 #define KMALLOC_HEAP_SIZE   (kmalloc_get_heap_capacity())
 
 void* kmalloc(size_t size);

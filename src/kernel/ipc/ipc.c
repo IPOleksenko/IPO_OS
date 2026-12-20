@@ -622,8 +622,9 @@ void ipc_process_terminated(uint32_t pid) {
                                              ep->id);
                 }
             }
+            uint32_t closed_id = ep->id;
             ipc_endpoint_clear_locked(ep);
-            ipc_wake_waiters_locked(ep->id, IPC_WAIT_ANY);
+            ipc_wake_waiters_locked(closed_id, IPC_WAIT_ANY);
         } else {
             for (uint32_t c = 0u; c < ep->client_capacity; c++) {
                 if (ep->clients[c].pid == pid) {
@@ -659,7 +660,8 @@ bool ipc_is_locked(void) {
 }
 
 void ipc_force_unlock(void) {
-    spin_unlock(&ipc_lock);
+    /* Only force-release subsystem locks safely via their own helpers; do not
+     * blindly break another CPU's active ipc_lock on a cross-core crash. */
     ipc_stream_force_unlock();
     ipc_shared_memory_force_unlock();
 }

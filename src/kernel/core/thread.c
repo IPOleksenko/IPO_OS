@@ -1345,15 +1345,11 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         return thread_sync_call(proc, cur_th, argc, argv);
     }
 
-    size_t args_cnt = (argc > 3u) ? (size_t)argc : 3u;
-    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
-    if (!args) return (ipo_uarg_t)-1;
-    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
+    ipo_uarg_t args[4] = {0u, 0u, 0u, 0u};
 
     if (num == IPO_SYSCALL_THREAD_CREATE) {
         bool copy_ok = ipc_copy_syscall_args(argc, argv, 3u, args);
         ipo_uarg_t fn = args[0], arg = args[1], out_tid = args[2];
-        kfree(args);
         if (!copy_ok || fn == 0u || out_tid == 0u ||
             !ipc_user_range((void *)(ipo_vaddr_t)out_tid, sizeof(uint32_t))) {
             return (ipo_uarg_t)-1;
@@ -1368,7 +1364,6 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     }
 
     if (num == IPO_SYSCALL_THREAD_SELF) {
-        kfree(args);
         return cur_th->id;
     }
 
@@ -1377,10 +1372,7 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         if (argc > 0u) {
             bool copy_ok = ipc_copy_syscall_args(argc, argv, 1u, args);
             result = (void *)(ipo_vaddr_t)args[0];
-            kfree(args);
             if (!copy_ok) return (ipo_uarg_t)-1;
-        } else {
-            kfree(args);
         }
         thread_exit_current(proc, cur_th, result);
     }
@@ -1389,7 +1381,6 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         bool copy_ok = ipc_copy_syscall_args(argc, argv, 2u, args);
         uint32_t target_id = (uint32_t)args[0];
         ipo_uarg_t out_res = args[1];
-        kfree(args);
         if (!copy_ok || out_res == 0u ||
             !ipc_user_range((void *)(ipo_vaddr_t)out_res, sizeof(ipo_uarg_t))) {
             return (ipo_uarg_t)-1;
@@ -1433,7 +1424,6 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     if (num == IPO_SYSCALL_THREAD_DETACH) {
         bool copy_ok = ipc_copy_syscall_args(argc, argv, 1u, args);
         uint32_t target_id = (uint32_t)args[0];
-        kfree(args);
         if (!copy_ok) return (ipo_uarg_t)-1;
         return (thread_detach_id(proc, target_id) == 0) ? 0u : (ipo_uarg_t)-1;
     }
@@ -1441,7 +1431,6 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     if (num == IPO_SYSCALL_THREAD_SET_TLS) {
         bool copy_ok = ipc_copy_syscall_args(argc, argv, 1u, args);
         ipo_vaddr_t tls_base = (ipo_vaddr_t)args[0];
-        kfree(args);
         if (!copy_ok) return (ipo_uarg_t)-1;
         cur_th->tls_base = tls_base;
         trap_set_user_tls_base(cur_th->tls_base);
@@ -1449,14 +1438,12 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     }
 
     if (num == IPO_SYSCALL_THREAD_GET_TLS) {
-        kfree(args);
         return (ipo_uarg_t)cur_th->tls_base;
     }
 
     if (num == IPO_SYSCALL_NANOSLEEP) {
         bool copy_ok = ipc_copy_syscall_args(argc, argv, 2u, args);
         ipo_uarg_t req_arg = args[0], rem_arg = args[1];
-        kfree(args);
         if (!copy_ok || req_arg == 0u ||
             !ipc_user_range((const void *)(ipo_vaddr_t)req_arg, sizeof(ipo_timespec_t))) {
             return (ipo_uarg_t)-1;
@@ -1508,20 +1495,11 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     }
 
     if (num == IPO_SYSCALL_FUTEX) {
-        size_t fargs_cnt = (argc > 4u) ? (size_t)argc : 4u;
-        ipo_uarg_t *fargs = (ipo_uarg_t *)kmalloc(fargs_cnt * sizeof(ipo_uarg_t));
-        if (!fargs) {
-            kfree(args);
-            return (ipo_uarg_t)-1;
-        }
-        memset(fargs, 0, fargs_cnt * sizeof(ipo_uarg_t));
-        bool copy_ok = ipc_copy_syscall_args(argc, argv, 4u, fargs);
-        uintptr_t uaddr = (uintptr_t)fargs[0];
-        uint32_t op = (uint32_t)fargs[1];
-        uint32_t val = (uint32_t)fargs[2];
-        ipo_uarg_t timeout_arg = fargs[3];
-        kfree(fargs);
-        kfree(args);
+        bool copy_ok = ipc_copy_syscall_args(argc, argv, 4u, args);
+        uintptr_t uaddr = (uintptr_t)args[0];
+        uint32_t op = (uint32_t)args[1];
+        uint32_t val = (uint32_t)args[2];
+        ipo_uarg_t timeout_arg = args[3];
         if (!copy_ok) return (ipo_uarg_t)-1;
         if (uaddr == 0u || (uaddr & 3u) != 0u ||
             !ipc_user_range((const void *)uaddr, sizeof(uint32_t))) {
@@ -1555,11 +1533,18 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                     }
                     const ipo_timespec_t *ts = (const ipo_timespec_t *)(ipo_vaddr_t)timeout_arg;
                     if (ts->tv_nsec >= 1000000000ULL) return (ipo_uarg_t)-1;
-                    uint64_t ns = ts->tv_sec * 1000000000ULL + ts->tv_nsec;
-                    deadline = timer_nanos() + (ns == 0ULL ? 1ULL : ns);
+                    uint64_t ns = (ts->tv_sec > (UINT64_MAX - ts->tv_nsec) / 1000000000ULL)
+                        ? UINT64_MAX
+                        : (ts->tv_sec * 1000000000ULL + ts->tv_nsec);
+                    if (ns == 0ULL) ns = 1ULL;
+                    uint64_t now_ns = timer_nanos();
+                    deadline = (ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + ns);
                 }
             } else if (timeout_arg != 0u) {
-                deadline = timer_nanos() + ((uint64_t)timeout_arg * 1000000ULL);
+                uint64_t ms = (uint64_t)timeout_arg;
+                uint64_t ns = (ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (ms * 1000000ULL);
+                uint64_t now_ns = timer_nanos();
+                deadline = (ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + ns);
             }
 
             /* Touch user word outside spinlock to ensure demand/page residency */
@@ -1611,6 +1596,5 @@ ipo_uarg_t process_thread_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
         return (ipo_uarg_t)-1;
     }
 
-    kfree(args);
     return (ipo_uarg_t)-1;
 }

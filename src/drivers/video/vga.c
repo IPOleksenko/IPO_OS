@@ -62,6 +62,7 @@ static uint16_t vga_get_crtc_port(void) {
 
 static void vga_disable_hw_cursor(void) {
     if (s_hw_cursor_disabled) return;
+    if (inb(0x3CC) == 0xFFu) return;
     uint16_t crtc_idx = vga_get_crtc_port();
     uint16_t crtc_dat = (uint16_t)(crtc_idx + 1u);
     outb(crtc_idx, 0x0Au);
@@ -81,7 +82,7 @@ void vga_probe_text_hardware(void) {
 
     /* Only sample text-mode geometry while hardware is in alphanumeric mode */
     if (gc6 == 0xFFu || (gc6 & 0x01u) != 0u || vbe_bga_is_enabled() ||
-        (!vbe_bga_is_available() && virtio_gpu_scanout_has_display())) {
+        (!vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display())) {
         return;
     }
 

@@ -404,8 +404,13 @@ void arch_cpu_atomic_patch_bytes(ipo_vaddr_t dst_vaddr, const void *src, ipo_siz
 }
 
 volatile uint8_t g_x86_has_fxsr = 0u;
+volatile uint8_t g_x86_has_sse2 = 0u;
+volatile uint8_t g_x86_is_long_mode = 0u;
+static volatile uint8_t s_pg_levels_cached = 0xFFu;
 
 void arch_cpu_enable_fpu_simd(void) {
+    s_pg_levels_cached = 0xFFu;
+    g_x86_is_long_mode = x86_is_long_mode_hw() ? 1u : 0u;
     ipo_reg_t cr0 = x86_read_cr0();
     cr0 &= ~(ipo_reg_t)(X86_CR0_EM | X86_CR0_TS);
     cr0 |= (ipo_reg_t)(X86_CR0_MP | X86_CR0_NE);
@@ -422,6 +427,11 @@ void arch_cpu_enable_fpu_simd(void) {
             }
             x86_write_cr4(cr4);
             g_x86_has_fxsr = 1u;
+            if (edx & (1u << 26)) {
+                uint32_t mxcsr = 0x1F80u;
+                __asm__ volatile("ldmxcsr %0" :: "m"(mxcsr));
+                g_x86_has_sse2 = 1u;
+            }
         }
     }
     x86_fninit();
@@ -461,11 +471,20 @@ ipo_vaddr_t arch_mmu_get_fault_addr(void) {
 }
 
 uint32_t arch_mmu_get_paging_levels(void) {
+    /* Cache paging levels once paging is enabled to avoid 2x CPUID + RDMSR EFER on every lookup */
+    uint8_t cached = __atomic_load_n(&s_pg_levels_cached, __ATOMIC_RELAXED);
+    if (cached != 0xFFu) return (uint32_t)cached;
     if ((x86_read_cr0() & (ipo_reg_t)X86_CR0_PG) == 0u) return 0u;
+    uint8_t lvls = 2u;
     if (x86_is_long_mode_hw()) {
-        return (x86_read_cr4() & (ipo_reg_t)X86_CR4_LA57) ? 5u : 4u;
+        g_x86_is_long_mode = 1u;
+        lvls = (x86_read_cr4() & (ipo_reg_t)X86_CR4_LA57) ? 5u : 4u;
+    } else {
+        g_x86_is_long_mode = 0u;
+        if (x86_read_cr4() & (ipo_reg_t)X86_CR4_PAE) lvls = 3u;
     }
-    return 2u;
+    __atomic_store_n(&s_pg_levels_cached, lvls, __ATOMIC_RELAXED);
+    return (uint32_t)lvls;
 }
 
 bool arch_mmu_is_paging_enabled(void) {
@@ -474,7 +493,10 @@ bool arch_mmu_is_paging_enabled(void) {
 
 void arch_mmu_enable_paging(ipo_paddr_t root_paddr, uint32_t paging_levels) {
     ipo_reg_t cr4 = x86_read_cr4();
-    if (paging_levels < 4u) {
+    if (paging_levels == 3u) {
+        cr4 |= (ipo_reg_t)X86_CR4_PAE;
+        x86_write_cr4(cr4);
+    } else if (paging_levels < 3u) {
         cr4 |= (ipo_reg_t)X86_CR4_PSE;
         x86_write_cr4(cr4);
     } else if (paging_levels == 5u && !x86_is_long_mode_hw()) {
@@ -483,6 +505,9 @@ void arch_mmu_enable_paging(ipo_paddr_t root_paddr, uint32_t paging_levels) {
     }
     x86_write_cr3((ipo_reg_t)root_paddr);
     x86_write_cr0(x86_read_cr0() | (ipo_reg_t)(X86_CR0_PE | X86_CR0_WP | X86_CR0_PG));
+    s_pg_levels_cached = 0xFFu;
+    g_x86_is_long_mode = x86_is_long_mode_hw() ? 1u : 0u;
+    (void)arch_mmu_get_paging_levels();
 }
 
 bool arch_mmu_is_vaddr_mapped(ipo_vaddr_t vaddr) {

@@ -19,6 +19,61 @@
 #include <system/timer.h>
 #include <wm.h>
 
+extern volatile uint8_t g_x86_has_sse2;
+
+static __attribute__((target("sse2"), noinline))
+void vga_sse2_copy_u32(uint32_t *dst, const uint32_t *src, int count) {
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const uint32_t *sp = src + i;
+        uint32_t *dp = dst + i;
+        __asm__ volatile(
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu %%xmm0, (%0)"
+            :: "r"(dp), "r"(sp) : "xmm0", "memory");
+    }
+    for (; i < count; i++) dst[i] = src[i];
+}
+
+static __attribute__((target("sse2"), noinline))
+bool vga_sse2_diff_copy_u32(uint32_t *shrow, const uint32_t *srow, int count, int *out_dx0, int *out_dx1) {
+    int dx0 = 0;
+    while (dx0 + 4 <= count) {
+        uint32_t mask = 0u;
+        const uint32_t *sp = srow + dx0;
+        const uint32_t *dp = shrow + dx0;
+        __asm__ volatile(
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu (%2), %%xmm1\n\t"
+            "pcmpeqd %%xmm1, %%xmm0\n\t"
+            "pmovmskb %%xmm0, %0"
+            : "=r"(mask) : "r"(sp), "r"(dp) : "xmm0", "xmm1");
+        if (mask != 0xFFFFu) break;
+        dx0 += 4;
+    }
+    while (dx0 < count && srow[dx0] == shrow[dx0]) dx0++;
+    if (dx0 >= count) return false;
+    int dx1 = count - 1;
+    while (dx1 - 3 >= dx0) {
+        uint32_t mask = 0u;
+        const uint32_t *sp = srow + (dx1 - 3);
+        const uint32_t *dp = shrow + (dx1 - 3);
+        __asm__ volatile(
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu (%2), %%xmm1\n\t"
+            "pcmpeqd %%xmm1, %%xmm0\n\t"
+            "pmovmskb %%xmm0, %0"
+            : "=r"(mask) : "r"(sp), "r"(dp) : "xmm0", "xmm1");
+        if (mask != 0xFFFFu) break;
+        dx1 -= 4;
+    }
+    while (dx1 > dx0 && srow[dx1] == shrow[dx1]) dx1--;
+    vga_sse2_copy_u32(shrow + dx0, srow + dx0, dx1 - dx0 + 1);
+    *out_dx0 = dx0;
+    *out_dx1 = dx1;
+    return true;
+}
+
 #define VGA_VRAM_ADDR 0xA0000
 
 typedef struct {
@@ -312,6 +367,12 @@ static void vga_gfx_unlock(void) {
     irq_restore(flags);
 }
 
+void vga_gfx_invalidate_hw_shadow_ext(void) {
+    vga_gfx_lock();
+    vga_gfx_invalidate_hw_shadow();
+    vga_gfx_unlock();
+}
+
 void vga_gfx_force_unlock_self(void) {
     ipo_reg_t flags = irq_save();
     uint32_t cpu = smp_get_current_cpu_id();
@@ -336,7 +397,7 @@ static bool vga_probe_gfx_hardware(void) {
     if (vbe_bga_is_enabled()) {
         return false;
     }
-    if (!vbe_bga_is_available() && virtio_gpu_scanout_has_display()) {
+    if (!vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display()) {
         return false;
     }
 
@@ -405,6 +466,20 @@ static void vga_gfx_calc_wm_size_from_terminal(int *out_w, int *out_h) {
     int wm_h = (term_rows > 0 && cell_h > 0) ? (term_rows * cell_h) : (int)vga_get_pixel_height();
     if (wm_w <= 0) wm_w = (int)vga_get_pixel_width();
     if (wm_h <= 0) wm_h = (int)vga_get_pixel_height();
+    if (wm_w <= 0 || wm_h <= 0) {
+        uint32_t mw = virtio_gpu_get_max_width();
+        uint32_t mh = virtio_gpu_get_max_height();
+        if (mw >= 1024u && mh >= 768u) {
+            wm_w = 1024;
+            wm_h = 768;
+        } else if (mw >= 320u && mh >= 200u) {
+            wm_w = (int)mw;
+            wm_h = (int)mh;
+        } else {
+            wm_w = 800;
+            wm_h = 600;
+        }
+    }
     if (out_w) *out_w = wm_w;
     if (out_h) *out_h = wm_h;
 }
@@ -429,7 +504,7 @@ void vga_gfx_init(void) {
 }
 
 void vga_gfx_refresh_virtio_display(void) {
-    if (s_resolution_configured || vbe_bga_is_available() || !virtio_gpu_scanout_has_display()) {
+    if (s_resolution_configured || vbe_bga_is_primary_active() || !virtio_gpu_scanout_has_display()) {
         return;
     }
     s_gfx_initialized = false;
@@ -518,7 +593,7 @@ void vga_save_text_state(void) {
     has_saved_text_vram = true;
     putchar_release_lock(out_flags);
 
-    if (text_state_saved || (!vbe_bga_is_available() && virtio_gpu_scanout_has_display())) return;
+    if (text_state_saved || (!vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display())) return;
 
     saved_misc = inb(0x3CC);
 
@@ -600,7 +675,7 @@ static void vga_set_mode_13h_hardware_locked(void) {
      * DISPI mode switches otherwise wipe palette and font RAM. */
     vga_save_text_state();
     bool bga_attempted = false;
-    if (vbe_bga_is_available()) {
+    if (vbe_bga_is_primary_active()) {
         if (vga_bga_matches_request(requested_gfx_width, requested_gfx_height)) {
             is_gfx = true;
             return;
@@ -649,7 +724,7 @@ static void vga_set_mode_13h_hardware_locked(void) {
     if (vbe_bga_is_enabled()) {
         vbe_bga_disable();
     }
-    if (!vbe_bga_is_available() && virtio_gpu_scanout_has_display()) {
+    if (!vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display()) {
         int tw = requested_gfx_width;
         int th = requested_gfx_height;
         if (tw <= 0 || th <= 0) {
@@ -665,19 +740,23 @@ static void vga_set_mode_13h_hardware_locked(void) {
                 }
             }
             if (s_vgpu_shadow_fb && s_vgpu_shadow_cap >= need) {
-                memset(s_vgpu_shadow_fb, 0, need * sizeof(uint32_t));
-                s_vgpu_w = tw;
-                s_vgpu_h = th;
-                s_vgpu_active = true;
-                is_gfx = true;
-                vga_gfx_init_default_palette();
-                virtio_gpu_scanout_present_xrgb8888(s_vgpu_shadow_fb, tw, th, tw, 0, 0, tw, th);
+                if (!s_vgpu_active || s_vgpu_w != tw || s_vgpu_h != th) {
+                    memset(s_vgpu_shadow_fb, 0, need * sizeof(uint32_t));
+                    s_vgpu_w = tw;
+                    s_vgpu_h = th;
+                    s_vgpu_active = true;
+                    is_gfx = true;
+                    vga_gfx_init_default_palette();
+                    virtio_gpu_scanout_present_xrgb8888(s_vgpu_shadow_fb, tw, th, tw, 0, 0, tw, th);
+                } else {
+                    is_gfx = true;
+                }
                 mouse_set_bounds_from_display();
                 return;
             }
         }
     }
-    if (!vbe_bga_is_available() && !virtio_gpu_scanout_has_display() && !vga_legacy_hw_present()) {
+    if (!vbe_bga_is_primary_active() && !virtio_gpu_scanout_has_display() && !vga_legacy_hw_present()) {
         int tw = requested_gfx_width;
         int th = requested_gfx_height;
         if (tw <= 0 || th <= 0) {
@@ -801,7 +880,7 @@ static void vga_set_mode_text_hardware_locked(void) {
     bool was_gfx = is_gfx || vbe_bga_is_enabled() || s_vgpu_active || s_headless_active;
     serial_printf("[vga] text hardware mode set (is_gfx=%d)\n", (int)is_gfx);
     virtio_gpu_scanout_disable();
-    if ((!vbe_bga_is_available() && s_vgpu_active) || s_headless_active) {
+    if ((!vbe_bga_is_primary_active() && s_vgpu_active) || s_headless_active) {
         ipo_reg_t out_flags = putchar_acquire_lock();
         uint16_t active_cursor = has_saved_text_vram ? saved_cursor_pos : vga_get_cursor_position();
         bool active_visible = has_saved_text_vram ? saved_cursor_visible : vga_is_cursor_visible();
@@ -981,7 +1060,7 @@ void vga_gfx_get_screen_bounds(int *out_w, int *out_h) {
     int h = s_init_screen_height;
     bool graphics_mode = is_gfx || vga_is_graphics_mode();
 
-    if (vbe_bga_is_available() && vbe_bga_is_enabled()) {
+    if (vbe_bga_is_primary_active() && vbe_bga_is_enabled()) {
         int bga_w = vbe_bga_get_width();
         int bga_h = vbe_bga_get_height();
         w = bga_w;
@@ -995,7 +1074,7 @@ void vga_gfx_get_screen_bounds(int *out_w, int *out_h) {
     } else if (graphics_mode) {
         w = vga_gfx_get_mode13h_width();
         h = vga_gfx_get_mode13h_height();
-    } else if ((vbe_bga_is_available() || virtio_gpu_scanout_has_display()) &&
+    } else if ((vbe_bga_is_primary_active() || virtio_gpu_scanout_has_display()) &&
                requested_gfx_width > 0 && requested_gfx_height > 0) {
         w = requested_gfx_width;
         h = requested_gfx_height;
@@ -1093,9 +1172,13 @@ static bool vga_gfx_apply_resolution_common(const char *w_str, const char *h_str
     vga_gfx_lock();
     requested_gfx_width = hw_w;
     requested_gfx_height = hw_h;
+    /* Use actual BGA VRAM or VirtIO-GPU capacity instead of hardcoded 16 MiB cutoff */
+    uint64_t avail_vram = 0ULL;
+    if (vbe_bga_is_primary_active()) avail_vram = (uint64_t)vbe_bga_get_vram_bytes();
+    if (avail_vram == 0ULL && virtio_gpu_scanout_has_display()) avail_vram = 256ULL * 1024ULL * 1024ULL;
     requested_gfx_bpp = ((hw_w > VGA_GFX_WIDTH || hw_h > VGA_GFX_HEIGHT) &&
-                         (uint64_t)hw_w * (uint64_t)hw_h * 4ULL <= 16ULL * 1024ULL * 1024ULL &&
-                         (vbe_bga_is_available() || virtio_gpu_scanout_has_display()))
+                         (uint64_t)hw_w * (uint64_t)hw_h * 4ULL <= avail_vram &&
+                         (vbe_bga_is_primary_active() || virtio_gpu_scanout_has_display()))
                         ? 32 : 8;
     s_resolution_configured = true;
     if (!from_user) {
@@ -1166,7 +1249,7 @@ bool vga_gfx_set_resolution(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_
 
     const char *dev_name = "VGA-Text/Mode13h";
     uint32_t proto_bits = 16u;
-    if (vbe_bga_is_available()) {
+    if (vbe_bga_is_primary_active()) {
         dev_name = "BGA/VBE";
         proto_bits = 16u;
     } else if (virtio_gpu_scanout_has_display()) {
@@ -1219,20 +1302,26 @@ static void vga_gfx_get_resolution_raw(int *out_w, int *out_h);
 void vga_gfx_get_resolution(udt_val_t *out_w, udt_val_t *out_h) {
     int w = 0, h = 0;
     vga_gfx_get_resolution_raw(&w, &h);
+    vga_gfx_lock();
+    char *ws = s_res_w_str ? vga_gfx_dup_str(s_res_w_str) : NULL;
+    char *hs = s_res_h_str ? vga_gfx_dup_str(s_res_h_str) : NULL;
+    vga_gfx_unlock();
     if (out_w) {
-        udt_val_t v = (s_res_w_str)
-            ? udt_from_dec_str(UDT_KIND_UINT, s_res_w_str)
+        udt_val_t v = ws
+            ? udt_from_dec_str(UDT_KIND_UINT, ws)
             : udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)(w > 0 ? w : 0));
         udt_assign(out_w, v);
         udt_val_destroy(&v);
     }
     if (out_h) {
-        udt_val_t v = (s_res_h_str)
-            ? udt_from_dec_str(UDT_KIND_UINT, s_res_h_str)
+        udt_val_t v = hs
+            ? udt_from_dec_str(UDT_KIND_UINT, hs)
             : udt_make_u64(UDT_KIND_UINT, (uint64_t)(uint32_t)(h > 0 ? h : 0));
         udt_assign(out_h, v);
         udt_val_destroy(&v);
     }
+    if (ws) kfree(ws);
+    if (hs) kfree(hs);
 }
 
 static void vga_gfx_get_resolution_raw(int *out_w, int *out_h) {
@@ -1442,20 +1531,45 @@ static inline uint32_t vga_pack_xrgb_to_hw(uint32_t xrgb, int bpp) {
 
 static void vga_write_xrgb_span_to_hw(volatile uint8_t *hw_row, int dst_x,
                                       const uint32_t *src_xrgb, int count, int hw_bpp) {
+    if (count <= 0) return;
     if (hw_bpp == 32) {
         vga_mmio_write_row32((volatile uint32_t *)hw_row + dst_x, src_xrgb, (size_t)count);
     } else if (hw_bpp == 24) {
-        volatile uint8_t *d = hw_row + (size_t)dst_x * 3u;
-        for (int x = 0; x < count; x++) {
-            uint32_t c = src_xrgb[x];
-            d[x * 3 + 0] = (uint8_t)(c & 0xFFu);
-            d[x * 3 + 1] = (uint8_t)((c >> 8) & 0xFFu);
-            d[x * 3 + 2] = (uint8_t)((c >> 16) & 0xFFu);
+        /* Pack in RAM first so WC/MMIO writes issue aligned 32-bit bursts instead of single bytes */
+        static uint8_t *s_row24 = NULL;
+        static size_t s_row24_cap = 0u;
+        size_t bytes = (size_t)count * 3u;
+        if (kgrow_array((void **)&s_row24, &s_row24_cap, bytes, 1u, 256u)) {
+            for (int x = 0; x < count; x++) {
+                uint32_t c = src_xrgb[x];
+                s_row24[x * 3 + 0] = (uint8_t)(c & 0xFFu);
+                s_row24[x * 3 + 1] = (uint8_t)((c >> 8) & 0xFFu);
+                s_row24[x * 3 + 2] = (uint8_t)((c >> 16) & 0xFFu);
+            }
+            vga_mmio_write_row(hw_row + (size_t)dst_x * 3u, s_row24, bytes);
+        } else {
+            volatile uint8_t *d = hw_row + (size_t)dst_x * 3u;
+            for (int x = 0; x < count; x++) {
+                uint32_t c = src_xrgb[x];
+                d[x * 3 + 0] = (uint8_t)(c & 0xFFu);
+                d[x * 3 + 1] = (uint8_t)((c >> 8) & 0xFFu);
+                d[x * 3 + 2] = (uint8_t)((c >> 16) & 0xFFu);
+            }
         }
     } else if (hw_bpp == 16 || hw_bpp == 15) {
-        volatile uint16_t *d = (volatile uint16_t *)hw_row + dst_x;
-        for (int x = 0; x < count; x++) {
-            d[x] = (uint16_t)vga_pack_xrgb_to_hw(src_xrgb[x], hw_bpp);
+        /* Pack pairs of 16-bit pixels into aligned 32-bit WC/MMIO writes */
+        static uint16_t *s_row16 = NULL;
+        static size_t s_row16_cap = 0u;
+        if (kgrow_array((void **)&s_row16, &s_row16_cap, (size_t)count, sizeof(uint16_t), 256u)) {
+            for (int x = 0; x < count; x++) {
+                s_row16[x] = (uint16_t)vga_pack_xrgb_to_hw(src_xrgb[x], hw_bpp);
+            }
+            vga_mmio_write_row(hw_row + (size_t)dst_x * 2u, (const uint8_t *)s_row16, (size_t)count * 2u);
+        } else {
+            volatile uint16_t *d = (volatile uint16_t *)hw_row + dst_x;
+            for (int x = 0; x < count; x++) {
+                d[x] = (uint16_t)vga_pack_xrgb_to_hw(src_xrgb[x], hw_bpp);
+            }
         }
     }
 }
@@ -1484,7 +1598,7 @@ static void vga_scale_8bpp(volatile uint8_t *dst_buf,
     }
 
     static volatile int s_scale_lock = 0;
-    static uint16_t *s_x_lut = NULL;
+    static uint32_t *s_x_lut = NULL;
     static size_t s_x_lut_cap = 0;
     static int s_x_lut_dst_w = 0;
     static int s_x_lut_src_w = 0;
@@ -1493,7 +1607,7 @@ static void vga_scale_8bpp(volatile uint8_t *dst_buf,
 
     if (__sync_lock_test_and_set(&s_scale_lock, 1) == 0) {
         if ((size_t)dst_w > s_x_lut_cap) {
-            uint16_t *nlut = (uint16_t *)krealloc(s_x_lut, (size_t)dst_w * sizeof(uint16_t));
+            uint32_t *nlut = (uint32_t *)krealloc(s_x_lut, (size_t)dst_w * sizeof(uint32_t));
             if (nlut) {
                 s_x_lut = nlut;
                 s_x_lut_cap = (size_t)dst_w;
@@ -1512,17 +1626,17 @@ static void vga_scale_8bpp(volatile uint8_t *dst_buf,
         if (s_x_lut && s_x_lut_cap >= (size_t)dst_w && s_row_buf && s_row_cap >= (size_t)dst_w) {
             if (s_x_lut_dst_w != dst_w || s_x_lut_src_w != src_w) {
                 for (int x = 0; x < dst_w; x++) {
-                    s_x_lut[x] = (uint16_t)(((uint32_t)x * (uint32_t)src_w) / (uint32_t)dst_w);
+                    s_x_lut[x] = (uint32_t)(((uint64_t)(uint32_t)x * (uint64_t)(uint32_t)src_w) / (uint64_t)(uint32_t)dst_w);
                 }
                 s_x_lut_dst_w = dst_w;
                 s_x_lut_src_w = src_w;
             }
 
-            const uint16_t *xlut = s_x_lut;
+            const uint32_t *xlut = s_x_lut;
             uint8_t *row_buf = s_row_buf;
             int prev_sy = -1;
             for (int y = 0; y < dst_h; y++) {
-                int sy = (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h);
+                int sy = (int)(((uint64_t)(uint32_t)y * (uint64_t)(uint32_t)src_h) / (uint64_t)(uint32_t)dst_h);
                 if (sy != prev_sy) {
                     const uint8_t *src = src_buf + (size_t)sy * (size_t)src_w;
                     int x = 0;
@@ -1668,7 +1782,7 @@ bool vga_gfx_set_mode_ex(int width, int height, int bpp) {
         (s_user_locked_resolution || wm_session_active() || vga_wm_has_foreign_windows())) {
         int cur_w = 0, cur_h = 0, cur_bpp = vga_gfx_get_active_bpp();
         vga_gfx_get_screen_bounds(&cur_w, &cur_h);
-        if (cur_bpp <= 0) cur_bpp = (vbe_bga_is_available() || virtio_gpu_scanout_has_display()) ? requested_gfx_bpp : 8;
+        if (cur_bpp <= 0) cur_bpp = (vbe_bga_is_primary_active() || virtio_gpu_scanout_has_display()) ? requested_gfx_bpp : 8;
         if (width == cur_w && height == cur_h && bpp == cur_bpp) {
             return true;
         }
@@ -1910,10 +2024,11 @@ void vga_gfx_blit_hardware_rect(const uint8_t *buf,
         vga_gfx_unlock();
         return;
     }
-    if (src_x < 0) { src_w += src_x; src_x = 0; }
-    if (src_y < 0) { src_h += src_y; src_y = 0; }
-    if (src_x + src_w > source_width) src_w = source_width - src_x;
-    if (src_y + src_h > source_height) src_h = source_height - src_y;
+    if (src_x < 0) { if (src_w <= -src_x) { vga_gfx_unlock(); return; } src_w += src_x; src_x = 0; }
+    if (src_y < 0) { if (src_h <= -src_y) { vga_gfx_unlock(); return; } src_h += src_y; src_y = 0; }
+    if (src_x >= source_width || src_y >= source_height) { vga_gfx_unlock(); return; }
+    if (src_w > source_width - src_x) src_w = source_width - src_x;
+    if (src_h > source_height - src_y) src_h = source_height - src_y;
     if (src_w <= 0 || src_h <= 0) {
         vga_gfx_unlock();
         return;
@@ -1935,6 +2050,57 @@ void vga_gfx_blit_hardware_rect(const uint8_t *buf,
                                             dx0, dy0, dx1 - dx0, dy1 - dy0);
     }
     vga_gfx_unlock();
+}
+
+typedef struct {
+    const uint32_t *buf;
+    int stride_pixels;
+    int dst_w;
+    int src_x;
+    int src_y;
+    int src_w;
+    bool use_shadow;
+    int *row_dx0;
+    int *row_dx1;
+} vga_blit_par_ctx_t;
+
+static void vga_blit_diff_strip(uint32_t start, uint32_t end, uint32_t cpu_id, void *raw_ctx) {
+    (void)cpu_id;
+    vga_blit_par_ctx_t *p = (vga_blit_par_ctx_t *)raw_ctx;
+    for (uint32_t r = start; r < end; r++) {
+        int y = p->src_y + (int)r;
+        const uint32_t *srow = p->buf + (size_t)y * (size_t)p->stride_pixels + p->src_x;
+        int dx0 = 0, dx1 = p->src_w - 1;
+        if (p->use_shadow && s_hw_shadow_row_ok[y]) {
+            uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)p->dst_w + p->src_x;
+            if (g_x86_has_sse2) {
+                if (!vga_sse2_diff_copy_u32(shrow, srow, p->src_w, &dx0, &dx1)) {
+                    p->row_dx0[y] = 1;
+                    p->row_dx1[y] = 0;
+                    continue;
+                }
+            } else {
+                while (dx0 < p->src_w && srow[dx0] == shrow[dx0]) dx0++;
+                if (dx0 >= p->src_w) {
+                    p->row_dx0[y] = 1;
+                    p->row_dx1[y] = 0;
+                    continue;
+                }
+                while (dx1 > dx0 && srow[dx1] == shrow[dx1]) dx1--;
+                memcpy(shrow + dx0, srow + dx0, (size_t)(dx1 - dx0 + 1) * sizeof(uint32_t));
+            }
+        } else if (p->use_shadow) {
+            uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)p->dst_w + p->src_x;
+            if (g_x86_has_sse2) {
+                vga_sse2_copy_u32(shrow, srow, p->src_w);
+            } else {
+                memcpy(shrow, srow, (size_t)p->src_w * sizeof(uint32_t));
+            }
+            if (p->src_x == 0 && p->src_w == p->dst_w) s_hw_shadow_row_ok[y] = 1u;
+        }
+        p->row_dx0[y] = dx0;
+        p->row_dx1[y] = dx1;
+    }
 }
 
 void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
@@ -1959,10 +2125,11 @@ void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
         return;
     }
 
-    if (src_x < 0) { src_w += src_x; src_x = 0; }
-    if (src_y < 0) { src_h += src_y; src_y = 0; }
-    if (src_x + src_w > source_width) src_w = source_width - src_x;
-    if (src_y + src_h > source_height) src_h = source_height - src_y;
+    if (src_x < 0) { if (src_w <= -src_x) { vga_gfx_unlock(); return; } src_w += src_x; src_x = 0; }
+    if (src_y < 0) { if (src_h <= -src_y) { vga_gfx_unlock(); return; } src_h += src_y; src_y = 0; }
+    if (src_x >= source_width || src_y >= source_height) { vga_gfx_unlock(); return; }
+    if (src_w > source_width - src_x) src_w = source_width - src_x;
+    if (src_h > source_height - src_y) src_h = source_height - src_y;
     if (src_w <= 0 || src_h <= 0) {
         vga_gfx_unlock();
         return;
@@ -1982,53 +2149,104 @@ void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
             s_hw_shadow_bpp = hw_bpp;
             s_hw_shadow_fb = dst_fb;
         }
-        bool is_vgpu_scan = (hw_bpp == 32 && !vbe_bga_is_enabled() && virtio_gpu_scanout_has_display());
+        bool is_vgpu_scan = (hw_bpp == 32 && !vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display());
         int ux0 = src_x + src_w, uy0 = src_y + src_h, ux1 = src_x - 1, uy1 = src_y - 1;
-        for (int r = 0; r < src_h; r++) {
-            int y = src_y + r;
-            const uint32_t *srow = buf + (size_t)y * (size_t)stride_pixels + src_x;
-            int dx0 = 0, dx1 = src_w - 1;
-            if (use_shadow && s_hw_shadow_row_ok[y]) {
-                uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)dst_w + src_x;
-                while (dx0 < src_w && srow[dx0] == shrow[dx0]) dx0++;
-                if (dx0 >= src_w) continue;
-                while (dx1 > dx0 && srow[dx1] == shrow[dx1]) dx1--;
-                memcpy(shrow + dx0, srow + dx0, (size_t)(dx1 - dx0 + 1) * sizeof(uint32_t));
-            } else if (use_shadow) {
-                uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)dst_w + src_x;
-                memcpy(shrow, srow, (size_t)src_w * sizeof(uint32_t));
-                if (src_x == 0 && src_w == dst_w) s_hw_shadow_row_ok[y] = 1u;
-            }
-            int gx0 = src_x + dx0, gx1 = src_x + dx1;
-            if (gx0 < ux0) ux0 = gx0;
-            if (gx1 > ux1) ux1 = gx1;
-            if (y < uy0) uy0 = y;
-            if (y > uy1) uy1 = y;
-            if (is_vgpu_scan) {
-                if (s_vgpu_active && s_vgpu_shadow_fb) {
-                    memcpy(s_vgpu_shadow_fb + (size_t)y * (size_t)dst_w + gx0,
-                           srow + dx0, (size_t)(dx1 - dx0 + 1) * sizeof(uint32_t));
+
+        static int *s_par_dx0 = NULL, *s_par_dx1 = NULL;
+        static size_t s_par_dx0_cap = 0u, s_par_dx1_cap = 0u;
+        bool do_par = ((uint64_t)src_w * (uint64_t)src_h >= 16384ULL && src_h >= 8 &&
+                       smp_get_active_cpu_count() > 1u &&
+                       kgrow_array((void **)&s_par_dx0, &s_par_dx0_cap, (size_t)dst_h, sizeof(int), 64u) &&
+                       kgrow_array((void **)&s_par_dx1, &s_par_dx1_cap, (size_t)dst_h, sizeof(int), 64u));
+
+        if (do_par) {
+            vga_blit_par_ctx_t pctx = {
+                .buf = buf,
+                .stride_pixels = stride_pixels,
+                .dst_w = dst_w,
+                .src_x = src_x,
+                .src_y = src_y,
+                .src_w = src_w,
+                .use_shadow = use_shadow,
+                .row_dx0 = s_par_dx0,
+                .row_dx1 = s_par_dx1
+            };
+            smp_parallel_for((uint32_t)src_h, 4u, vga_blit_diff_strip, &pctx);
+            for (int r = 0; r < src_h; r++) {
+                int y = src_y + r;
+                int dx0 = s_par_dx0[y], dx1 = s_par_dx1[y];
+                if (dx1 < dx0) continue;
+                int gx0 = src_x + dx0, gx1 = src_x + dx1;
+                if (gx0 < ux0) ux0 = gx0;
+                if (gx1 > ux1) ux1 = gx1;
+                if (y < uy0) uy0 = y;
+                if (y > uy1) uy1 = y;
+                if (!is_vgpu_scan) {
+                    const uint32_t *srow = buf + (size_t)y * (size_t)stride_pixels + src_x;
+                    volatile uint8_t *drow = (volatile uint8_t *)dst_fb + (size_t)y * (size_t)pitch;
+                    vga_write_xrgb_span_to_hw(drow, gx0, srow + dx0, dx1 - dx0 + 1, hw_bpp);
                 }
-            } else {
-                volatile uint8_t *drow = (volatile uint8_t *)dst_fb + (size_t)y * (size_t)pitch;
-                vga_write_xrgb_span_to_hw(drow, gx0, srow + dx0, dx1 - dx0 + 1, hw_bpp);
+            }
+        } else {
+            for (int r = 0; r < src_h; r++) {
+                int y = src_y + r;
+                const uint32_t *srow = buf + (size_t)y * (size_t)stride_pixels + src_x;
+                int dx0 = 0, dx1 = src_w - 1;
+                if (use_shadow && s_hw_shadow_row_ok[y]) {
+                    uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)dst_w + src_x;
+                    if (g_x86_has_sse2) {
+                        if (!vga_sse2_diff_copy_u32(shrow, srow, src_w, &dx0, &dx1)) continue;
+                    } else {
+                        while (dx0 < src_w && srow[dx0] == shrow[dx0]) dx0++;
+                        if (dx0 >= src_w) continue;
+                        while (dx1 > dx0 && srow[dx1] == shrow[dx1]) dx1--;
+                        memcpy(shrow + dx0, srow + dx0, (size_t)(dx1 - dx0 + 1) * sizeof(uint32_t));
+                    }
+                } else if (use_shadow) {
+                    uint32_t *shrow = s_hw_shadow32 + (size_t)y * (size_t)dst_w + src_x;
+                    if (g_x86_has_sse2) {
+                        vga_sse2_copy_u32(shrow, srow, src_w);
+                    } else {
+                        memcpy(shrow, srow, (size_t)src_w * sizeof(uint32_t));
+                    }
+                    if (src_x == 0 && src_w == dst_w) s_hw_shadow_row_ok[y] = 1u;
+                }
+                int gx0 = src_x + dx0, gx1 = src_x + dx1;
+                if (gx0 < ux0) ux0 = gx0;
+                if (gx1 > ux1) ux1 = gx1;
+                if (y < uy0) uy0 = y;
+                if (y > uy1) uy1 = y;
+                if (!is_vgpu_scan) {
+                    volatile uint8_t *drow = (volatile uint8_t *)dst_fb + (size_t)y * (size_t)pitch;
+                    vga_write_xrgb_span_to_hw(drow, gx0, srow + dx0, dx1 - dx0 + 1, hw_bpp);
+                }
             }
         }
         if (is_vgpu_scan && ux1 >= ux0 && uy1 >= uy0) {
-            (void)virtio_gpu_scanout_present_xrgb8888(buf, source_width, source_height,
-                                                      stride_pixels, ux0, uy0,
-                                                      ux1 - ux0 + 1, uy1 - uy0 + 1);
+            if (!virtio_gpu_scanout_present_xrgb8888(buf, source_width, source_height,
+                                                     stride_pixels, ux0, uy0,
+                                                     ux1 - ux0 + 1, uy1 - uy0 + 1)) {
+                /* Failed present: invalidate shadow rows so next frame retries them */
+                if (use_shadow) memset(s_hw_shadow_row_ok, 0, (size_t)dst_h);
+            }
         }
         vga_gfx_unlock();
         return;
     }
 
+    /* Scaled blit invalidates direct-blit shadow cache */
+    if (s_hw_shadow_row_ok && s_hw_shadow_h > 0) {
+        memset(s_hw_shadow_row_ok, 0, (size_t)s_hw_shadow_h);
+    }
+
     static uint32_t *s_scale_row = NULL;
     static size_t s_scale_row_cap = 0u;
+    int64_t sx1_64 = (int64_t)src_x + (int64_t)src_w;
+    int64_t sy1_64 = (int64_t)src_y + (int64_t)src_h;
     int dx0 = scale_to_display ? (int)(((uint64_t)src_x * (uint64_t)dst_w) / (uint64_t)source_width) : 0;
-    int dx1 = scale_to_display ? (int)(((uint64_t)(src_x + src_w) * (uint64_t)dst_w + (uint64_t)source_width - 1ULL) / (uint64_t)source_width) : dst_w;
+    int dx1 = scale_to_display ? (int)(((uint64_t)sx1_64 * (uint64_t)dst_w + (uint64_t)source_width - 1ULL) / (uint64_t)source_width) : dst_w;
     int dy0 = scale_to_display ? (int)(((uint64_t)src_y * (uint64_t)dst_h) / (uint64_t)source_height) : 0;
-    int dy1 = scale_to_display ? (int)(((uint64_t)(src_y + src_h) * (uint64_t)dst_h + (uint64_t)source_height - 1ULL) / (uint64_t)source_height) : dst_h;
+    int dy1 = scale_to_display ? (int)(((uint64_t)sy1_64 * (uint64_t)dst_h + (uint64_t)source_height - 1ULL) / (uint64_t)source_height) : dst_h;
     if (dx0 < 0) dx0 = 0;
     if (dy0 < 0) dy0 = 0;
     if (dx1 > dst_w) dx1 = dst_w;
@@ -2043,15 +2261,20 @@ void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
         return;
     }
 
+    /* Fixed-point 16.16 DDA stepping with 64-bit accumulators prevents overflow at any resolution */
+    uint64_t x_step = (dst_w > 0) ? (((uint64_t)source_width << 16) / (uint64_t)dst_w) : 0ULL;
+    uint64_t y_step = (dst_h > 0) ? (((uint64_t)source_height << 16) / (uint64_t)dst_h) : 0ULL;
+    uint64_t sy_fp = (uint64_t)dy0 * y_step;
     int prev_sy = -1;
-    for (int y = dy0; y < dy1; y++) {
-        int sy = (int)(((uint32_t)y * (uint32_t)source_height) / (uint32_t)dst_h);
+    for (int y = dy0; y < dy1; y++, sy_fp += y_step) {
+        int sy = (int)(sy_fp >> 16);
         if (sy >= source_height) sy = source_height - 1;
         volatile uint8_t *drow = (volatile uint8_t *)dst_fb + (size_t)y * (size_t)pitch;
         if (sy != prev_sy) {
             const uint32_t *srow = buf + (size_t)sy * (size_t)stride_pixels;
-            for (int i = 0; i < span_w; i++) {
-                int sx = (int)(((uint32_t)(dx0 + i) * (uint32_t)source_width) / (uint32_t)dst_w);
+            uint64_t sx_fp = (uint64_t)dx0 * x_step;
+            for (int i = 0; i < span_w; i++, sx_fp += x_step) {
+                int sx = (int)(sx_fp >> 16);
                 if (sx >= source_width) sx = source_width - 1;
                 s_scale_row[i] = srow[sx];
             }

@@ -76,39 +76,55 @@ char *strstr(const char *haystack, const char *needle) {
 void* memset(void *s, int c, size_t n) {
     uint8_t *p = (uint8_t *)s;
     uint8_t v = (uint8_t)c;
-    while (n > 0 && ((uintptr_t)p & 3u) != 0u) {
+    if (n >= 64u) {
+        while (n > 0u && ((uintptr_t)p & 3u) != 0u) {
+            *p++ = v;
+            n--;
+        }
+        uint32_t v32 = (uint32_t)v * 0x01010101u;
+        size_t dwords = n >> 2;
+        __asm__ volatile("cld\n\trep stosl"
+                         : "+D"(p), "+c"(dwords)
+                         : "a"(v32)
+                         : "memory");
+        n &= 3u;
+        while (n-- > 0u) *p++ = v;
+        return s;
+    }
+    while (n > 0u && ((uintptr_t)p & 3u) != 0u) {
         *p++ = v;
         n--;
     }
     if (n >= 4u) {
-        uint32_t v32 = (uint32_t)v | ((uint32_t)v << 8) |
-                       ((uint32_t)v << 16) | ((uint32_t)v << 24);
+        uint32_t v32 = (uint32_t)v * 0x01010101u;
         uint32_t *p32 = (uint32_t *)p;
         size_t words = n >> 2;
-        while (words >= 4u) {
-            p32[0] = v32;
-            p32[1] = v32;
-            p32[2] = v32;
-            p32[3] = v32;
-            p32 += 4;
-            words -= 4u;
-        }
-        while (words-- > 0u) {
-            *p32++ = v32;
-        }
+        while (words-- > 0u) *p32++ = v32;
         p = (uint8_t *)p32;
         n &= 3u;
     }
-    while (n-- > 0u) {
-        *p++ = v;
-    }
+    while (n-- > 0u) *p++ = v;
     return s;
 }
 
 void* memcpy(void *dest, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dest;
     const uint8_t *s = (const uint8_t *)src;
-    while (n > 0 && ((uintptr_t)d & 3u) != 0u) {
+    if (n >= 64u) {
+        while (n > 0u && ((uintptr_t)d & 3u) != 0u) {
+            *d++ = *s++;
+            n--;
+        }
+        size_t dwords = n >> 2;
+        __asm__ volatile("cld\n\trep movsl"
+                         : "+D"(d), "+S"(s), "+c"(dwords)
+                         :
+                         : "memory");
+        n &= 3u;
+        while (n-- > 0u) *d++ = *s++;
+        return dest;
+    }
+    while (n > 0u && ((uintptr_t)d & 3u) != 0u) {
         *d++ = *s++;
         n--;
     }
@@ -116,42 +132,45 @@ void* memcpy(void *dest, const void *src, size_t n) {
         uint32_t *d32 = (uint32_t *)d;
         const uint32_t *s32 = (const uint32_t *)s;
         size_t words = n >> 2;
-        while (words >= 4u) {
-            d32[0] = s32[0];
-            d32[1] = s32[1];
-            d32[2] = s32[2];
-            d32[3] = s32[3];
-            d32 += 4;
-            s32 += 4;
-            words -= 4u;
-        }
-        while (words-- > 0u) {
-            *d32++ = *s32++;
-        }
+        while (words-- > 0u) *d32++ = *s32++;
         d = (uint8_t *)d32;
         s = (const uint8_t *)s32;
         n &= 3u;
     }
-    while (n-- > 0u) {
-        *d++ = *s++;
-    }
+    while (n-- > 0u) *d++ = *s++;
     return dest;
 }
 
 void* memmove(void *dest, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dest;
     const unsigned char *s = (const unsigned char *)src;
+    if (d == s || n == 0u) return dest;
 
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) {
-            d[i] = s[i];
-        }
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) {
-            d[i - 1] = s[i - 1];
-        }
+    if (d < s || (uintptr_t)(d - s) >= n) {
+        return memcpy(dest, src, n);
     }
 
+    /* Overlapping backward copy using 32-bit chunks for aligned regions */
+    d += n;
+    s += n;
+    while (n > 0u && ((uintptr_t)d & 3u) != 0u) {
+        *--d = *--s;
+        n--;
+    }
+    if (n >= 4u) {
+        size_t words = n >> 2;
+        uint32_t *d32 = (uint32_t *)d;
+        const uint32_t *s32 = (const uint32_t *)s;
+        while (words-- > 0u) {
+            *--d32 = *--s32;
+        }
+        d = (unsigned char *)d32;
+        s = (const unsigned char *)s32;
+        n &= 3u;
+    }
+    while (n-- > 0u) {
+        *--d = *--s;
+    }
     return dest;
 }
 

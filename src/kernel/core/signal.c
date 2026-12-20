@@ -283,26 +283,31 @@ static void signal_altstack_set_active(process_t *proc, process_thread_t *thread
 void process_signal_cleanup(uint32_t pid) {
     if (pid == 0u) return;
     process_t *proc = process_find_by_pid(pid);
+    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    uintptr_t *old_handlers = NULL;
+    uint64_t *old_masks = NULL;
     if (proc) {
-        if (proc->signal_handlers) kfree(proc->signal_handlers);
-        if (proc->signal_action_masks) kfree(proc->signal_action_masks);
+        old_handlers = proc->signal_handlers;
+        old_masks = proc->signal_action_masks;
         proc->signal_handlers = NULL;
         proc->signal_action_masks = NULL;
         proc->signal_action_capacity = 0u;
     }
-    ipo_reg_t sflags = spin_lock_irqsave(&s_signal_lock);
+    signal_extension_t *found_state = NULL;
     signal_extension_t **link = &signal_extensions;
     while (*link) {
         signal_extension_t *state = *link;
         if (state->pid == pid) {
             *link = state->next;
-            spin_unlock_irqrestore(&s_signal_lock, sflags);
-            signal_extension_free(state);
-            return;
+            found_state = state;
+            break;
         }
         link = &state->next;
     }
     spin_unlock_irqrestore(&s_signal_lock, sflags);
+    if (old_handlers) kfree(old_handlers);
+    if (old_masks) kfree(old_masks);
+    if (found_state) signal_extension_free(found_state);
 }
 
 static bool signal_altstack_valid(const ipo_stack_t *stack) {

@@ -556,7 +556,11 @@ void utf_stream_free(utf_stream_t *stream) {
 
 static bool stream_append_byte(utf_stream_t *stream, uint8_t byte) {
     if (stream->len >= stream->cap) {
-        size_t new_cap = (stream->cap == 0) ? 16 : (stream->cap * 2);
+        size_t new_cap = 16u;
+        if (stream->cap != 0u) {
+            if (stream->cap > SIZE_MAX / 2u) return false;
+            new_cap = stream->cap * 2u;
+        }
         uint8_t *new_buf = (uint8_t *)krealloc(stream->buf, new_cap);
         if (!new_buf) return false;
         stream->buf = new_buf;
@@ -730,69 +734,74 @@ utf_decode_status_t utf_decode_next(uint32_t encoding_id,
         return codec->decode(buf, len, out_codepoint, out_consumed);
     }
 
-    size_t pos = 0;
-    const utf_codec_t *bom_codec = NULL;
-    while (pos < len) {
-        const utf_codec_t *exact_bom = NULL;
-        bool has_longer = false;
-        match_bom_prefix(buf + pos, len - pos, &exact_bom, &has_longer);
-        if (!exact_bom) break;
-        bom_codec = exact_bom;
-        pos += exact_bom->bom_len;
-    }
-
-    if (bom_codec) {
-        if (pos >= len) {
-            if (out_codepoint) *out_codepoint = UTF_BOM_CHAR;
-            if (out_consumed) *out_consumed = pos;
-            return UTF_DECODE_OK;
+    size_t base_consumed = 0u;
+    for (;;) {
+        size_t pos = 0;
+        const utf_codec_t *bom_codec = NULL;
+        while (pos < len) {
+            const utf_codec_t *exact_bom = NULL;
+            bool has_longer = false;
+            match_bom_prefix(buf + pos, len - pos, &exact_bom, &has_longer);
+            if (!exact_bom) break;
+            bom_codec = exact_bom;
+            pos += exact_bom->bom_len;
         }
-        uint64_t cp = 0;
-        size_t sub_cons = 0;
-        utf_decode_status_t st = bom_codec->decode
-            ? bom_codec->decode(buf + pos, len - pos, &cp, &sub_cons)
-            : UTF_DECODE_INVALID;
-        if (st == UTF_DECODE_OK) {
-            if (out_codepoint) *out_codepoint = cp;
-            if (out_consumed) *out_consumed = pos + (sub_cons ? sub_cons : 1u);
-            return UTF_DECODE_OK;
-        }
-    }
 
-    size_t local_pos = pos;
-    while (local_pos < len) {
-        uint64_t cp = 0;
-        size_t cons = 0;
-        bool skip_only = false;
-        utf_decode_status_t st = decode_auto_bomless_unit(
-            buf + local_pos, len - local_pos, true, &cp, &cons, &skip_only);
-        if (cons == 0) cons = 1u;
-        local_pos += cons;
-        if (skip_only) {
-            if (local_pos >= len) {
-                if (out_codepoint) *out_codepoint = 0;
-                if (out_consumed) *out_consumed = local_pos;
+        if (bom_codec) {
+            if (pos >= len) {
+                if (out_codepoint) *out_codepoint = UTF_BOM_CHAR;
+                if (out_consumed) *out_consumed = base_consumed + pos;
                 return UTF_DECODE_OK;
             }
-            const utf_codec_t *next_bom = NULL;
-            bool next_longer = false;
-            match_bom_prefix(buf + local_pos, len - local_pos, &next_bom, &next_longer);
-            if (next_bom) {
-                uint64_t rem_cp = 0;
-                size_t rem_cons = 0;
-                utf_decode_status_t rem_st = utf_decode_next(
-                    UTF_ENC_AUTO, buf + local_pos, len - local_pos, &rem_cp, &rem_cons);
-                if (out_codepoint) *out_codepoint = rem_cp;
-                if (out_consumed) *out_consumed = local_pos + rem_cons;
-                return rem_st;
+            uint64_t cp = 0;
+            size_t sub_cons = 0;
+            utf_decode_status_t st = bom_codec->decode
+                ? bom_codec->decode(buf + pos, len - pos, &cp, &sub_cons)
+                : UTF_DECODE_INVALID;
+            if (st == UTF_DECODE_OK) {
+                if (out_codepoint) *out_codepoint = cp;
+                if (out_consumed) *out_consumed = base_consumed + pos + (sub_cons ? sub_cons : 1u);
+                return UTF_DECODE_OK;
             }
+        }
+
+        bool restart_at_bom = false;
+        size_t local_pos = pos;
+        while (local_pos < len) {
+            uint64_t cp = 0;
+            size_t cons = 0;
+            bool skip_only = false;
+            utf_decode_status_t st = decode_auto_bomless_unit(
+                buf + local_pos, len - local_pos, true, &cp, &cons, &skip_only);
+            if (cons == 0) cons = 1u;
+            local_pos += cons;
+            if (skip_only) {
+                if (local_pos >= len) {
+                    if (out_codepoint) *out_codepoint = 0;
+                    if (out_consumed) *out_consumed = base_consumed + local_pos;
+                    return UTF_DECODE_OK;
+                }
+                const utf_codec_t *next_bom = NULL;
+                bool next_longer = false;
+                match_bom_prefix(buf + local_pos, len - local_pos, &next_bom, &next_longer);
+                if (next_bom) {
+                    base_consumed += local_pos;
+                    buf += local_pos;
+                    len -= local_pos;
+                    restart_at_bom = true;
+                    break;
+                }
+                continue;
+            }
+            if (out_codepoint) *out_codepoint = cp;
+            if (out_consumed) *out_consumed = base_consumed + local_pos;
+            return st;
+        }
+        if (restart_at_bom) {
             continue;
         }
-        if (out_codepoint) *out_codepoint = cp;
-        if (out_consumed) *out_consumed = local_pos;
-        return st;
-    }
 
-    if (out_consumed) *out_consumed = pos ? pos : 1u;
-    return UTF_DECODE_INVALID;
+        if (out_consumed) *out_consumed = base_consumed + (pos ? pos : 1u);
+        return UTF_DECODE_INVALID;
+    }
 }

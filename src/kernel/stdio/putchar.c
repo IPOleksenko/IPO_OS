@@ -15,19 +15,25 @@
 #include <string.h>
 
 static volatile uint8_t output_lock = 0;
+static volatile int32_t s_output_lock_owner = -1;
 
 bool putchar_is_locked(void) {
     return __atomic_load_n(&output_lock, __ATOMIC_RELAXED) != 0;
 }
 
 void putchar_unlock(void) {
-    __atomic_clear(&output_lock, __ATOMIC_RELEASE);
+    int32_t self = (int32_t)smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_output_lock_owner, __ATOMIC_ACQUIRE) == self) {
+        __atomic_store_n(&s_output_lock_owner, -1, __ATOMIC_RELEASE);
+        __atomic_clear(&output_lock, __ATOMIC_RELEASE);
+    }
 }
 
 static ipo_reg_t acquire_output_lock(void) {
     for (;;) {
         ipo_reg_t flags = irq_save();
         if (!__atomic_test_and_set(&output_lock, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s_output_lock_owner, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
             return flags;
         }
         irq_restore(flags);
@@ -41,6 +47,7 @@ static ipo_reg_t acquire_output_lock(void) {
 }
 
 static void release_output_lock(ipo_reg_t flags) {
+    __atomic_store_n(&s_output_lock_owner, -1, __ATOMIC_RELEASE);
     __atomic_clear(&output_lock, __ATOMIC_RELEASE);
     irq_restore(flags);
 }
@@ -165,6 +172,10 @@ static void putchar_write_color_raw(const char *str, ipo_size_t len, uint8_t fg,
 
     volatile uint16_t *vga = has_virtual ? curr->text_vram_backup
                                          : (using_saved_gfx_text ? saved_vram : VGA_MEMORY);
+    if (!vga || VGA_WIDTH == 0u || VGA_HEIGHT == 0u) {
+        release_output_lock(irq_flags);
+        return;
+    }
     uint16_t cursor = has_virtual ? curr->text_cursor_pos
                                   : (using_saved_gfx_text ? *saved_cur : vga_get_cursor_position());
     uint16_t top_row = VGA_START_CURSOR_POSITION / VGA_WIDTH;
@@ -228,6 +239,15 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
     }
 
     /* Run driver_dispatch_char_output outside IRQ-disabled output_lock. */
+    char stack_xlate[128];
+    if (len <= sizeof(stack_xlate)) {
+        for (ipo_size_t i = 0u; i < len; i++) {
+            stack_xlate[i] = driver_dispatch_char_output(str[i]);
+        }
+        putchar_write_color_raw(stack_xlate, len, fg, bg, capture_buf);
+        return;
+    }
+
     char *heap_xlate = (char *)kmalloc(len);
     if (heap_xlate) {
         for (ipo_size_t i = 0u; i < len; i++) {

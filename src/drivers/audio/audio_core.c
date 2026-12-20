@@ -24,8 +24,9 @@
 #define SB16_READ_STATUS      (SB16_BASE_PORT + 0x0Eu)
 #define SB16_ACK_16BIT        (SB16_BASE_PORT + 0x0Fu)
 
-/* Continuous ISA DMA Ch 5 ring buffer (64 KiB within single 128 KiB DMA page) */
-#define SB16_DMA_BUFFER_ADDR  0x600000u
+/* Continuous ISA DMA Ch 5 ring buffer (64 KiB < 16 MiB, non-crossing 128 KiB boundary) */
+static int16_t *s_sb16_ring = NULL;
+static uint32_t s_sb16_ring_phys = 0u;
 #define SB16_SAMPLE_RATE      44100u
 #define SB16_RING_FRAMES      16384u
 #define SB16_RING_MASK        (SB16_RING_FRAMES - 1u)
@@ -159,7 +160,16 @@ static inline uint64_t f64_bits(double d) {
     return v.u;
 }
 
+static float sanitize_volume_f32(float volume) {
+    uint32_t bits = float_bits(volume);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0.0f; /* NaN (either sign) -> mute */
+    if (bits & 0x80000000u) return 0.0f;                  /* < 0 or -Inf -> 0 */
+    if (bits > 0x3F800000u) return 1.0f;                  /* > 1.0 or +Inf -> 1.0 */
+    return volume;
+}
+
 static uint32_t volume_bits_to_num(uint32_t ieee_bits) {
+    if ((ieee_bits & 0x7FFFFFFFu) > 0x7F800000u) return 0u; /* NaN -> mute */
     if ((ieee_bits & 0x80000000u) || (ieee_bits & 0x7FFFFFFFu) == 0u) {
         return 0u;
     }
@@ -181,18 +191,33 @@ static inline uint32_t sync_stream_vol(audio_stream_t *s, audio_stream_internal_
     return priv->vol_num;
 }
 
+static volatile int32_t s_audio_lock_owner = -1;
+
 static inline void audio_lock(void) {
-    while (__sync_lock_test_and_set(&s_audio_lock, 1)) {
-        io_wait();
+    for (;;) {
+        smp_preempt_disable();
+        if (!__sync_lock_test_and_set(&s_audio_lock, 1)) {
+            __atomic_store_n(&s_audio_lock_owner, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
+            return;
+        }
+        smp_preempt_enable();
+        __asm__ volatile("pause" ::: "memory");
     }
 }
 
 static inline void audio_unlock(void) {
+    __atomic_store_n(&s_audio_lock_owner, -1, __ATOMIC_RELEASE);
     __sync_lock_release(&s_audio_lock);
+    smp_preempt_enable();
 }
 
 void audio_force_unlock(void) {
-    __sync_lock_release(&s_audio_lock);
+    int32_t self = (int32_t)smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_audio_lock_owner, __ATOMIC_ACQUIRE) == self) {
+        __atomic_store_n(&s_audio_lock_owner, -1, __ATOMIC_RELEASE);
+        __sync_lock_release(&s_audio_lock);
+        smp_preempt_enable();
+    }
 }
 
 static inline void audio_mark_work_pending(void) {
@@ -266,8 +291,20 @@ static void sb16_dsp_write(uint8_t val) {
     }
 }
 
+static bool sb16_ensure_dma_buffer(void) {
+    if (s_sb16_ring && s_sb16_ring_phys != 0u) return true;
+    void *buf = memory_map_alloc_low(SB16_RING_BYTES, SB16_RING_BYTES, 0x01000000ULL, 131072u);
+    if (!buf) return false;
+    ipo_paddr_t pa = address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)buf, false);
+    if (pa == 0u || pa + SB16_RING_BYTES > 0x01000000ULL) return false;
+    memset(buf, 0, SB16_RING_BYTES);
+    s_sb16_ring = (int16_t *)buf;
+    s_sb16_ring_phys = (uint32_t)pa;
+    return true;
+}
+
 static bool sb16_reset(void) {
-    if (!memory_map_is_valid_ram(SB16_DMA_BUFFER_ADDR, SB16_RING_BYTES)) {
+    if (!sb16_ensure_dma_buffer()) {
         return false;
     }
     outb(SB16_RESET_PORT, 1u);
@@ -290,7 +327,8 @@ static inline uint8_t sb16_read_irq_status(void) {
 }
 
 static uint32_t sb16_hw_read_frame(void) {
-    uint16_t base_word = (uint16_t)((SB16_DMA_BUFFER_ADDR >> 1) & 0xFFFFu);
+    if (!s_sb16_ring_phys) return 0u;
+    uint16_t base_word = (uint16_t)((s_sb16_ring_phys >> 1) & 0xFFFFu);
     uint16_t w1 = 0u, w2 = 0u;
     ipo_reg_t eflags = arch_irq_save_regs();
     for (int attempt = 0; attempt < 4; attempt++) {
@@ -324,11 +362,12 @@ static void sb16_irq_handler(uint8_t irq, void *ctx) {
 }
 
 static int16_t *sb16_hw_get_ring(void) {
-    return (int16_t *)(uintptr_t)SB16_DMA_BUFFER_ADDR;
+    return s_sb16_ring;
 }
 
 static bool sb16_hw_start(void) {
-    uint32_t phys = SB16_DMA_BUFFER_ADDR;
+    if (!sb16_ensure_dma_buffer()) return false;
+    uint32_t phys = s_sb16_ring_phys;
     uint16_t word_addr = (uint16_t)((phys >> 1) & 0xFFFFu);
     uint16_t ring_word_len = (uint16_t)(SB16_RING_WORDS - 1u);
     uint16_t period_word_len = (uint16_t)(SB16_PERIOD_WORDS - 1u);
@@ -843,12 +882,7 @@ void audio_stream_stop(audio_stream_t *stream) {
 
 void audio_stream_set_volume(audio_stream_t *stream, float volume) {
     if (!stream) return;
-    uint32_t bits = float_bits(volume);
-    if (bits & 0x80000000u) volume = 0.0f;
-    else {
-        uint32_t exp = (bits >> 23) & 0xFFu;
-        if (exp >= 127u && bits != 0x3F800000u) volume = 1.0f;
-    }
+    volume = sanitize_volume_f32(volume);
     audio_lock();
     stream->volume = volume;
     audio_stream_internal_t *priv = audio_stream_priv(stream);
@@ -1995,11 +2029,16 @@ void audio_service_pending(void) {
     ensure_fp_config_init();
     if (!s_audio_work_pending) return;
 
+    smp_preempt_disable();
     if (__sync_lock_test_and_set(&s_audio_lock, 1)) {
+        smp_preempt_enable();
         return;
     }
+    __atomic_store_n(&s_audio_lock_owner, (int32_t)smp_get_current_cpu_id(), __ATOMIC_RELEASE);
     audio_service_pending_locked();
+    __atomic_store_n(&s_audio_lock_owner, -1, __ATOMIC_RELEASE);
     __sync_lock_release(&s_audio_lock);
+    smp_preempt_enable();
 }
 
 void audio_poll(void) {
@@ -2542,7 +2581,7 @@ int ipo_audio_set_volume(ipo_audio_handle_t handle, float volume) {
         return IPO_AUDIO_ERR_INVALID;
     }
     if (sl->is_capture) {
-        sl->gain = (volume < 0.0f) ? 0.0f : (volume > 1.0f ? 1.0f : volume);
+        sl->gain = sanitize_volume_f32(volume);
         audio_unlock();
         return IPO_AUDIO_OK;
     }

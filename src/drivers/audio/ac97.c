@@ -1,6 +1,7 @@
 #include "audio_hw.h"
 #include <driver/pci.h>
 #include <memory/memory_map.h>
+#include <memory/address_space.h>
 #include <kernel/irq.h>
 #include <system/timer.h>
 #include <ioport.h>
@@ -127,7 +128,7 @@ static void ac97_irq_handler(uint8_t irq, void *ctx) {
         ac97_nabm_wr16(AC97_NABM_PI_BASE + AC97_CH_SR, (uint16_t)(pi_st & 0x1Cu));
         ours = true;
     }
-    if (ours || s_ac97.po_running || s_ac97.pi_running) {
+    if (ours) {
         audio_notify_irq_work();
     }
 }
@@ -138,18 +139,25 @@ static int16_t *ac97_get_dma_ring(void) {
 
 static uint32_t ac97_get_hw_frame(void) {
     if (!s_ac97.initialized || !s_ac97.po_running) return 0u;
-    uint8_t civ = ac97_nabm_rd8(AC97_NABM_PO_BASE + AC97_CH_CIV) & 31u;
-    uint16_t picb = ac97_nabm_rd16(AC97_NABM_PO_BASE + AC97_CH_PICB);
+    uint8_t civ1, civ2;
+    uint16_t picb;
+    do {
+        civ1 = ac97_nabm_rd8(AC97_NABM_PO_BASE + AC97_CH_CIV) & 31u;
+        picb = ac97_nabm_rd16(AC97_NABM_PO_BASE + AC97_CH_PICB);
+        civ2 = ac97_nabm_rd8(AC97_NABM_PO_BASE + AC97_CH_CIV) & 31u;
+    } while (civ1 != civ2);
     uint32_t max_samp = AC97_PERIOD_FRAMES * 2u;
     if ((uint32_t)picb > max_samp) picb = (uint16_t)max_samp;
     uint32_t done = (max_samp - (uint32_t)picb) >> 1;
-    return ((uint32_t)civ * AC97_PERIOD_FRAMES + done) & (AC97_RING_FRAMES - 1u);
+    return ((uint32_t)civ1 * AC97_PERIOD_FRAMES + done) & (AC97_RING_FRAMES - 1u);
 }
 
 static bool ac97_start(void) {
     if (!s_ac97.initialized || s_ac97.po_running) return s_ac97.po_running;
+    uint64_t bdl_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_ac97.po_bdl, false);
+    if (bdl_pa == 0u || bdl_pa >= 0x100000000ULL) return false;
     ac97_reset_channel(AC97_NABM_PO_BASE);
-    ac97_nabm_wr32(AC97_NABM_PO_BASE + AC97_CH_BDBAR, (uint32_t)(uintptr_t)s_ac97.po_bdl);
+    ac97_nabm_wr32(AC97_NABM_PO_BASE + AC97_CH_BDBAR, (uint32_t)bdl_pa);
     ac97_nabm_wr8(AC97_NABM_PO_BASE + AC97_CH_LVI, 24u);
     ac97_nabm_wr16(AC97_NABM_PO_BASE + AC97_CH_SR, 0x1Cu);
     s_ac97.po_running = true;
@@ -194,8 +202,10 @@ static bool ac97_capture_start(void) {
     if (!s_ac97.initialized || !s_ac97.pi_bdl || !s_ac97.pi_ring) return false;
     if (s_ac97.pi_running) return true;
     memset(s_ac97.pi_ring, 0, AC97_RING_FRAMES * 4u);
+    uint64_t bdl_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)s_ac97.pi_bdl, false);
+    if (bdl_pa == 0u || bdl_pa >= 0x100000000ULL) return false;
     ac97_reset_channel(AC97_NABM_PI_BASE);
-    ac97_nabm_wr32(AC97_NABM_PI_BASE + AC97_CH_BDBAR, (uint32_t)(uintptr_t)s_ac97.pi_bdl);
+    ac97_nabm_wr32(AC97_NABM_PI_BASE + AC97_CH_BDBAR, (uint32_t)bdl_pa);
     ac97_nabm_wr8(AC97_NABM_PI_BASE + AC97_CH_LVI, 24u);
     ac97_nabm_wr16(AC97_NABM_PI_BASE + AC97_CH_SR, 0x1Cu);
     s_ac97.pi_last_frame = 0u;
@@ -217,12 +227,17 @@ static uint32_t ac97_capture_poll_s16(int16_t *out_stereo, uint32_t max_frames) 
     if (st & 0x1Cu) {
         ac97_nabm_wr16(AC97_NABM_PI_BASE + AC97_CH_SR, (uint16_t)(st & 0x1Cu));
     }
-    uint8_t civ = ac97_nabm_rd8(AC97_NABM_PI_BASE + AC97_CH_CIV) & 31u;
-    uint16_t picb = ac97_nabm_rd16(AC97_NABM_PI_BASE + AC97_CH_PICB);
+    uint8_t civ1, civ2;
+    uint16_t picb;
+    do {
+        civ1 = ac97_nabm_rd8(AC97_NABM_PI_BASE + AC97_CH_CIV) & 31u;
+        picb = ac97_nabm_rd16(AC97_NABM_PI_BASE + AC97_CH_PICB);
+        civ2 = ac97_nabm_rd8(AC97_NABM_PI_BASE + AC97_CH_CIV) & 31u;
+    } while (civ1 != civ2);
     uint32_t max_samp = AC97_PERIOD_FRAMES * 2u;
     if ((uint32_t)picb > max_samp) picb = (uint16_t)max_samp;
     uint32_t done = (max_samp - (uint32_t)picb) >> 1;
-    uint32_t hw_frame = ((uint32_t)civ * AC97_PERIOD_FRAMES + done) & (AC97_RING_FRAMES - 1u);
+    uint32_t hw_frame = ((uint32_t)civ1 * AC97_PERIOD_FRAMES + done) & (AC97_RING_FRAMES - 1u);
 
     uint32_t avail = (hw_frame - s_ac97.pi_last_frame) & (AC97_RING_FRAMES - 1u);
     if (avail > max_frames) avail = max_frames;
@@ -234,7 +249,7 @@ static uint32_t ac97_capture_poll_s16(int16_t *out_stereo, uint32_t max_frames) 
     }
     s_ac97.pi_last_frame = (s_ac97.pi_last_frame + avail) & (AC97_RING_FRAMES - 1u);
 
-    ac97_nabm_wr8(AC97_NABM_PI_BASE + AC97_CH_LVI, (uint8_t)((civ + 24u) & 31u));
+    ac97_nabm_wr8(AC97_NABM_PI_BASE + AC97_CH_LVI, (uint8_t)((civ1 + 24u) & 31u));
     if (st & 0x01u) {
         ac97_nabm_wr8(AC97_NABM_PI_BASE + AC97_CH_CR, 0x11u);
     }
@@ -346,14 +361,20 @@ const audio_hw_ops_t *ac97_probe(void) {
     memset(s_ac97.pi_bdl, 0, 4096u);
     memset(s_ac97.pi_ring, 0, AC97_RING_FRAMES * 4u);
 
-    uint32_t po_phys = (uint32_t)(uintptr_t)s_ac97.po_ring;
-    uint32_t pi_phys = (uint32_t)(uintptr_t)s_ac97.pi_ring;
     for (uint32_t i = 0u; i < AC97_BDL_ENTRIES; i++) {
-        s_ac97.po_bdl[i].addr = po_phys + i * (AC97_PERIOD_FRAMES * 4u);
+        uint64_t po_phys = (uint64_t)address_space_virt_to_phys(
+            (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_ac97.po_ring + (size_t)i * (AC97_PERIOD_FRAMES * 4u)), false);
+        uint64_t pi_phys = (uint64_t)address_space_virt_to_phys(
+            (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_ac97.pi_ring + (size_t)i * (AC97_PERIOD_FRAMES * 4u)), false);
+        if (po_phys == 0u || po_phys >= 0x100000000ULL || pi_phys == 0u || pi_phys >= 0x100000000ULL) {
+            memset(&s_ac97, 0, sizeof(s_ac97));
+            return NULL;
+        }
+        s_ac97.po_bdl[i].addr = (uint32_t)po_phys;
         s_ac97.po_bdl[i].samples = (uint16_t)(AC97_PERIOD_FRAMES * 2u);
         s_ac97.po_bdl[i].flags = 0x8000u;
 
-        s_ac97.pi_bdl[i].addr = pi_phys + i * (AC97_PERIOD_FRAMES * 4u);
+        s_ac97.pi_bdl[i].addr = (uint32_t)pi_phys;
         s_ac97.pi_bdl[i].samples = (uint16_t)(AC97_PERIOD_FRAMES * 2u);
         s_ac97.pi_bdl[i].flags = 0x8000u;
     }

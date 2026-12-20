@@ -17,6 +17,7 @@ global smp_ipi_isr
 global lm64_smp_ipi_isr
 extern smp_ipi_handler
 extern smp_lapic_base
+extern smp_x2apic_active
 extern g_x86_has_fxsr
 
 smp_trampoline_start:
@@ -50,6 +51,48 @@ ap_pm32:
     mov fs, ax
     mov gs, ax
 
+    ; Resolve per-AP (cpu_id -> EDI, stack_top -> EBX) lock-free via CPUID APIC ID
+    cmp dword [0x000081A8], 0
+    je .legacy_mb
+    cmp dword [0x000081AC], 0
+    je .legacy_mb
+
+    xor eax, eax
+    cpuid
+    cmp eax, 0x0B
+    jb .id_leaf1
+    mov eax, 0x0B
+    xor ecx, ecx
+    cpuid
+    test ebx, ebx
+    jz .id_leaf1
+    mov edi, edx
+    jmp .scan_tbl
+.id_leaf1:
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov edi, ebx
+    shr edi, 24
+.scan_tbl:
+    mov esi, [0x000081A8]
+    mov ecx, [0x000081AC]
+.scan_loop:
+    cmp [esi], edi
+    je .slot_ok
+    add esi, 16
+    dec ecx
+    jnz .scan_loop
+    jmp ap_halt
+.slot_ok:
+    mov edi, [esi + 4]          ; cpu_id
+    mov ebx, [esi + 8]          ; stack_top (low32, allocated < 4 GiB)
+    jmp .have_slot
+.legacy_mb:
+    mov edi, [0x00008198]
+    mov ebx, [0x00008180]
+.have_slot:
+
     cmp dword [0x000081A0], 64
     jb ap_call_main32
 
@@ -80,10 +123,10 @@ ap_enter_lm64:
 
 ap_call_main32:
     fninit
-    mov esp, [0x00008180]
+    mov esp, ebx
     and esp, 0xFFFFFFF0
     sub esp, 12
-    push dword [0x00008198]
+    push edi
     mov eax, [0x00008188]
     call eax
 
@@ -139,10 +182,18 @@ smp_ipi_isr:
 .smp_fpu_save_done:
     mov esi, esp
 
+    cmp dword [smp_x2apic_active], 0
+    jne .eoi32_x2apic
     mov eax, [smp_lapic_base]
     test eax, eax
     jz .no_eoi32
     mov dword [eax + 0xB0], 0
+    jmp .no_eoi32
+.eoi32_x2apic:
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
 .no_eoi32:
 
     call smp_ipi_handler
@@ -168,9 +219,28 @@ bits 64
 lm64_smp_ipi_isr:
     cld
     push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov ecx, 0xC0000100
+    rdmsr
+    push rdx
+    push rax
+
     mov ax, 0x10
     mov ss, ax
-    pop rax
     jmp far dword [rel .ipi_ptr32]
 align 4
 .ipi_ptr32:
@@ -178,7 +248,6 @@ align 4
     dw 0x08
 bits 32
 .ipi_in32:
-    pusha
     push ds
     push es
     push fs
@@ -195,27 +264,66 @@ bits 32
     mov ebp, esp
     and esp, 0xFFFFFFF0
     sub esp, 512
+    cmp byte [g_x86_has_fxsr], 0
+    jz .ipi64_fpu_save_legacy
     fxsave [esp]
+    jmp .ipi64_fpu_save_done
+.ipi64_fpu_save_legacy:
+    fnsave [esp]
+.ipi64_fpu_save_done:
     mov esi, esp
 
+    cmp dword [smp_x2apic_active], 0
+    jne .eoi64_x2apic
     mov eax, [smp_lapic_base]
     test eax, eax
     jz .no_eoi64
     mov dword [eax + 0xB0], 0
+    jmp .no_eoi64
+.eoi64_x2apic:
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
 .no_eoi64:
 
     call smp_ipi_handler
 
     mov esp, esi
+    cmp byte [g_x86_has_fxsr], 0
+    jz .ipi64_fpu_rstor_legacy
     fxrstor [esp]
+    jmp .ipi64_fpu_rstor_done
+.ipi64_fpu_rstor_legacy:
+    frstor [esp]
+.ipi64_fpu_rstor_done:
     mov esp, ebp
 
     pop gs
     pop fs
     pop es
     pop ds
-    popa
     jmp 0x38:.ipi_out64
 bits 64
 .ipi_out64:
+    pop rax
+    pop rdx
+    mov ecx, 0xC0000100
+    wrmsr
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
     iretq

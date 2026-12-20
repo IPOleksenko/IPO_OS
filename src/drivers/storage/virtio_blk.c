@@ -396,7 +396,6 @@ static bool vblk_setup_device(const pci_device_t *pdev, vblk_dev_t *out) {
         if (!pci_bar_is_io(pdev, 0u)) return false;
         uint16_t io = (uint16_t)pci_get_bar_addr(pdev, 0u);
         if (io == 0u) return false;
-        outw((uint16_t)(io + 0x12u), 0u);
         outb((uint16_t)(io + 0x12u), 0u);
         outb((uint16_t)(io + 0x12u), 1u | 2u);
         uint32_t f = inl(io + 0x00u);

@@ -118,23 +118,14 @@ static void in_memory_journal_record(tx_op_type_t op, uint64_t lba, uint64_t cou
                                     tx_state_t state, uint32_t data_crc) {
     storage_journal_t *j = &s_storage_pool.journal;
     if (j->entries_cap == 0 || !j->entries) {
-        size_t init_cap = 64u;
+        size_t init_cap = 256u;
         storage_tx_entry_t *new_entries = (storage_tx_entry_t *)kmalloc(init_cap * sizeof(storage_tx_entry_t));
         if (!new_entries) return;
         for (size_t i = 0; i < init_cap; i++) storage_tx_entry_init(&new_entries[i]);
         j->entries = new_entries;
         j->entries_cap = init_cap;
-    } else if (j->entries_count >= j->entries_cap) {
-        if (j->entries_cap <= SIZE_MAX / (2u * sizeof(storage_tx_entry_t))) {
-            size_t new_cap = j->entries_cap * 2u;
-            storage_tx_entry_t *new_entries = (storage_tx_entry_t *)krealloc(j->entries, new_cap * sizeof(storage_tx_entry_t));
-            if (new_entries) {
-                for (size_t i = j->entries_cap; i < new_cap; i++) storage_tx_entry_init(&new_entries[i]);
-                j->entries = new_entries;
-                j->entries_cap = new_cap;
-            }
-        }
     }
+    /* Circular ring buffer: overwrite oldest entry instead of growing forever to OOM */
     uint32_t idx = j->head % j->entries_cap;
     storage_tx_entry_t *e = &j->entries[idx];
     if (j->entries_count >= j->entries_cap && e->state == TX_STATE_PENDING && j->active_tx_count > 0u) {
@@ -172,17 +163,14 @@ static void in_memory_journal_update_last(tx_state_t state) {
     e->crc = partition_crc32(e, offsetof(storage_tx_entry_t, crc));
 }
 
-/* CRC covers the packed on-disk entry up to entry_crc */
+/* CRC covers the packed on-disk entry up to entry_crc (stack buffer avoids per-write heap churn) */
 static uint32_t wal_entry_crc(const storage_disk_tx_entry_t *e) {
-    uint8_t *raw = (uint8_t *)kmalloc(STORAGE_POOL_RAW_TX_SIZE);
-    if (!raw) return 0;
+    uint8_t raw[STORAGE_POOL_RAW_TX_SIZE];
     storage_disk_tx_entry_to_raw(e, raw);
-    uint32_t crc = partition_crc32(raw, STORAGE_POOL_RAW_TX_CRC_OFFSET);
-    kfree(raw);
-    return crc;
+    return partition_crc32(raw, STORAGE_POOL_RAW_TX_CRC_OFFSET);
 }
 
-static bool disk_journal_write_entry(uint32_t slot, const storage_disk_tx_entry_t *entry) {
+static bool disk_journal_write_entry(uint32_t slot, const storage_disk_tx_entry_t *entry, bool flush) {
     if (s_storage_pool.member_count == 0 || !s_storage_pool.members[0].online || !s_storage_pool.members[0].bdev) {
         return false;
     }
@@ -192,24 +180,22 @@ static bool disk_journal_write_entry(uint32_t slot, const storage_disk_tx_entry_
     uint64_t journal_start = s_storage_pool.journal_lba ? s_storage_pool.journal_lba : STORAGE_POOL_JOURNAL_LBA;
     uint64_t target_lba = journal_start + sector_offset;
 
-    uint8_t *sector_buf = (uint8_t *)kmalloc(512);
-    if (!sector_buf) return false;
-
+    uint8_t sector_buf[512];
     /* Preserve sibling entries in the same 512B sector */
     if (!block_dev_read(s_storage_pool.members[0].bdev, target_lba, 1, sector_buf)) {
-        memset(sector_buf, 0, 512);
+        memset(sector_buf, 0, sizeof(sector_buf));
     }
 
     storage_disk_tx_entry_to_raw(entry, sector_buf + ((size_t)entry_in_sector * STORAGE_POOL_RAW_TX_SIZE));
 
     if (!block_dev_write(s_storage_pool.members[0].bdev, target_lba, 1, sector_buf)) {
         serial_printf("[storage_pool] WAL journal write failed at LBA %llu\n", target_lba);
-        kfree(sector_buf);
         return false;
     }
 
-    kfree(sector_buf);
-    block_dev_flush(s_storage_pool.members[0].bdev);
+    if (flush) {
+        block_dev_flush(s_storage_pool.members[0].bdev);
+    }
     return true;
 }
 
@@ -484,7 +470,12 @@ static int storage_pool_load_metadata_unlocked(void) {
         storage_pool_ext_header_init(&ext_hdr);
         storage_pool_ext_header_from_raw(&ext_hdr, best_sb.reserved, best_sb.reserved_len);
         if (ext_hdr.ext_magic == STORAGE_POOL_EXT_MAGIC) {
+            uint32_t max_ext_span = (STORAGE_POOL_BACKUP_EXT_LBA >= STORAGE_POOL_EXT_MEMBERS_LBA)
+                ? (uint32_t)(STORAGE_POOL_BACKUP_EXT_LBA - STORAGE_POOL_EXT_MEMBERS_LBA + 1u) : 0u;
             uint32_t ext_sec_count = ext_hdr.ext_sectors;
+            if (max_ext_span > 0u && ext_sec_count > max_ext_span) {
+                ext_sec_count = max_ext_span;
+            }
             uint8_t *ext_raw_buf = (uint8_t *)kmalloc(STORAGE_POOL_EXT_SECTOR_WIRE_SIZE);
             for (uint32_t s = 0; s < ext_sec_count && ext_raw_buf; s++) {
                 storage_pool_ext_sector_t ext_sec;
@@ -947,14 +938,14 @@ uint32_t storage_pool_get_member_count(void) {
 }
 
 int storage_pool_add_device(block_device_t *bdev) {
-    if (!bdev || bdev->total_sectors == 0) return -1;
+    if (!bdev || !bdev->name || bdev->total_sectors == 0) return -1;
     if (!s_storage_pool.initialized) storage_pool_init();
 
     spin_lock_nopreempt(&s_pool_lock);
 
     /* Re-attach offline member if already registered */
     for (uint32_t i = 0; i < s_storage_pool.member_count; i++) {
-        if (strcmp(s_storage_pool.members[i].bdev_name, bdev->name) == 0 ||
+        if ((s_storage_pool.members[i].bdev_name && strcmp(s_storage_pool.members[i].bdev_name, bdev->name) == 0) ||
             s_storage_pool.members[i].bdev == bdev) {
             if (!s_storage_pool.members[i].online) {
                 s_storage_pool.members[i].bdev = bdev;
@@ -979,7 +970,12 @@ int storage_pool_add_device(block_device_t *bdev) {
     }
 
     if (s_storage_pool.member_count >= s_storage_pool.member_capacity) {
-        uint32_t new_cap = s_storage_pool.member_capacity ? s_storage_pool.member_capacity * 2 : 4;
+        if (s_storage_pool.member_capacity > UINT32_MAX / 2u ||
+            (size_t)(s_storage_pool.member_capacity ? s_storage_pool.member_capacity * 2u : 4u) > SIZE_MAX / sizeof(pool_member_t)) {
+            spin_unlock_nopreempt(&s_pool_lock);
+            return -2;
+        }
+        uint32_t new_cap = s_storage_pool.member_capacity ? s_storage_pool.member_capacity * 2u : 4u;
         pool_member_t *nm = (pool_member_t *)krealloc(s_storage_pool.members, new_cap * sizeof(pool_member_t));
         if (!nm) {
             spin_unlock_nopreempt(&s_pool_lock);
@@ -1054,8 +1050,6 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *
         return false;
     }
 
-    in_memory_journal_record(TX_OP_READ, pool_lba, count, TX_STATE_PENDING, 0);
-
     uint64_t curr_lba = pool_lba;
     uint8_t *curr_buf = (uint8_t *)buf;
     uint64_t remaining = count;
@@ -1070,7 +1064,6 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *
             uint64_t chunk = (remaining < avail_in_member) ? remaining : avail_in_member;
 
             if (!block_dev_read(mem->bdev, offset_in_member, chunk, curr_buf)) {
-                in_memory_journal_update_last(TX_STATE_FAILED);
                 serial_printf("[storage_pool] Read failed on member '%s' at lba %llu\n",
                               mem->bdev_name, offset_in_member);
                 return false;
@@ -1082,9 +1075,7 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *
         }
     }
 
-    bool success = (remaining == 0ULL);
-    in_memory_journal_update_last(success ? TX_STATE_COMMITTED : TX_STATE_FAILED);
-    return success;
+    return (remaining == 0ULL);
 }
 
 bool storage_pool_read(uint64_t pool_lba, uint64_t count, void *buf) {
@@ -1174,14 +1165,17 @@ static bool storage_pool_write_unlocked(uint64_t pool_lba, uint64_t count, const
         d_entry.data_crc = data_crc;
         d_entry.entry_crc = wal_entry_crc(&d_entry);
 
-        disk_journal_write_entry(slot, &d_entry);
+        /* Flush #1: PENDING must hit disk before target data writes begin */
+        disk_journal_write_entry(slot, &d_entry, true);
 
+        /* Flush #2: data must hit disk before marking COMMITTED */
         bool write_ok = storage_pool_write_members_unlocked(curr_lba, chunk, curr_buf, true);
 
-        /* Update WAL entry to COMMITTED/FAILED after data write */
+        /* Update WAL entry to COMMITTED/FAILED without a redundant 3rd flush:
+         * if lost before power-off, recovery verifies data_crc (already flushed) and commits/rolls back. */
         d_entry.state = write_ok ? (uint16_t)TX_STATE_COMMITTED : (uint16_t)TX_STATE_FAILED;
         d_entry.entry_crc = wal_entry_crc(&d_entry);
-        disk_journal_write_entry(slot, &d_entry);
+        disk_journal_write_entry(slot, &d_entry, false);
         storage_disk_tx_entry_free(&d_entry);
 
         in_memory_journal_update_last(write_ok ? TX_STATE_COMMITTED : TX_STATE_FAILED);
@@ -1420,25 +1414,27 @@ void storage_pool_print_usage(void) {
 
     spin_lock_nopreempt(&s_pool_lock);
     uint64_t cap_sectors = s_storage_pool.total_capacity_sectors;
-    uint32_t cap_mb = (uint32_t)((cap_sectors * 512ull) / (1024ull * 1024ull));
+    spin_unlock_nopreempt(&s_pool_lock);
 
+    /* Release s_pool_lock before calling get_fs_stats() (which calls storage_pool_read()!) */
     uint32_t blk_used = 0, blk_total = 0;
     uint32_t ino_used = 0, ino_total = 0;
     if (fs_mounted) {
         get_fs_stats(&blk_used, &blk_total, &ino_used, &ino_total);
     }
 
-    uint32_t block_size = (fs_mounted && sb.block_size >= 512u) ? (uint32_t)sb.block_size : 4096u;
+    uint64_t cap_mb = (cap_sectors * 512ull) / (1024ull * 1024ull);
+    uint32_t block_size = (fs_mounted && sb.block_size >= 512u) ? (uint32_t)sb.block_size : 512u;
     uint64_t used_sectors = (uint64_t)blk_used * (uint64_t)(block_size / 512u);
     uint64_t free_sectors = (cap_sectors > used_sectors) ? (cap_sectors - used_sectors) : 0;
-    uint32_t used_mb = (uint32_t)((used_sectors * 512ull) / (1024ull * 1024ull));
-    uint32_t free_mb = (uint32_t)((free_sectors * 512ull) / (1024ull * 1024ull));
+    uint64_t used_mb = (used_sectors * 512ull) / (1024ull * 1024ull);
+    uint64_t free_mb = (free_sectors * 512ull) / (1024ull * 1024ull);
     uint32_t pct = (cap_sectors > 0) ? (uint32_t)((used_sectors * 100ull) / cap_sectors) : 0;
 
     printf("=== Storage Pool Usage ===\n");
-    printf("  Total Volume Size: %u MiB (%llu sectors)\n", cap_mb, cap_sectors);
-    printf("  Used Volume Space: %u MiB (%llu sectors, %u%%)\n", used_mb, used_sectors, pct);
-    printf("  Free Volume Space: %u MiB (%llu sectors)\n", free_mb, free_sectors);
+    printf("  Total Volume Size: %llu MiB (%llu sectors)\n", cap_mb, cap_sectors);
+    printf("  Used Volume Space: %llu MiB (%llu sectors, %u%%)\n", used_mb, used_sectors, pct);
+    printf("  Free Volume Space: %llu MiB (%llu sectors)\n", free_mb, free_sectors);
     printf("  Pool Status:       %s\n", storage_pool_get_state_str());
 
     if (fs_mounted) {
@@ -1449,14 +1445,15 @@ void storage_pool_print_usage(void) {
     }
 
     printf("\n  Member Drive Breakdown:\n");
+    spin_lock_nopreempt(&s_pool_lock);
     for (uint32_t m = 0; m < s_storage_pool.member_count; m++) {
         pool_member_t *mem = &s_storage_pool.members[m];
         uint32_t m_mb = (uint32_t)((mem->capacity_sectors * 512ull) / (1024ull * 1024ull));
         uint32_t m_pct = (cap_sectors > 0) ? (uint32_t)((mem->capacity_sectors * 100ull) / cap_sectors) : 0;
+        uint64_t end_lba = mem->capacity_sectors > 0 ? (mem->start_pool_lba + mem->capacity_sectors - 1u) : mem->start_pool_lba;
         printf("    %-10s: %-6u MiB (Pool Extent [%llu..%llu], %u%% of Pool) [%s]\n",
                (mem->bdev_name && mem->bdev_name[0]) ? mem->bdev_name : "Unknown",
-               m_mb, mem->start_pool_lba,
-               mem->start_pool_lba + mem->capacity_sectors - 1, m_pct,
+               m_mb, mem->start_pool_lba, end_lba, m_pct,
                mem->online ? "ONLINE" : "OFFLINE");
     }
     spin_unlock_nopreempt(&s_pool_lock);

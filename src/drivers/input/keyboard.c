@@ -43,6 +43,9 @@ static spinlock_t s_kbd_hw_lock = {0};
 static spinlock_t s_kbd_poll_lock = {0};
 static bool s_kbd_irq_registered = false;
 
+#define KEYBOARD_QUEUE_MAX 65536u
+static spinlock_t s_kbd_queue_lock = {0};
+
 struct keyboard_queue {
     uint8_t  *data;
     uint32_t  cap;
@@ -80,8 +83,9 @@ static void keyboard_queue_push(struct keyboard_queue *queue, uint8_t scancode) 
 
     if ((queue->head + 1u) % queue->cap == queue->tail) {
         uint32_t old_cap = queue->cap;
-        uint32_t new_cap = (old_cap <= UINT32_MAX / 2u) ? (old_cap * 2u) : 0u;
-        uint8_t *new_data = new_cap ? (uint8_t *)kmalloc(new_cap) : NULL;
+        uint32_t new_cap = (old_cap < KEYBOARD_QUEUE_MAX && old_cap <= UINT32_MAX / 2u) ? (old_cap * 2u) : 0u;
+        if (new_cap > KEYBOARD_QUEUE_MAX) new_cap = KEYBOARD_QUEUE_MAX;
+        uint8_t *new_data = (new_cap > old_cap) ? (uint8_t *)kmalloc(new_cap) : NULL;
         if (new_data == NULL) {
             queue->tail = (queue->tail + 1u) % old_cap;
         } else {
@@ -176,11 +180,14 @@ static void kbd_track_phys_mods_byte(uint8_t data) {
 
 static void kbd_flush_hw_internal(void) {
     ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
-    while (s_hw_tail != s_hw_head) {
-        hw_ps2_sample_t smp = s_hw_ring[s_hw_tail];
-        s_hw_tail = (s_hw_tail + 1u) % s_hw_ring_cap;
-        if ((smp.status & 0x20u) == 0u && smp.data != 0x00u) {
-            kbd_track_phys_mods_byte(smp.data);
+    if (s_hw_ring && s_hw_ring_cap > 0u) {
+        while (s_hw_tail != s_hw_head) {
+            hw_ps2_sample_t smp = s_hw_ring[s_hw_tail];
+            s_hw_tail = (s_hw_tail + 1u) % s_hw_ring_cap;
+            if ((smp.status & 0x20u) == 0u && smp.data != 0x00u) {
+                kbd_track_irq_ctrl_byte(smp.data);
+                kbd_track_phys_mods_byte(smp.data);
+            }
         }
     }
     s_hw_head = 0u;
@@ -347,24 +354,31 @@ void keyboard_init(void) {
             s_kbd_irq_registered = true;
         }
     }
+    if (s_kbd_irq_registered) {
+        irq_enable(1u);
+    }
+    ipo_key_decoder_reset(&s_kbd_decoder);
     irq_restore(flags);
 }
 
 bool keyboard_has_pending_input(void) {
-    ipo_reg_t flags = irq_save();
-    bool has = (s_hw_head != s_hw_tail) ||
-               (app_queue.data != NULL && app_queue.head != app_queue.tail) ||
-               (shell_queue.data != NULL && shell_queue.head != shell_queue.tail) ||
-               ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u);
-    irq_restore(flags);
-    return has;
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    bool hw_has = (s_hw_head != s_hw_tail) ||
+                  ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u);
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+    if (hw_has) return true;
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
+    bool q_has = (app_queue.data != NULL && app_queue.head != app_queue.tail) ||
+                 (shell_queue.data != NULL && shell_queue.head != shell_queue.tail);
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
+    return q_has;
 }
 
 bool keyboard_consume_wakeup(void) {
-    ipo_reg_t flags = irq_save();
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
     bool w = s_kbd_wakeup_pending;
     s_kbd_wakeup_pending = false;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
     return w;
 }
 
@@ -480,8 +494,6 @@ void keyboard_poll(void) {
                 /* Ctrl+PageUp/PageDown: switch foreground tab/process (unless disabled/overridden by active app) */
                 if (!app_hotkey_override && !is_e1 && (sc_low == 0x49u || sc_low == 0x51u) &&
                     keyboard_is_ctrl_pressed() && process_is_batch_active()) {
-                    serial_printf("[kbd] Ctrl+%s switch detected! key=0x%x\n",
-                                  (sc_low == 0x49u) ? "PageUp" : "PageDown", kev.keycode);
                     if (!is_break) {
                         pending_ws_step = (sc_low == 0x49u) ? -1 : 1;
                         break;
@@ -489,10 +501,12 @@ void keyboard_poll(void) {
                     continue;
                 }
 
+                ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
                 struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
-                for (uint8_t bi = 0; bi < kev.raw_len; bi++) {
+                for (uint32_t bi = 0u; bi < kev.raw_len; bi++) {
                     keyboard_queue_push(q, kev.raw_bytes[bi]);
                 }
+                spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
             }
         }
     }
@@ -520,11 +534,13 @@ void keyboard_flush_hardware(void) {
 void keyboard_reset_for_ws_switch(void) {
     keyboard_clear_key_state_force();
     kbd_flush_hw_internal();
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
     shell_queue.head = 0;
     shell_queue.tail = 0;
     app_queue.head   = 0;
     app_queue.tail   = 0;
     ipo_key_decoder_reset(&s_kbd_decoder);
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
     keyboard_set_held_modifiers(s_phys_lctrl, s_phys_rctrl,
                                 s_phys_lshift, s_phys_rshift,
                                 s_phys_lalt, s_phys_ralt);
@@ -532,17 +548,21 @@ void keyboard_reset_for_ws_switch(void) {
 
 void keyboard_flush_queue(void) {
     if (is_background_batch()) return;
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
     shell_queue.head = 0;
     shell_queue.tail = 0;
     app_queue.head   = 0;
     app_queue.tail   = 0;
     ipo_key_decoder_reset(&s_kbd_decoder);
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
 }
 
 void keyboard_flush_app_queue(void) {
     if (is_background_batch()) return;
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
     app_queue.head = 0;
     app_queue.tail = 0;
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
 }
 
 void keyboard_set_app_input_mode(bool enabled) {
@@ -567,11 +587,13 @@ bool keyboard_is_app_input_mode(void) {
 }
 
 void keyboard_enqueue_scancode(uint8_t scancode) {
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
     if (keyboard_app_input_mode) {
         keyboard_queue_push(&app_queue, scancode);
-        return;
+    } else {
+        keyboard_queue_push(&shell_queue, scancode);
     }
-    keyboard_queue_push(&shell_queue, scancode);
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
 }
 
 uint8_t keyboard_get_scancode_raw(void) {
@@ -584,11 +606,13 @@ uint8_t keyboard_get_scancode_raw(void) {
         return 0x00u;
     }
     bool wm_focused = process_wm_has_focus();
+    ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
     struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
     uint8_t sc = keyboard_queue_pop(q);
     if (sc == 0x00u && wm_focused) {
         sc = keyboard_queue_pop(&shell_queue);
     }
+    spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
     return sc;
 }
 

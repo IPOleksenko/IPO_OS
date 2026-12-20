@@ -267,13 +267,10 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
     fis.countl   = (uint8_t)(count & 0xFFu);
     fis.counth   = (uint8_t)((count >> 8) & 0xFFu);
 
+    uint8_t cfis_buf[20];
     ahci_cmd_tbl_t tbl;
     memset(&tbl, 0, sizeof(tbl));
-    tbl.cfis = (uint8_t *)kmalloc(20u);
-    if (!tbl.cfis) {
-        if (dyn_tbl_raw) kfree(dyn_tbl_raw);
-        return false;
-    }
+    tbl.cfis = cfis_buf;
     tbl.cfis_len = 20u;
     tbl.cfis_cap = 20u;
     ahci_fis_h2d_to_raw(&fis, tbl.cfis);
@@ -282,27 +279,40 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
     tbl.prdt_count = prdt_count;
     tbl.prdt_cap = prdt_count;
     ahci_cmd_tbl_to_raw(&tbl, tbl_va, tbl_max);
-    kfree(tbl.cfis);
 
     __sync_synchronize();
     ahci_write32(port, AHCI_PORT_CI, 1u);
 
     bool ok = false;
+    bool timed_out = true;
     for (uint32_t i = 0; i < 40000000u; i++) {
         uint32_t ci = ahci_read32(port, AHCI_PORT_CI);
         uint32_t is = ahci_read32(port, AHCI_PORT_IS);
         if ((is & (1u << 30)) != 0u) {
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
             ok = false;
+            timed_out = false;
             break;
         }
         if ((ci & 1u) == 0u) {
             uint32_t tfd = ahci_read32(port, AHCI_PORT_TFD);
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
             ok = (tfd & 0x01u) == 0u;
+            timed_out = false;
             break;
         }
         io_wait();
+    }
+    if (timed_out) {
+        /* Stop port before returning so caller never frees live DMA/bounce buffers under HBA */
+        uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
+        ahci_write32(port, AHCI_PORT_CMD, cmd & ~1u);
+        for (uint32_t i = 0; i < 100000u; i++) {
+            if ((ahci_read32(port, AHCI_PORT_CMD) & (1u << 15)) == 0u) break;
+            io_wait();
+        }
+        ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
+        ahci_write32(port, AHCI_PORT_CMD, cmd | 1u);
     }
     if (dyn_tbl_raw) kfree(dyn_tbl_raw);
     return ok;

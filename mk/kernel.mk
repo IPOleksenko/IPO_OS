@@ -17,9 +17,14 @@ HOT_OBJS := \
 	$(BUILD)/kernel/drivers/video/virtio_gpu.o \
 	$(BUILD)/kernel/drivers/video/gfx_api.o \
 	$(BUILD)/kernel/drivers/video/color.o \
+	$(BUILD)/kernel/drivers/video/vbe_bga.o \
+	$(BUILD)/kernel/drivers/video/vga_font.o \
+	$(BUILD)/kernel/kernel/lib/string.o \
+	$(BUILD)/kernel/kernel/memory/kmalloc.o \
+	$(BUILD)/kernel/kernel/memory/address_space.o \
 	$(BUILD)/kernel/kernel/arch/x86/timer.o
 
-$(HOT_OBJS): LIB_CFLAGS += -O2
+$(HOT_OBJS): LIB_CFLAGS += -O2 -fomit-frame-pointer
 
 $(BUILD)/kernel/kernel/udt/udt_runtime.o: $(SRC)/kernel/udt/udt_runtime.c
 	@mkdir -p $(dir $@)

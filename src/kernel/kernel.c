@@ -111,8 +111,8 @@ void kmain(ipo_paddr_t handover_paddr) {
     ipo_ext_init();
     dynmod_init();
     
-    mouse_init();
     keyboard_init();
+    mouse_init();
 
     device_init();
     input_ext_init();
@@ -151,5 +151,8 @@ void kmain(ipo_paddr_t handover_paddr) {
         virtio_input_poll();
         smp_poll_local_tasks();
         terminal_console();
+        if (!keyboard_has_pending_input()) {
+            __asm__ volatile("sti; hlt" ::: "memory");
+        }
     }
 }

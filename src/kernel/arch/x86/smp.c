@@ -27,6 +27,17 @@
 
 #define IA32_APIC_BASE_MSR   0x1Bu
 #define APIC_BASE_ENABLE_BIT (1u << 11)
+#define APIC_BASE_X2APIC_BIT (1u << 10)
+#define X2APIC_MSR_ID        0x802u
+#define X2APIC_MSR_TPR       0x808u
+#define X2APIC_MSR_EOI       0x80Bu
+#define X2APIC_MSR_SVR       0x80Fu
+#define X2APIC_MSR_ICR       0x830u
+#define X2APIC_MSR_LINT0     0x835u
+#define X2APIC_MSR_LINT1     0x836u
+
+volatile uint32_t smp_x2apic_active = 0u;
+static bool s_x2apic_supported = false;
 
 #define SMP_TRAMPOLINE_ADDR  0x8000u
 #define SMP_BOOT_STACK_ADDR  0x8180u
@@ -239,13 +250,11 @@ static bool smp_add_cpu(uint32_t lapic_id, bool is_bsp) {
         cpu_capacity = new_cap;
     }
     uint32_t id = cpu_count;
+    memset(&cpus[id], 0, sizeof(cpus[id]));
     cpus[id].cpu_id = id;
     cpus[id].lapic_id = lapic_id;
     cpus[id].is_bsp = is_bsp;
     cpus[id].is_online = is_bsp;
-    cpus[id].stack_base = 0;
-    cpus[id].stack_top = 0;
-    cpus[id].ticks = 0;
     ipi_received_count[id] = 0;
     cpu_count++;
     return true;
@@ -283,6 +292,29 @@ static inline void cpu_get_msr(uint32_t msr, uint32_t *lo, uint32_t *hi) {
 
 static inline void cpu_set_msr(uint32_t msr, uint32_t lo, uint32_t hi) {
     __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(msr));
+}
+
+static inline bool smp_hw_has_x2apic(void) {
+    if (!s_has_cpuid) return false;
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid(1u, &eax, &ebx, &ecx, &edx);
+    return (ecx & (1u << 21)) != 0u;
+}
+
+static inline uint32_t smp_read_bsp_apic_id_cpuid(void) {
+    if (!s_has_cpuid) return 0u;
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid(0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x0Bu) {
+        uint32_t c0 = 0u, b0 = 0u, a0 = 0u, d0 = 0u;
+        __asm__ volatile("cpuid" : "=a"(a0), "=b"(b0), "=c"(c0), "=d"(d0) : "a"(0x0Bu), "c"(0u));
+        if (b0 != 0u) return d0; /* full 32-bit x2APIC ID */
+    }
+    if (eax >= 1u) {
+        cpuid(1u, &eax, &ebx, &ecx, &edx);
+        return (ebx >> 24) & 0xFFu;
+    }
+    return 0u;
 }
 
 static void smp_delay_us(uint32_t us) {
@@ -374,7 +406,8 @@ static bool parse_acpi_madt(void) {
         const uint8_t *tbl = (const uint8_t *)(uintptr_t)tables[i];
         if (tbl && memcmp(tbl, "APIC", 4) == 0) {
             uint32_t tbl_len = *(const uint32_t *)(tbl + 4);
-            if (checksum_calc(tbl, tbl_len) == 0) {
+            if (tbl_len >= ACPI_SDT_HEADER_HW_SIZE && tbl_len <= 0x00100000u &&
+                checksum_calc(tbl, tbl_len) == 0) {
                 raw_madt = tbl;
                 break;
             }
@@ -397,15 +430,18 @@ static bool parse_acpi_madt(void) {
     serial_printf("[smp] Found ACPI MADT at 0x%x, LAPIC Base = 0x%x\n",
                   (uint32_t)(uintptr_t)raw_madt, smp_lapic_base);
 
-    uint32_t bsp_lapic_id = 0;
-    bool have_bsp_id = false;
+    uint32_t bsp_lapic_id = smp_read_bsp_apic_id_cpuid();
+    bool have_bsp_id = s_has_cpuid;
+
+    /* Check if bios left x2APIC enabled or if MADT carries Type 9 entries */
     if (s_has_cpuid) {
-        uint32_t eax, ebx, ecx, edx;
-        cpuid(0, &eax, &ebx, &ecx, &edx);
-        if (eax >= 1) {
-            cpuid(1, &eax, &ebx, &ecx, &edx);
-            bsp_lapic_id = (ebx >> 24) & 0xFFu;
-            have_bsp_id = true;
+        s_x2apic_supported = smp_hw_has_x2apic();
+        if (s_x2apic_supported) {
+            uint32_t alo = 0u, ahi = 0u;
+            cpu_get_msr(IA32_APIC_BASE_MSR, &alo, &ahi);
+            if ((alo & APIC_BASE_X2APIC_BIT) != 0u) {
+                smp_x2apic_active = 1u;
+            }
         }
     }
 
@@ -425,13 +461,44 @@ static bool parse_acpi_madt(void) {
             uint32_t flags = *(const uint32_t *)(ptr + 4);
 
             bool enabled = (flags & 1) != 0;
-            serial_printf("[smp]   ACPI Processor ID=%u, APIC ID=%u, Enabled=%s\n",
-                          acpi_id, apic_id, enabled ? "yes" : "no");
+            if (cpu_count < 8u || apic_id == bsp_lapic_id) {
+                serial_printf("[smp]   ACPI Processor ID=%u, APIC ID=%u, Enabled=%s\n",
+                              acpi_id, apic_id, enabled ? "yes" : "no");
+            }
 
             if (enabled) {
-                bool is_bsp = have_bsp_id ? (apic_id == bsp_lapic_id) : (cpu_count == prev_cpu_count);
-                if (is_bsp) found_bsp = true;
-                smp_add_cpu(apic_id, is_bsp);
+                bool dup = false;
+                for (uint32_t k = prev_cpu_count; k < cpu_count; k++) {
+                    if (cpus[k].lapic_id == apic_id) { dup = true; break; }
+                }
+                if (!dup) {
+                    bool is_bsp = have_bsp_id ? (apic_id == bsp_lapic_id) : (cpu_count == prev_cpu_count);
+                    if (is_bsp) found_bsp = true;
+                    smp_add_cpu(apic_id, is_bsp);
+                }
+            }
+        } else if (type == 9 && len >= 16) {
+            uint32_t x2apic_id = *(const uint32_t *)(ptr + 4);
+            uint32_t flags = *(const uint32_t *)(ptr + 8);
+            uint32_t acpi_uid = *(const uint32_t *)(ptr + 12);
+            bool enabled = (flags & 1u) != 0u;
+            if (enabled) {
+                if (s_x2apic_supported) {
+                    smp_x2apic_active = 1u;
+                }
+                bool dup = false;
+                for (uint32_t k = prev_cpu_count; k < cpu_count; k++) {
+                    if (cpus[k].lapic_id == x2apic_id) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (cpu_count < 8u || x2apic_id == bsp_lapic_id) {
+                        serial_printf("[smp]   ACPI x2APIC UID=%u, x2APIC ID=%u, Enabled=yes\n",
+                                      acpi_uid, x2apic_id);
+                    }
+                    bool is_bsp = have_bsp_id ? (x2apic_id == bsp_lapic_id) : (cpu_count == prev_cpu_count);
+                    if (is_bsp) found_bsp = true;
+                    smp_add_cpu(x2apic_id, is_bsp);
+                }
             }
         }
         ptr += len;
@@ -633,11 +700,25 @@ static void init_per_cpu_stacks(void) {
 }
 
 static void smp_lapic_enable(void) {
+    if (!s_has_cpuid || !s_has_apic) return;
     uint32_t lo, hi;
     cpu_get_msr(IA32_APIC_BASE_MSR, &lo, &hi);
-    if (!(lo & APIC_BASE_ENABLE_BIT)) {
+    /* Intel SDM Vol. 3A §10.12.1: never transition (EN=0,EXTD=0) directly to (EN=1,EXTD=1) */
+    if ((lo & APIC_BASE_ENABLE_BIT) == 0u) {
         lo |= APIC_BASE_ENABLE_BIT;
         cpu_set_msr(IA32_APIC_BASE_MSR, lo, hi);
+    }
+    if (smp_x2apic_active && s_x2apic_supported && (lo & APIC_BASE_X2APIC_BIT) == 0u) {
+        lo |= APIC_BASE_X2APIC_BIT;
+        cpu_set_msr(IA32_APIC_BASE_MSR, lo, hi);
+    }
+
+    if (smp_x2apic_active) {
+        uint32_t slo = 0u, shi = 0u;
+        cpu_get_msr(X2APIC_MSR_SVR, &slo, &shi);
+        cpu_set_msr(X2APIC_MSR_SVR, (slo & ~0xFFu) | 0x1FFu, 0u);
+        cpu_set_msr(X2APIC_MSR_TPR, 0u, 0u);
+        return;
     }
 
     volatile uint32_t *svr = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_SVR_REG);
@@ -671,6 +752,12 @@ static spinlock_t s_ipi_lock = {0};
 
 void smp_send_ipi(uint32_t target_lapic_id, uint8_t vector) {
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_ipi_lock);
+    if (smp_x2apic_active) {
+        __asm__ volatile("mfence" ::: "memory");
+        cpu_set_msr(X2APIC_MSR_ICR, (0x00004000u | vector), target_lapic_id);
+        spin_unlock_irqrestore(&s_ipi_lock, irq_flags);
+        return;
+    }
     volatile uint32_t *icr_high = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_HIGH);
     volatile uint32_t *icr_low  = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_LOW);
 
@@ -685,6 +772,13 @@ void smp_send_ipi(uint32_t target_lapic_id, uint8_t vector) {
 
 void smp_send_broadcast_ipi(uint8_t vector) {
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_ipi_lock);
+    if (smp_x2apic_active) {
+        /* Destination Shorthand 11b: all excluding self */
+        __asm__ volatile("mfence" ::: "memory");
+        cpu_set_msr(X2APIC_MSR_ICR, (0x000C4000u | vector), 0u);
+        spin_unlock_irqrestore(&s_ipi_lock, irq_flags);
+        return;
+    }
     volatile uint32_t *icr_low = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_LOW);
 
     smp_lapic_wait_icr(icr_low);
@@ -706,10 +800,30 @@ typedef struct {
     volatile ipo_uarg_t return_value;
     volatile uint32_t exec_ticks;
     volatile uint8_t  orphaned;
+    volatile uint32_t waiters;
+    volatile uint8_t  in_work_item;
     ipo_paddr_t       caller_cr3;
     smp_work_fn_t     fn;
     uintptr_t         arg;
 } smp_work_item_t;
+
+typedef struct {
+    volatile smp_par_fn_t fn;
+    void                 *ctx;
+    volatile uint32_t     total_items;
+    volatile uint32_t     chunk_size;
+    volatile uint32_t     next_item;
+    volatile uint32_t     in_flight;
+    volatile bool         active;
+} smp_par_job_t;
+
+static smp_par_job_t s_par_job = {0};
+static volatile uint32_t s_par_busy = 0u;
+static volatile int32_t  s_par_owner = -1;
+static volatile uint32_t s_tlb_owner = 0xFFFFFFFFu;
+static volatile uint32_t s_wake_rr_cursor = 1u;
+static volatile uint32_t s_work_active_cpus_cap = 0u;
+static volatile uint8_t *s_cpu_in_work_item = NULL;
 
 typedef struct {
     volatile smp_task_fn_t fn;
@@ -817,8 +931,10 @@ static void smp_service_tlb_shootdown(uint32_t self_id) {
                         arch_mmu_flush_page(s_tlb_req.vaddr);
                     }
                     if (s_tlb_req.check_cr3_in_use && target_root != 0u && cur_root == target_root) {
-                        if (!process_get_current() && s_smp_kernel_cr3 != 0u &&
-                            s_smp_kernel_cr3 != target_root) {
+                        bool running_work = (s_cpu_in_work_item && self_id < s_work_active_cpus_cap &&
+                                             __atomic_load_n(&s_cpu_in_work_item[self_id], __ATOMIC_ACQUIRE) != 0u);
+                        if (!process_get_current() && !running_work &&
+                            s_smp_kernel_cr3 != 0u && s_smp_kernel_cr3 != target_root) {
                             arch_mmu_set_root(s_smp_kernel_cr3);
                         } else {
                             __atomic_fetch_add(&s_tlb_req.cr3_in_use_matches, 1u, __ATOMIC_SEQ_CST);
@@ -832,11 +948,186 @@ static void smp_service_tlb_shootdown(uint32_t self_id) {
     __atomic_fetch_sub(&s_tlb_req.in_flight, 1u, __ATOMIC_SEQ_CST);
 }
 
+static volatile uint8_t *s_ap_preempt_flags = NULL;
+static uint32_t          s_ap_preempt_cap = 0u;
+
 void smp_send_ap_preempt_ipi(void) {
     if (smp_lapic_base && active_cpu_count > 1u) {
-        __atomic_fetch_or(&s_ap_preempt_mask, ~1u, __ATOMIC_RELEASE);
+        if (s_ap_preempt_flags) {
+            for (uint32_t i = 1u; i < s_ap_preempt_cap; i++) {
+                if (i < cpu_count && __atomic_load_n(&cpus[i].is_online, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&s_ap_preempt_flags[i], 1u, __ATOMIC_RELEASE);
+                }
+            }
+        }
         smp_send_broadcast_ipi(SMP_IPI_VECTOR);
     }
+}
+
+static void smp_service_par_job(uint32_t self_id) {
+    if (!__atomic_load_n(&s_par_job.active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    __atomic_fetch_add(&s_par_job.in_flight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_par_job.active, __ATOMIC_ACQUIRE)) {
+        smp_par_fn_t fn = __atomic_load_n(&s_par_job.fn, __ATOMIC_ACQUIRE);
+        void *ctx = s_par_job.ctx;
+        uint32_t total = __atomic_load_n(&s_par_job.total_items, __ATOMIC_ACQUIRE);
+        uint32_t chunk = __atomic_load_n(&s_par_job.chunk_size, __ATOMIC_ACQUIRE);
+        if (fn && chunk > 0u) {
+            for (;;) {
+                uint32_t start = __atomic_fetch_add(&s_par_job.next_item, chunk, __ATOMIC_RELAXED);
+                if (start >= total) break;
+                uint32_t end = start + chunk;
+                if (end < start || end > total) end = total;
+                fn(start, end, self_id, ctx);
+                if (self_id < cpu_count) {
+                    __atomic_fetch_add(&cpus[self_id].parallel_strips_run, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+    __atomic_fetch_sub(&s_par_job.in_flight, 1u, __ATOMIC_SEQ_CST);
+}
+
+static void smp_service_broadcast_task(uint32_t cpu_id) {
+    if (!__atomic_load_n(&s_broadcast_task.active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    __atomic_fetch_add(&s_broadcast_task.in_flight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_broadcast_task.active, __ATOMIC_ACQUIRE) &&
+        s_broadcast_task.fn && s_broadcast_task.done_flags &&
+        cpu_id < s_broadcast_task.flags_cap && cpu_id < cpu_count &&
+        !__atomic_load_n(&s_broadcast_task.done_flags[cpu_id], __ATOMIC_ACQUIRE)) {
+        s_broadcast_task.fn(cpu_id, s_broadcast_task.arg);
+        __atomic_store_n(&s_broadcast_task.done_flags[cpu_id], 1u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_fetch_sub(&s_broadcast_task.in_flight, 1u, __ATOMIC_SEQ_CST);
+}
+
+void smp_set_cpu_idle(uint32_t cpu_id, bool idle) {
+    if (cpu_id < cpu_count) {
+        __atomic_store_n(&cpus[cpu_id].is_idle, idle ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void smp_note_cpu_sched_thread(uint32_t cpu_id) {
+    if (cpu_id < cpu_count) {
+        __atomic_fetch_add(&cpus[cpu_id].sched_threads_run, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+bool smp_wake_one_idle_ap(void) {
+    if (!smp_lapic_base || active_cpu_count <= 1u || cpu_count <= 1u) return false;
+    uint32_t self_id = smp_get_current_cpu_id();
+    uint32_t start = __atomic_load_n(&s_wake_rr_cursor, __ATOMIC_RELAXED);
+    if (start == 0u || start >= cpu_count) start = 1u;
+    for (uint32_t step = 0u; step < cpu_count; step++) {
+        uint32_t cand = (start + step) % cpu_count;
+        if (cand == 0u || cand == self_id) continue;
+        if (!__atomic_load_n(&cpus[cand].is_online, __ATOMIC_ACQUIRE)) continue;
+        if (__atomic_exchange_n(&cpus[cand].is_idle, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            uint32_t next_c = cand + 1u;
+            if (next_c >= cpu_count) next_c = 1u;
+            __atomic_store_n(&s_wake_rr_cursor, next_c, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&cpus[cand].idle_wake_ipis, 1u, __ATOMIC_RELAXED);
+            smp_send_ipi(cpus[cand].lapic_id, SMP_IPI_VECTOR);
+            return true;
+        }
+    }
+    return false;
+}
+
+void smp_wake_up_to_idle_aps(uint32_t max_aps) {
+    if (!smp_lapic_base || active_cpu_count <= 1u || cpu_count <= 1u || max_aps == 0u) return;
+    uint32_t self_id = smp_get_current_cpu_id();
+    uint32_t woken = 0u;
+    for (uint32_t cand = 1u; cand < cpu_count && woken < max_aps; cand++) {
+        if (cand == self_id) continue;
+        if (!__atomic_load_n(&cpus[cand].is_online, __ATOMIC_ACQUIRE)) continue;
+        if (__atomic_exchange_n(&cpus[cand].is_idle, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            __atomic_fetch_add(&cpus[cand].idle_wake_ipis, 1u, __ATOMIC_RELAXED);
+            smp_send_ipi(cpus[cand].lapic_id, SMP_IPI_VECTOR);
+            woken++;
+        }
+    }
+    /* If fewer idle APs than needed, nudge additional online APs (not exceeding max_aps) */
+    for (uint32_t cand = 1u; cand < cpu_count && woken < max_aps; cand++) {
+        if (cand == self_id) continue;
+        if (!__atomic_load_n(&cpus[cand].is_online, __ATOMIC_ACQUIRE)) continue;
+        __atomic_fetch_add(&cpus[cand].idle_wake_ipis, 1u, __ATOMIC_RELAXED);
+        smp_send_ipi(cpus[cand].lapic_id, SMP_IPI_VECTOR);
+        woken++;
+    }
+}
+
+void smp_parallel_for(uint32_t total_items, uint32_t min_chunk, smp_par_fn_t fn, void *ctx) {
+    if (!fn || total_items == 0u) return;
+    if (min_chunk == 0u) min_chunk = 1u;
+    uint32_t self_id = smp_get_current_cpu_id();
+
+    if (total_items <= min_chunk || active_cpu_count <= 1u || !smp_lapic_base) {
+        fn(0u, total_items, self_id, ctx);
+        if (self_id < cpu_count) {
+            __atomic_fetch_add(&cpus[self_id].parallel_strips_run, 1u, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    ipo_reg_t fl = irq_save();
+    bool irq_on = ((fl & 0x200u) != 0u);
+    irq_restore(fl);
+    if (!irq_on ||
+        __atomic_load_n(&s_par_owner, __ATOMIC_ACQUIRE) == (int32_t)self_id ||
+        __atomic_exchange_n(&s_par_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        fn(0u, total_items, self_id, ctx);
+        if (self_id < cpu_count) {
+            __atomic_fetch_add(&cpus[self_id].parallel_strips_run, 1u, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    __atomic_store_n(&s_par_owner, (int32_t)self_id, __ATOMIC_RELEASE);
+    uint32_t max_chunks = total_items / min_chunk;
+    if (max_chunks == 0u) max_chunks = 1u;
+    uint32_t want_workers = active_cpu_count;
+    if (want_workers > max_chunks) want_workers = max_chunks;
+    uint32_t chunk = min_chunk;
+    if (want_workers > 1u) {
+        /* Aim for ~2 chunks/worker for dynamic load balance without excessive atomic traffic */
+        uint32_t target = (total_items + (want_workers * 2u - 1u)) / (want_workers * 2u);
+        if (target > chunk) chunk = target;
+    }
+
+    s_par_job.ctx = ctx;
+    __atomic_store_n(&s_par_job.total_items, total_items, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_job.chunk_size, chunk, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_job.next_item, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_job.fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_job.active, true, __ATOMIC_RELEASE);
+
+    if (want_workers > 1u) {
+        smp_wake_up_to_idle_aps(want_workers - 1u);
+    }
+
+    for (;;) {
+        uint32_t start = __atomic_fetch_add(&s_par_job.next_item, chunk, __ATOMIC_RELAXED);
+        if (start >= total_items) break;
+        uint32_t end = start + chunk;
+        if (end < start || end > total_items) end = total_items;
+        fn(start, end, self_id, ctx);
+        if (self_id < cpu_count) {
+            __atomic_fetch_add(&cpus[self_id].parallel_strips_run, 1u, __ATOMIC_RELAXED);
+        }
+    }
+
+    __atomic_store_n(&s_par_job.active, false, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&s_par_job.in_flight, __ATOMIC_SEQ_CST) > 0u) {
+        __builtin_ia32_pause();
+    }
+    __atomic_store_n(&s_par_job.fn, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_owner, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_par_busy, 0u, __ATOMIC_RELEASE);
 }
 
 void smp_ipi_handler(void) {
@@ -845,10 +1136,11 @@ void smp_ipi_handler(void) {
         __atomic_fetch_add(&ipi_received_count[id], 1, __ATOMIC_SEQ_CST);
     }
     smp_service_tlb_shootdown(id);
-    uint32_t bit = (id < 32u) ? (1u << id) : 0u;
-    bool preempt_due = (id != 0u && bit != 0u &&
-                        (__atomic_fetch_and(&s_ap_preempt_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u);
-    if (preempt_due && process_is_batch_active() && process_in_process_context() &&
+    smp_service_broadcast_task(id);
+    smp_service_par_job(id);
+    bool preempt_due = (id != 0u && s_ap_preempt_flags && id < s_ap_preempt_cap &&
+                        __atomic_exchange_n(&s_ap_preempt_flags[id], 0u, __ATOMIC_ACQ_REL) != 0u);
+    if (preempt_due && process_in_process_context() &&
         !smp_is_preempt_disabled() &&
         !putchar_is_locked() && !audio_is_locked() && !wm_is_locked_by_current_cpu() &&
         !ipc_is_locked() && !ipo_fs_is_locked()) {
@@ -867,6 +1159,11 @@ static uint32_t s_next_work_task_id = 1u;
 static uint32_t s_rr_ap_cursor = 1u;
 
 uint32_t smp_get_hw_lapic_id(void) {
+    if (smp_x2apic_active) {
+        uint32_t lo = 0u, hi = 0u;
+        cpu_get_msr(X2APIC_MSR_ID, &lo, &hi);
+        return lo;
+    }
     if (smp_lapic_base) {
         volatile uint32_t *lapic_id_reg = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ID_REG);
         return (*lapic_id_reg >> 24) & 0xFFu;
@@ -912,6 +1209,9 @@ static void smp_execute_queued_work_for_cpu(uint32_t cpu_id) {
         bool paging_on = arch_mmu_is_paging_enabled();
         bool switched_cr3 = false;
 
+        if (s_cpu_in_work_item && cpu_id < s_work_active_cpus_cap) {
+            __atomic_store_n(&s_cpu_in_work_item[cpu_id], 1u, __ATOMIC_RELEASE);
+        }
         if (paging_on && item->caller_cr3 != 0u) {
             old_root = arch_mmu_get_root();
             if (old_root != (item->caller_cr3 & ~(ipo_paddr_t)0xFFFu)) {
@@ -927,6 +1227,9 @@ static void smp_execute_queued_work_for_cpu(uint32_t cpu_id) {
 
         if (switched_cr3 && old_root != 0u) {
             arch_mmu_set_root(old_root);
+        }
+        if (s_cpu_in_work_item && cpu_id < s_work_active_cpus_cap) {
+            __atomic_store_n(&s_cpu_in_work_item[cpu_id], 0u, __ATOMIC_RELEASE);
         }
 
         uint32_t end_ticks = (cpu_id < cpu_count) ? cpus[cpu_id].ticks : 0u;
@@ -946,7 +1249,8 @@ static void smp_execute_queued_work_for_cpu(uint32_t cpu_id) {
 
         ipo_reg_t done_flags = spin_lock_irqsave(&s_work_lock);
         __atomic_store_n(&item->state, SMP_TASK_STATE_COMPLETED, __ATOMIC_SEQ_CST);
-        bool drop = (__atomic_load_n(&item->orphaned, __ATOMIC_ACQUIRE) != 0u);
+        bool drop = (__atomic_load_n(&item->orphaned, __ATOMIC_ACQUIRE) != 0u &&
+                     __atomic_load_n(&item->waiters, __ATOMIC_ACQUIRE) == 0u);
         spin_unlock_irqrestore(&s_work_lock, done_flags);
         if (drop) {
             kfree(item);
@@ -956,17 +1260,8 @@ static void smp_execute_queued_work_for_cpu(uint32_t cpu_id) {
 
 static void smp_check_and_execute_task(uint32_t cpu_id) {
     smp_service_tlb_shootdown(cpu_id);
-    if (__atomic_load_n(&s_broadcast_task.active, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_add(&s_broadcast_task.in_flight, 1u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&s_broadcast_task.active, __ATOMIC_ACQUIRE) &&
-            s_broadcast_task.fn && s_broadcast_task.done_flags &&
-            cpu_id < s_broadcast_task.flags_cap && cpu_id < cpu_count &&
-            !__atomic_load_n(&s_broadcast_task.done_flags[cpu_id], __ATOMIC_ACQUIRE)) {
-            s_broadcast_task.fn(cpu_id, s_broadcast_task.arg);
-            __atomic_store_n(&s_broadcast_task.done_flags[cpu_id], 1u, __ATOMIC_SEQ_CST);
-        }
-        __atomic_fetch_sub(&s_broadcast_task.in_flight, 1u, __ATOMIC_SEQ_CST);
-    }
+    smp_service_broadcast_task(cpu_id);
+    smp_service_par_job(cpu_id);
     smp_execute_queued_work_for_cpu(cpu_id);
 }
 
@@ -1111,6 +1406,7 @@ int smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_
     for (uint32_t i = 0; i < s_work_cap; i++) {
         if (s_work_items[i] && s_work_items[i]->task_id == task_id) {
             target = s_work_items[i];
+            __atomic_fetch_add(&target->waiters, 1u, __ATOMIC_ACQ_REL);
             break;
         }
     }
@@ -1124,6 +1420,7 @@ int smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_
             smp_execute_queued_work_for_cpu(self_id);
         }
         if (loops == 0u) {
+            bool free_now = false;
             irq_flags = spin_lock_irqsave(&s_work_lock);
             uint32_t st = __atomic_load_n(&target->state, __ATOMIC_ACQUIRE);
             if (st == SMP_TASK_STATE_COMPLETED) {
@@ -1140,12 +1437,16 @@ int smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_
                 if (target->assigned_cpu < cpu_count && cpus[target->assigned_cpu].tasks_queued > 0u) {
                     __atomic_fetch_sub(&cpus[target->assigned_cpu].tasks_queued, 1u, __ATOMIC_SEQ_CST);
                 }
-                spin_unlock_irqrestore(&s_work_lock, irq_flags);
-                kfree(target);
+                __atomic_store_n(&target->orphaned, 1u, __ATOMIC_SEQ_CST);
             } else {
                 __atomic_store_n(&target->orphaned, 1u, __ATOMIC_SEQ_CST);
-                spin_unlock_irqrestore(&s_work_lock, irq_flags);
             }
+            uint32_t rem_w = __atomic_sub_fetch(&target->waiters, 1u, __ATOMIC_ACQ_REL);
+            if (rem_w == 0u && st != SMP_TASK_STATE_RUNNING) {
+                free_now = true;
+            }
+            spin_unlock_irqrestore(&s_work_lock, irq_flags);
+            if (free_now) kfree(target);
             return SMP_ERR_TIMEOUT;
         }
         __builtin_ia32_pause();
@@ -1164,21 +1465,40 @@ int smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_
         out_res->exec_ticks        = target->exec_ticks;
     }
 
+    bool free_now = false;
     irq_flags = spin_lock_irqsave(&s_work_lock);
+    bool in_table = false;
     for (uint32_t i = 0; i < s_work_cap; i++) {
         if (s_work_items[i] == target) {
             s_work_items[i] = NULL;
+            in_table = true;
             break;
         }
     }
+    if (in_table) {
+        __atomic_store_n(&target->orphaned, 1u, __ATOMIC_SEQ_CST);
+    }
+    uint32_t rem_w = __atomic_sub_fetch(&target->waiters, 1u, __ATOMIC_ACQ_REL);
+    if (rem_w == 0u && __atomic_load_n(&target->orphaned, __ATOMIC_ACQUIRE) != 0u) {
+        free_now = true;
+    }
     spin_unlock_irqrestore(&s_work_lock, irq_flags);
-    kfree(target);
+    if (free_now) kfree(target);
     return SMP_ERR_OK;
 }
 
 void smp_broadcast_task(smp_task_fn_t fn, void *arg) {
     if (!fn) return;
-    ipo_reg_t irq_flags = spin_lock_irqsave(&s_task_lock);
+    uint32_t self_id = smp_get_current_cpu_id();
+    ipo_reg_t irq_flags;
+    for (;;) {
+        irq_flags = irq_save();
+        if (spin_trylock(&s_task_lock)) break;
+        irq_restore(irq_flags);
+        smp_service_tlb_shootdown(self_id);
+        smp_service_broadcast_task(self_id);
+        __builtin_ia32_pause();
+    }
 
     if (cpu_count > s_broadcast_task.flags_cap || !s_broadcast_task.done_flags) {
         size_t new_cap = (s_broadcast_task.flags_cap == 0) ? 8 : s_broadcast_task.flags_cap;
@@ -1200,13 +1520,12 @@ void smp_broadcast_task(smp_task_fn_t fn, void *arg) {
         smp_send_broadcast_ipi(SMP_IPI_VECTOR);
     }
 
-    uint32_t self_id = smp_get_current_cpu_id();
     fn(self_id, arg);
     if (self_id < cpu_count) {
         __atomic_store_n(&s_broadcast_task.done_flags[self_id], 1, __ATOMIC_SEQ_CST);
     }
 
-    uint32_t timeout = 100000;
+    uint32_t timeout = 100000u + (cpu_count * 4000u);
     while (timeout > 0) {
         bool all_done = true;
         for (uint32_t i = 0; i < cpu_count; i++) {
@@ -1220,8 +1539,8 @@ void smp_broadcast_task(smp_task_fn_t fn, void *arg) {
         timeout--;
     }
 
-    __atomic_store_n(&s_broadcast_task.active, false, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&s_broadcast_task.in_flight, __ATOMIC_ACQUIRE) > 0u) {
+    __atomic_store_n(&s_broadcast_task.active, false, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&s_broadcast_task.in_flight, __ATOMIC_SEQ_CST) > 0u) {
         __builtin_ia32_pause();
     }
     s_broadcast_task.fn = NULL;
@@ -1243,16 +1562,32 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
 
     smp_preempt_disable();
     uint32_t self_id = smp_get_current_cpu_id();
+    if (__atomic_load_n(&s_tlb_owner, __ATOMIC_ACQUIRE) == self_id) {
+        ipo_paddr_t target_root = root_paddr & ~(ipo_paddr_t)0xFFFu;
+        ipo_paddr_t cur_root = arch_mmu_get_root() & ~(ipo_paddr_t)0xFFFu;
+        if (target_root == 0u || cur_root == target_root) {
+            if (flush_all) arch_mmu_flush_all();
+            else arch_mmu_flush_page(vaddr);
+            if (check_in_use && out_matches && target_root != 0u && cur_root == target_root) {
+                *out_matches = 1u;
+            }
+        }
+        smp_preempt_enable();
+        return;
+    }
     while (__atomic_exchange_n(&s_tlb_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
         smp_service_tlb_shootdown(self_id);
         __builtin_ia32_pause();
     }
+    __atomic_store_n(&s_tlb_owner, self_id, __ATOMIC_RELEASE);
 
     if (cpu_count > s_tlb_req.ack_cap || !s_tlb_req.ack_flags) {
         size_t ncap = (s_tlb_req.ack_cap == 0u) ? 4u : s_tlb_req.ack_cap;
         while (ncap < cpu_count) ncap *= 2u;
         volatile uint8_t *narr = (volatile uint8_t *)krealloc((void *)s_tlb_req.ack_flags, ncap);
         if (!narr) {
+            if (check_in_use && out_matches) *out_matches = 1u;
+            __atomic_store_n(&s_tlb_owner, 0xFFFFFFFFu, __ATOMIC_RELEASE);
             __atomic_store_n(&s_tlb_busy, 0u, __ATOMIC_RELEASE);
             smp_preempt_enable();
             return;
@@ -1274,9 +1609,10 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
 
     smp_send_broadcast_ipi(SMP_IPI_VECTOR);
 
-    uint32_t timeout = 500000u;
+    bool all_done = false;
+    uint32_t timeout = 500000u + (cpu_count * 8000u);
     while (timeout > 0u) {
-        bool all_done = true;
+        all_done = true;
         for (uint32_t i = 0u; i < cpu_count; i++) {
             if (i != self_id && cpus[i].is_online &&
                 !__atomic_load_n(&s_tlb_req.ack_flags[i], __ATOMIC_ACQUIRE)) {
@@ -1289,13 +1625,16 @@ static void smp_tlb_shootdown_impl(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr,
         timeout--;
     }
 
-    __atomic_store_n(&s_tlb_req.active, false, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&s_tlb_req.in_flight, __ATOMIC_ACQUIRE) > 0u) {
+    __atomic_store_n(&s_tlb_req.active, false, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&s_tlb_req.in_flight, __ATOMIC_SEQ_CST) > 0u) {
         __builtin_ia32_pause();
     }
     if (out_matches) {
-        *out_matches = __atomic_load_n(&s_tlb_req.cr3_in_use_matches, __ATOMIC_ACQUIRE);
+        uint32_t m = __atomic_load_n(&s_tlb_req.cr3_in_use_matches, __ATOMIC_ACQUIRE);
+        /* Safe conservative result: if any online AP timed out, report in-use so CR3 is not freed */
+        *out_matches = (!all_done && check_in_use) ? 1u : m;
     }
+    __atomic_store_n(&s_tlb_owner, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     __atomic_store_n(&s_tlb_busy, 0u, __ATOMIC_RELEASE);
     smp_preempt_enable();
 }
@@ -1321,15 +1660,27 @@ static void ap_main(uint32_t cpu_id) {
     }
 
     smp_lapic_enable();
+    extern void address_space_pat_init_cpu(void);
+    address_space_pat_init_cpu();
 
-    /* Mask LINT0/LINT1 so PIC IRQs remain routed to the BSP */
-    volatile uint32_t *lint0 = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_LINT0_REG);
-    volatile uint32_t *lint1 = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_LINT1_REG);
-    *lint0 = 0x00010000u;
-    *lint1 = 0x00010000u;
+    uint32_t hw_lapic_id = 0u;
+    if (smp_x2apic_active) {
+        /* Mask LINT0/LINT1 via x2APIC MSRs so PIC IRQs remain routed to BSP */
+        cpu_set_msr(X2APIC_MSR_LINT0, 0x00010000u, 0u);
+        cpu_set_msr(X2APIC_MSR_LINT1, 0x00010000u, 0u);
+        uint32_t id_lo = 0u, id_hi = 0u;
+        cpu_get_msr(X2APIC_MSR_ID, &id_lo, &id_hi);
+        hw_lapic_id = id_lo;
+    } else {
+        /* Mask LINT0/LINT1 so PIC IRQs remain routed to the BSP */
+        volatile uint32_t *lint0 = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_LINT0_REG);
+        volatile uint32_t *lint1 = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_LINT1_REG);
+        *lint0 = 0x00010000u;
+        *lint1 = 0x00010000u;
 
-    volatile uint32_t *lapic_id_reg = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ID_REG);
-    uint32_t hw_lapic_id = (*lapic_id_reg >> 24) & 0xFFu;
+        volatile uint32_t *lapic_id_reg = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ID_REG);
+        hw_lapic_id = (*lapic_id_reg >> 24) & 0xFFu;
+    }
     if (cpus[cpu_id].lapic_id != hw_lapic_id) {
         while (1) { __asm__ volatile("cli; hlt"); }
     }
@@ -1341,18 +1692,19 @@ static void ap_main(uint32_t cpu_id) {
     *(volatile uint32_t *)(ipo_vaddr_t)SMP_BOOT_DONE_ADDR = 1;
     __atomic_store_n(&smp_ap_boot_done, 1, __ATOMIC_SEQ_CST);
 
-    serial_printf("[smp] AP core %u online (LAPIC ID=%u, stack=0x%llx)\n",
-                  cpu_id, hw_lapic_id, (unsigned long long)cpus[cpu_id].stack_top);
+    if (cpu_count <= 8u) {
+        serial_printf("[smp] AP core %u online (LAPIC ID=%u, stack=0x%llx)\n",
+                      cpu_id, hw_lapic_id, (unsigned long long)cpus[cpu_id].stack_top);
+    }
 
     __asm__ volatile("sti");
 
     while (smp_running) {
         __atomic_fetch_add(&cpus[cpu_id].ticks, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&cpus[cpu_id].is_idle, 0u, __ATOMIC_RELEASE);
 
         smp_check_and_execute_task(cpu_id);
-        if (process_is_batch_active()) {
-            process_ap_schedule_loop(cpu_id);
-        }
+        process_ap_schedule_loop(cpu_id);
         if (wm_session_active()) {
             wm_independent_service_tick_from_ap();
         }
@@ -1366,10 +1718,13 @@ static void ap_main(uint32_t cpu_id) {
                          !s_tlb_req.ack_flags[cpu_id]) ||
                         (__atomic_load_n(&s_broadcast_task.active, __ATOMIC_ACQUIRE) &&
                          s_broadcast_task.done_flags &&
+                         cpu_id < s_broadcast_task.flags_cap &&
                          !s_broadcast_task.done_flags[cpu_id]) ||
+                        __atomic_load_n(&s_par_job.active, __ATOMIC_ACQUIRE) ||
                         (__atomic_load_n(&cpus[cpu_id].tasks_queued, __ATOMIC_ACQUIRE) > 0u) ||
                         process_ap_has_pending_work();
         if (!has_work) {
+            __atomic_store_n(&cpus[cpu_id].is_idle, 1u, __ATOMIC_RELEASE);
             __asm__ volatile("sti; hlt");
         } else {
             __asm__ volatile("sti");
@@ -1398,44 +1753,64 @@ static bool smp_boot_ap(uint32_t cpu_id) {
     serial_printf("[smp] Booting AP core %u (LAPIC ID=%u, stack=0x%llx)...\n",
                   cpu_id, target_lapic, (unsigned long long)cpus[cpu_id].stack_top);
 
-    volatile uint32_t *icr_high = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_HIGH);
-    volatile uint32_t *icr_low  = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_LOW);
+    if (smp_x2apic_active) {
+        /* x2APIC ICR MSR 0x830: assert INIT (no de-assert in x2APIC) then SIPI */
+        cpu_set_msr(X2APIC_MSR_ICR, 0x00004500u, target_lapic);
+        smp_delay_ms(10);
+        cpu_set_msr(X2APIC_MSR_ICR, 0x00004608u, target_lapic);
+        smp_delay_us(500);
+        for (int t = 0; t < 100; t++) {
+            if (smp_ap_boot_done || *(volatile uint32_t *)SMP_BOOT_DONE_ADDR) break;
+            smp_delay_us(10);
+        }
+        if (!smp_ap_boot_done && !(*(volatile uint32_t *)SMP_BOOT_DONE_ADDR)) {
+            cpu_set_msr(X2APIC_MSR_ICR, 0x00004608u, target_lapic);
+            smp_delay_us(500);
+            for (int t = 0; t < 20000; t++) {
+                if (smp_ap_boot_done || *(volatile uint32_t *)SMP_BOOT_DONE_ADDR) break;
+                smp_delay_us(10);
+            }
+        }
+    } else {
+        volatile uint32_t *icr_high = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_HIGH);
+        volatile uint32_t *icr_low  = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_LOW);
 
-    /* Assert INIT IPI */
-    *icr_high = (target_lapic << 24);
-    *icr_low  = 0x00004500u;
-    smp_delay_us(200);
-    smp_lapic_wait_icr(icr_low);
+        /* Assert INIT IPI */
+        *icr_high = (target_lapic << 24);
+        *icr_low  = 0x00004500u;
+        smp_delay_us(200);
+        smp_lapic_wait_icr(icr_low);
 
-    smp_delay_ms(10);
+        smp_delay_ms(10);
 
-    /* De-assert INIT IPI */
-    *icr_high = (target_lapic << 24);
-    *icr_low  = 0x00008500u;
-    smp_delay_us(200);
-    smp_lapic_wait_icr(icr_low);
+        /* De-assert INIT IPI */
+        *icr_high = (target_lapic << 24);
+        *icr_low  = 0x00008500u;
+        smp_delay_us(200);
+        smp_lapic_wait_icr(icr_low);
 
-    /* First Startup IPI (vector 0x08 -> 0x8000) */
-    *icr_high = (target_lapic << 24);
-    *icr_low  = 0x00004608u;
-    smp_delay_us(500);
-    smp_lapic_wait_icr(icr_low);
-
-    for (int t = 0; t < 100; t++) {
-        if (smp_ap_boot_done || *(volatile uint32_t *)SMP_BOOT_DONE_ADDR) break;
-        smp_delay_us(10);
-    }
-
-    /* Second Startup IPI if AP has not checked in yet */
-    if (!smp_ap_boot_done && !(*(volatile uint32_t *)SMP_BOOT_DONE_ADDR)) {
+        /* First Startup IPI (vector 0x08 -> 0x8000) */
         *icr_high = (target_lapic << 24);
         *icr_low  = 0x00004608u;
         smp_delay_us(500);
         smp_lapic_wait_icr(icr_low);
 
-        for (int t = 0; t < 20000; t++) {
+        for (int t = 0; t < 100; t++) {
             if (smp_ap_boot_done || *(volatile uint32_t *)SMP_BOOT_DONE_ADDR) break;
             smp_delay_us(10);
+        }
+
+        /* Second Startup IPI if AP has not checked in yet */
+        if (!smp_ap_boot_done && !(*(volatile uint32_t *)SMP_BOOT_DONE_ADDR)) {
+            *icr_high = (target_lapic << 24);
+            *icr_low  = 0x00004608u;
+            smp_delay_us(500);
+            smp_lapic_wait_icr(icr_low);
+
+            for (int t = 0; t < 20000; t++) {
+                if (smp_ap_boot_done || *(volatile uint32_t *)SMP_BOOT_DONE_ADDR) break;
+                smp_delay_us(10);
+            }
         }
     }
 
@@ -1473,6 +1848,22 @@ void smp_init(void) {
     }
 
     smp_init_preempt_depth(cpu_count);
+    if (cpu_count > s_ap_preempt_cap) {
+        uint8_t *pf = (uint8_t *)kmalloc(cpu_count);
+        if (pf) {
+            memset(pf, 0, cpu_count);
+            s_ap_preempt_flags = pf;
+            s_ap_preempt_cap = cpu_count;
+        }
+    }
+    if (cpu_count > s_work_active_cpus_cap) {
+        uint8_t *wf = (uint8_t *)kmalloc(cpu_count);
+        if (wf) {
+            memset(wf, 0, cpu_count);
+            s_cpu_in_work_item = wf;
+            s_work_active_cpus_cap = cpu_count;
+        }
+    }
     address_space_kmap_ensure_cpus(cpu_count);
     init_per_cpu_stacks();
     verify_per_cpu_stacks();
@@ -1482,12 +1873,158 @@ void smp_init(void) {
         return;
     }
 
-    smp_lapic_enable();
+    if (s_has_cpuid && s_has_apic && smp_lapic_base) {
+        if (cpu_count > s_broadcast_task.flags_cap || !s_broadcast_task.done_flags) {
+            volatile uint8_t *bf = (volatile uint8_t *)krealloc((void *)s_broadcast_task.done_flags, cpu_count);
+            if (bf) {
+                memset((void *)bf, 0, cpu_count);
+                s_broadcast_task.done_flags = bf;
+                s_broadcast_task.flags_cap = cpu_count;
+            }
+        }
+        if (cpu_count > s_tlb_req.ack_cap || !s_tlb_req.ack_flags) {
+            volatile uint8_t *af = (volatile uint8_t *)krealloc((void *)s_tlb_req.ack_flags, cpu_count);
+            if (af) {
+                memset((void *)af, 0, cpu_count);
+                s_tlb_req.ack_flags = af;
+                s_tlb_req.ack_cap = cpu_count;
+            }
+        }
+        smp_lapic_enable();
+        /* In Virtual Wire Mode (PIC active, IOAPIC masked), route 8259 INTR through BSP LVT0 (ExtINT) */
+        if (smp_x2apic_active) {
+            cpu_set_msr(X2APIC_MSR_LINT0, 0x00000700u, 0u);
+        } else {
+            volatile uint32_t *bsp_lint0 = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_LINT0_REG);
+            *bsp_lint0 = 0x00000700u;
+        }
+    }
     smp_prepare_trampoline();
 
-    for (uint32_t i = 0; i < cpu_count; i++) {
-        if (!cpus[i].is_bsp) {
-            smp_boot_ap(i);
+    if (cpu_count > 1u) {
+        typedef struct {
+            uint32_t lapic_id;
+            uint32_t cpu_id;
+            uint64_t stack_top;
+        } smp_ap_boot_slot_t;
+
+        uint32_t ap_total = 0u;
+        for (uint32_t i = 0; i < cpu_count; i++) {
+            if (!cpus[i].is_bsp) ap_total++;
+        }
+
+        smp_ap_boot_slot_t *ap_table = (smp_ap_boot_slot_t *)kmalloc((size_t)cpu_count * sizeof(smp_ap_boot_slot_t));
+        if (ap_table && ap_total > 0u) {
+            for (uint32_t i = 0; i < cpu_count; i++) {
+                ap_table[i].lapic_id  = cpus[i].lapic_id;
+                ap_table[i].cpu_id    = i;
+                ap_table[i].stack_top = (uint64_t)cpus[i].stack_top;
+            }
+            *(volatile uint64_t *)(ipo_vaddr_t)SMP_BOOT_FN_ADDR   = (uint64_t)(uintptr_t)ap_main;
+            *(volatile uint64_t *)(ipo_vaddr_t)SMP_BOOT_CR3_ADDR  = (uint64_t)x86_read_cr3();
+            *(volatile uint32_t *)(ipo_vaddr_t)SMP_BOOT_BITS_ADDR = (arch_mmu_get_paging_levels() >= 4u) ? 64u : 32u;
+            *(volatile uint32_t *)(ipo_vaddr_t)SMP_BOOT_LA57_ADDR = ((x86_read_cr4() & (ipo_reg_t)(1ULL << 12)) != 0u) ? 1u : 0u;
+            *(volatile uint32_t *)(ipo_vaddr_t)0x000081A8u        = (uint32_t)(uintptr_t)ap_table;
+            *(volatile uint32_t *)(ipo_vaddr_t)0x000081ACu        = cpu_count;
+            __asm__ volatile("mfence" ::: "memory");
+
+            volatile uint32_t *icr_high = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_HIGH);
+            volatile uint32_t *icr_low  = (volatile uint32_t *)(ipo_vaddr_t)(smp_lapic_base + LAPIC_ICR_LOW);
+
+            /* Phase 1: directed INIT to every enabled AP simultaneously */
+            for (uint32_t i = 0; i < cpu_count; i++) {
+                if (cpus[i].is_bsp) continue;
+                uint32_t tid = cpus[i].lapic_id;
+                if (smp_x2apic_active) {
+                    cpu_set_msr(X2APIC_MSR_ICR, 0x00004500u, tid);
+                } else {
+                    smp_lapic_wait_icr(icr_low);
+                    *icr_high = (tid << 24);
+                    *icr_low  = 0x0000C500u; /* INIT level assert */
+                }
+            }
+            if (!smp_x2apic_active) smp_lapic_wait_icr(icr_low);
+
+            /* One shared 10 ms INIT wait for all cores instead of N x 10 ms */
+            smp_delay_ms(10);
+
+            if (!smp_x2apic_active) {
+                for (uint32_t i = 0; i < cpu_count; i++) {
+                    if (cpus[i].is_bsp) continue;
+                    smp_lapic_wait_icr(icr_low);
+                    *icr_high = (cpus[i].lapic_id << 24);
+                    *icr_low  = 0x00008500u; /* INIT level de-assert */
+                }
+                smp_lapic_wait_icr(icr_low);
+            }
+
+            /* Phase 2: first SIPI (vector 0x08 -> 0x8000) to all APs */
+            for (uint32_t i = 0; i < cpu_count; i++) {
+                if (cpus[i].is_bsp) continue;
+                uint32_t tid = cpus[i].lapic_id;
+                if (smp_x2apic_active) {
+                    __asm__ volatile("mfence" ::: "memory");
+                    cpu_set_msr(X2APIC_MSR_ICR, 0x00004608u, tid);
+                } else {
+                    smp_lapic_wait_icr(icr_low);
+                    *icr_high = (tid << 24);
+                    *icr_low  = 0x00004608u;
+                }
+            }
+            if (!smp_x2apic_active) smp_lapic_wait_icr(icr_low);
+            smp_delay_us(200);
+
+            /* Phase 3: second SIPI only for stragglers not yet online */
+            uint32_t online_aps = 0u;
+            for (uint32_t i = 0; i < cpu_count; i++) {
+                if (cpus[i].is_bsp) continue;
+                if (__atomic_load_n(&cpus[i].is_online, __ATOMIC_ACQUIRE)) {
+                    online_aps++;
+                    continue;
+                }
+                uint32_t tid = cpus[i].lapic_id;
+                if (smp_x2apic_active) {
+                    __asm__ volatile("mfence" ::: "memory");
+                    cpu_set_msr(X2APIC_MSR_ICR, 0x00004608u, tid);
+                } else {
+                    smp_lapic_wait_icr(icr_low);
+                    *icr_high = (tid << 24);
+                    *icr_low  = 0x00004608u;
+                }
+            }
+            if (!smp_x2apic_active) smp_lapic_wait_icr(icr_low);
+
+            uint32_t wait_start_ms = timer_millis();
+            while (online_aps < ap_total) {
+                online_aps = 0u;
+                for (uint32_t i = 0; i < cpu_count; i++) {
+                    if (!cpus[i].is_bsp && __atomic_load_n(&cpus[i].is_online, __ATOMIC_ACQUIRE)) {
+                        online_aps++;
+                    }
+                }
+                if (online_aps >= ap_total) break;
+                if ((uint32_t)(timer_millis() - wait_start_ms) >= 1500u) break;
+                __builtin_ia32_pause();
+            }
+
+            if (online_aps >= ap_total) {
+                kfree(ap_table);
+                *(volatile uint32_t *)(ipo_vaddr_t)0x000081A8u = 0u;
+                *(volatile uint32_t *)(ipo_vaddr_t)0x000081ACu = 0u;
+            }
+            if (cpu_count > 8u) {
+                serial_printf("[smp] Parallel INIT-SIPI-SIPI complete: %u/%u AP(s) online in %u ms\n",
+                              online_aps, ap_total, (uint32_t)(timer_millis() - wait_start_ms));
+            }
+        } else {
+            if (ap_table) kfree(ap_table);
+            *(volatile uint32_t *)(ipo_vaddr_t)0x000081A8u = 0u;
+            *(volatile uint32_t *)(ipo_vaddr_t)0x000081ACu = 0u;
+            for (uint32_t i = 0; i < cpu_count; i++) {
+                if (!cpus[i].is_bsp) {
+                    smp_boot_ap(i);
+                }
+            }
         }
     }
 
@@ -1555,9 +2092,7 @@ uint32_t smp_get_current_cpu_id(void) {
         }
     }
     if (s_has_cpuid && cpu_count > 1u) {
-        uint32_t eax, ebx, ecx, edx;
-        cpuid(1u, &eax, &ebx, &ecx, &edx);
-        uint32_t hw_id = (ebx >> 24) & 0xFFu;
+        uint32_t hw_id = smp_x2apic_active ? smp_get_hw_lapic_id() : smp_read_bsp_apic_id_cpuid();
         for (uint32_t i = 0u; i < cpu_count; i++) {
             if (cpus[i].lapic_id == hw_id) return cpus[i].cpu_id;
         }

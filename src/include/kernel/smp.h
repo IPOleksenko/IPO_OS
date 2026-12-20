@@ -34,6 +34,10 @@ typedef struct {
     volatile uint32_t tasks_queued;
     volatile uint32_t busy;           /* 1 = executing task, 0 = idle */
     volatile uint32_t current_task_id;
+    volatile uint32_t is_idle;        /* 1 = parked in hlt / ready for directed wake */
+    volatile uint32_t idle_wake_ipis;
+    volatile uint32_t sched_threads_run;
+    volatile uint32_t parallel_strips_run;
 } cpu_info_t;
 
 typedef struct {
@@ -132,6 +136,12 @@ void smp_send_ap_preempt_ipi(void);
 uint32_t smp_get_ipi_count(uint32_t cpu_id);
 typedef void (*smp_task_fn_t)(uint32_t cpu_id, void *arg);
 void smp_broadcast_task(smp_task_fn_t fn, void *arg);
+typedef void (*smp_par_fn_t)(uint32_t job_start, uint32_t job_end, uint32_t cpu_id, void *ctx);
+void smp_parallel_for(uint32_t total_items, uint32_t min_chunk, smp_par_fn_t fn, void *ctx);
+void smp_set_cpu_idle(uint32_t cpu_id, bool idle);
+void smp_note_cpu_sched_thread(uint32_t cpu_id);
+bool smp_wake_one_idle_ap(void);
+void smp_wake_up_to_idle_aps(uint32_t max_aps);
 void smp_tlb_shootdown(ipo_paddr_t root_paddr, ipo_vaddr_t vaddr, bool flush_all);
 bool smp_is_cr3_in_use_remote(ipo_paddr_t root_paddr);
 void smp_preempt_disable(void);

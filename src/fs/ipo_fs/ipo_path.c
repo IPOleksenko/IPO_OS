@@ -20,9 +20,9 @@ char *fs_make_absolute_path(const char *path, const char *base) {
 
     size_t path_len = strlen(path);
     size_t cwd_len = (path[0] == '/') ? 0u : strlen(cwd);
-    if (path_len > (size_t)-1 - cwd_len - 2u) return NULL;
+    if (cwd_len > SIZE_MAX - 2u || path_len > SIZE_MAX - cwd_len - 2u) return NULL;
     size_t combined_size = cwd_len + path_len + 2u;
-    size_t result_size = combined_size < 512u ? 512u : combined_size;
+    size_t result_size = combined_size;
 
     char *combined = (char *)kmalloc(combined_size);
     char *result = (char *)kmalloc(result_size);
@@ -115,9 +115,12 @@ int path_resolve(const char *path, uint64_t *out_inode) {
         const char *slash = find_next_sep(p);
         size_t len = slash ? (size_t)(slash - p) : strlen(p);
 
-        if (len + 1 > token_cap) {
+        if (len + 1u > token_cap) {
             size_t new_cap = token_cap ? token_cap : 128u;
-            while (new_cap < len + 1) new_cap *= 2u;
+            while (new_cap < len + 1u) {
+                if (new_cap > SIZE_MAX / 2u) { new_cap = len + 1u; break; }
+                new_cap *= 2u;
+            }
             char *nb = (char *)krealloc(token, new_cap);
             if (!nb) {
                 kfree(token);
@@ -195,7 +198,12 @@ bool fs_canonicalize(const char *in, char *out, size_t out_size) {
         }
 
         if (tcount >= token_cap) {
-            size_t new_cap = token_cap * 2;
+            if (token_cap > SIZE_MAX / 2u || token_cap > (SIZE_MAX / sizeof(const char *)) / 2u) {
+                kfree((void *)token_ptrs);
+                kfree(token_lens);
+                return false;
+            }
+            size_t new_cap = token_cap * 2u;
             const char **new_ptrs = (const char **)krealloc((void *)token_ptrs, new_cap * sizeof(const char *));
             if (!new_ptrs) {
                 kfree((void *)token_ptrs);
@@ -232,7 +240,7 @@ bool fs_canonicalize(const char *in, char *out, size_t out_size) {
 
     size_t pos = 0;
     for (size_t i = 0; i < tcount; i++) {
-        if (pos + 1 + token_lens[i] >= out_size) {
+        if (pos >= out_size - 1u || token_lens[i] >= out_size - pos - 1u) {
             kfree((void *)token_ptrs);
             kfree(token_lens);
             if (out_size > 0) out[0] = '\0';
@@ -329,7 +337,13 @@ int path_resolve_parent(const char *path, uint64_t *out_parent_inode, char *out_
     if (path_resolve_parent_alloc(path, out_parent_inode, &alloc_name) < 0 || !alloc_name) {
         return -1;
     }
-    strcpy(out_name, alloc_name);
+    /* Bounded fallback copy for legacy callers lacking out_size (all in-tree callers use _alloc) */
+    size_t len = strlen(alloc_name);
+    if (len >= 256u) {
+        kfree(alloc_name);
+        return -1;
+    }
+    memcpy(out_name, alloc_name, len + 1u);
     kfree(alloc_name);
     return 0;
 }

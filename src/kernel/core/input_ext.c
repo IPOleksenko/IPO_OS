@@ -148,6 +148,8 @@ typedef struct {
     uint32_t owner_pid;
 } user_dev_entry_t;
 
+static spinlock_t s_hw_map_lock = {0};
+static spinlock_t s_ps2_tx_lock = {0};
 static hw_map_entry_t *s_hw_maps = NULL;
 static uint32_t s_hw_map_cap = 0u;
 
@@ -1326,9 +1328,10 @@ static bool ps2_send_port_byte(uint8_t port_id, uint8_t byte) {
 
 int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
     if (!req) return -1;
+    if (req->param_len > 0u && !req->params) return -1;
 
     if (req->port_id == IPO_PS2_PORT_CTRL) {
-        ipo_reg_t flags = irq_save();
+        ipo_reg_t flags = spin_lock_irqsave(&s_ps2_tx_lock);
         int rc = 0;
         if (!ps2_wait_ibf_clear()) { rc = -2; goto out_ctrl; }
         outb(KBD_CMD_PORT, req->cmd);
@@ -1342,7 +1345,7 @@ int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
             if (req->reply) req->reply[i] = b;
         }
     out_ctrl:
-        irq_restore(flags);
+        spin_unlock_irqrestore(&s_ps2_tx_lock, flags);
         return rc;
     }
 
@@ -1350,7 +1353,7 @@ int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
         return -1;
     }
 
-    ipo_reg_t flags = irq_save();
+    ipo_reg_t flags = spin_lock_irqsave(&s_ps2_tx_lock);
     int rc = 0;
 
     /* Drain stale bytes first */
@@ -1380,7 +1383,7 @@ int ipo_ps2_transact(const ipo_ps2_transact_req_t *req) {
         if (req->reply) req->reply[i] = b;
     }
 out_dev:
-    irq_restore(flags);
+    spin_unlock_irqrestore(&s_ps2_tx_lock, flags);
     return rc;
 }
 
@@ -1447,35 +1450,50 @@ void *ipo_hw_map_mmio(ipo_paddr_t phys_addr, ipo_size_t size, uint32_t flags, ip
     if (size == 0u) return NULL;
     ipo_paddr_t page_off = phys_addr & (HW_PAGE_SIZE - 1u);
     ipo_paddr_t phys_base = phys_addr & ~(ipo_paddr_t)(HW_PAGE_SIZE - 1u);
+    if ((ipo_size_t)page_off > SIZE_MAX - size || (ipo_size_t)page_off + size > SIZE_MAX - (HW_PAGE_SIZE - 1u)) {
+        return NULL;
+    }
     ipo_size_t aligned_size = ((ipo_size_t)page_off + size + HW_PAGE_SIZE - 1u) & ~(ipo_size_t)(HW_PAGE_SIZE - 1u);
     if (aligned_size == 0u || aligned_size > (HW_MMIO_VBASE_END - HW_MMIO_VBASE_START)) {
         return NULL;
     }
 
+    ipo_reg_t mflags = spin_lock_irqsave(&s_hw_map_lock);
     process_t *proc = owner_pid ? process_find_by_pid(owner_pid) : NULL;
     if (!proc || !proc->address_space) {
         if (phys_addr >= 0x100000000ULL) {
             void *kmap = pci_map_bar(phys_addr, size);
-            if (!kmap) return NULL;
+            if (!kmap) {
+                spin_unlock_irqrestore(&s_hw_map_lock, mflags);
+                return NULL;
+            }
             hw_map_entry_t *kslot = alloc_hw_map_slot();
             if (kslot) {
                 kslot->active = true;
                 kslot->is_dma = false;
-                kslot->owner_pid = 0u;
+                kslot->owner_pid = owner_pid;
                 kslot->virt_base = (ipo_vaddr_t)(uintptr_t)kmap & ~(ipo_vaddr_t)(HW_PAGE_SIZE - 1u);
                 kslot->phys_base = phys_base;
                 kslot->aligned_size = aligned_size;
             }
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
             return kmap;
         }
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
         return (void *)(ipo_vaddr_t)phys_addr;
     }
 
     ipo_vaddr_t virt_base = hw_find_free_va(owner_pid, aligned_size);
-    if (virt_base == 0u) return NULL;
+    if (virt_base == 0u) {
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
+        return NULL;
+    }
 
     hw_map_entry_t *slot = alloc_hw_map_slot();
-    if (!slot) return NULL;
+    if (!slot) {
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
+        return NULL;
+    }
 
     ipo_reg_t pte_flags = ADDRESS_SPACE_PAGE_PRESENT | ADDRESS_SPACE_PAGE_WRITABLE | ADDRESS_SPACE_PAGE_USER;
     if (flags == 0u || (flags & IPO_MMIO_CACHE_DISABLE)) {
@@ -1495,6 +1513,7 @@ void *ipo_hw_map_mmio(ipo_paddr_t phys_addr, ipo_size_t size, uint32_t flags, ip
                 p--;
                 address_space_unmap(proc->address_space, virt_base + p * HW_PAGE_SIZE);
             }
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
             return NULL;
         }
     }
@@ -1506,6 +1525,7 @@ void *ipo_hw_map_mmio(ipo_paddr_t phys_addr, ipo_size_t size, uint32_t flags, ip
     slot->phys_base = phys_base;
     slot->aligned_size = aligned_size;
 
+    spin_unlock_irqrestore(&s_hw_map_lock, mflags);
     return (void *)(ipo_vaddr_t)(virt_base + page_off);
 }
 
@@ -1514,6 +1534,7 @@ int ipo_hw_unmap_mmio(void *virt_addr, ipo_size_t size, ipo_id_t caller_pid) {
     if (!virt_addr) return -1;
     ipo_vaddr_t va_base = (ipo_vaddr_t)virt_addr & ~(ipo_vaddr_t)(HW_PAGE_SIZE - 1u);
 
+    ipo_reg_t mflags = spin_lock_irqsave(&s_hw_map_lock);
     for (uint32_t i = 0; i < s_hw_map_cap; i++) {
         hw_map_entry_t *m = &s_hw_maps[i];
         if (m->active && !m->is_dma && m->virt_base == va_base &&
@@ -1526,19 +1547,25 @@ int ipo_hw_unmap_mmio(void *virt_addr, ipo_size_t size, ipo_id_t caller_pid) {
                 }
             }
             m->active = false;
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
             return 0;
         }
     }
+    spin_unlock_irqrestore(&s_hw_map_lock, mflags);
     return -1;
 }
 
 void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_phys, ipo_id_t owner_pid) {
-    if (size == 0u) return NULL;
+    if (size == 0u || size > SIZE_MAX - (HW_PAGE_SIZE - 1u)) return NULL;
     if (alignment < HW_PAGE_SIZE) alignment = HW_PAGE_SIZE;
     ipo_size_t aligned_size = (size + HW_PAGE_SIZE - 1u) & ~(ipo_size_t)(HW_PAGE_SIZE - 1u);
 
     bool single_page = (aligned_size == HW_PAGE_SIZE && alignment == HW_PAGE_SIZE);
-    void *phys_ptr = single_page ? memory_page_alloc() : memory_map_alloc(aligned_size, alignment);
+    /* Use bitmap-tracked contiguous allocator for multi-page / >4 KiB aligned DMA so
+     * hw_free_phys_pages() -> memory_page_free() reclaims 100% of allocated frames. */
+    void *phys_ptr = single_page
+        ? memory_page_alloc()
+        : memory_pages_alloc_contiguous(aligned_size, alignment);
     if (!phys_ptr) return NULL;
     if (!single_page) {
         ipo_paddr_t base_pa = (ipo_paddr_t)(uintptr_t)phys_ptr;
@@ -1553,31 +1580,36 @@ void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_p
     }
 
     ipo_paddr_t phys_base = (ipo_paddr_t)(ipo_vaddr_t)phys_ptr;
+    ipo_reg_t mflags = spin_lock_irqsave(&s_hw_map_lock);
     process_t *proc = owner_pid ? process_find_by_pid(owner_pid) : NULL;
     if (!proc || !proc->address_space) {
         hw_map_entry_t *kslot = alloc_hw_map_slot();
         if (!kslot) {
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
             hw_free_phys_pages(phys_base, aligned_size);
             return NULL;
         }
         kslot->active = true;
         kslot->is_dma = true;
-        kslot->owner_pid = 0u;
+        kslot->owner_pid = owner_pid;
         kslot->virt_base = (ipo_vaddr_t)(uintptr_t)phys_ptr;
         kslot->phys_base = phys_base;
         kslot->aligned_size = aligned_size;
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
         if (out_phys) *out_phys = phys_base;
         return phys_ptr;
     }
 
     ipo_vaddr_t virt_base = hw_find_free_va(owner_pid, aligned_size);
     if (virt_base == 0u) {
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
         hw_free_phys_pages(phys_base, aligned_size);
         return NULL;
     }
 
     hw_map_entry_t *slot = alloc_hw_map_slot();
     if (!slot) {
+        spin_unlock_irqrestore(&s_hw_map_lock, mflags);
         hw_free_phys_pages(phys_base, aligned_size);
         return NULL;
     }
@@ -1594,6 +1626,7 @@ void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_p
                 p--;
                 address_space_unmap(proc->address_space, virt_base + p * HW_PAGE_SIZE);
             }
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
             hw_free_phys_pages(phys_base, aligned_size);
             return NULL;
         }
@@ -1606,6 +1639,7 @@ void *ipo_hw_alloc_dma(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t *out_p
     slot->phys_base = phys_base;
     slot->aligned_size = aligned_size;
 
+    spin_unlock_irqrestore(&s_hw_map_lock, mflags);
     if (out_phys) *out_phys = phys_base;
     return (void *)virt_base;
 }
@@ -1614,22 +1648,27 @@ int ipo_hw_free_dma(void *virt_addr, ipo_id_t caller_pid) {
     if (!virt_addr) return -1;
     ipo_vaddr_t va_base = (ipo_vaddr_t)virt_addr & ~(ipo_vaddr_t)(HW_PAGE_SIZE - 1u);
 
+    ipo_reg_t mflags = spin_lock_irqsave(&s_hw_map_lock);
     for (uint32_t i = 0; i < s_hw_map_cap; i++) {
         hw_map_entry_t *m = &s_hw_maps[i];
         if (m->active && m->is_dma && m->virt_base == va_base &&
             (caller_pid == 0u || m->owner_pid == caller_pid)) {
+            ipo_paddr_t phys_base = m->phys_base;
+            ipo_size_t aligned_size = m->aligned_size;
             process_t *proc = m->owner_pid ? process_find_by_pid(m->owner_pid) : NULL;
             if (proc && proc->address_space) {
-                ipo_size_t pages = m->aligned_size / HW_PAGE_SIZE;
+                ipo_size_t pages = aligned_size / HW_PAGE_SIZE;
                 for (ipo_size_t p = 0u; p < pages; p++) {
                     address_space_unmap(proc->address_space, m->virt_base + p * HW_PAGE_SIZE);
                 }
             }
-            hw_free_phys_pages(m->phys_base, m->aligned_size);
             m->active = false;
+            spin_unlock_irqrestore(&s_hw_map_lock, mflags);
+            hw_free_phys_pages(phys_base, aligned_size);
             return 0;
         }
     }
+    spin_unlock_irqrestore(&s_hw_map_lock, mflags);
     return -1;
 }
 
@@ -1869,21 +1908,28 @@ void input_ext_cleanup_pid(uint32_t pid) {
     }
 
     process_t *proc = process_find_by_pid(pid);
+    ipo_reg_t mflags = spin_lock_irqsave(&s_hw_map_lock);
     for (uint32_t i = 0; i < s_hw_map_cap; i++) {
         hw_map_entry_t *m = &s_hw_maps[i];
         if (m->active && m->owner_pid == pid) {
+            ipo_paddr_t phys_base = m->phys_base;
+            ipo_size_t aligned_size = m->aligned_size;
+            bool is_dma = m->is_dma;
             if (proc && proc->address_space) {
-                uint32_t pages = m->aligned_size / HW_PAGE_SIZE;
-                for (uint32_t p = 0u; p < pages; p++) {
+                ipo_size_t pages = aligned_size / HW_PAGE_SIZE;
+                for (ipo_size_t p = 0u; p < pages; p++) {
                     address_space_unmap(proc->address_space, m->virt_base + p * HW_PAGE_SIZE);
                 }
             }
-            if (m->is_dma) {
-                hw_free_phys_pages(m->phys_base, m->aligned_size);
-            }
             m->active = false;
+            if (is_dma) {
+                spin_unlock_irqrestore(&s_hw_map_lock, mflags);
+                hw_free_phys_pages(phys_base, aligned_size);
+                mflags = spin_lock_irqsave(&s_hw_map_lock);
+            }
         }
     }
+    spin_unlock_irqrestore(&s_hw_map_lock, mflags);
 
     for (uint32_t i = 0; i < s_user_dev_cap; i++) {
         if (s_user_devs[i].active && s_user_devs[i].owner_pid == pid) {

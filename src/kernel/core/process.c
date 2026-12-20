@@ -58,8 +58,20 @@ static spinlock_t s_proc_lock = {0};
 static spinlock_t s_demand_lock = {0};
 static spinlock_t s_binfmt_lock = {0};
 static spinlock_t s_mmap_lock = {0};
+static spinlock_t s_heap_layout_lock = {0};
+
+void process_heap_lock(void) {
+    spin_lock_nopreempt(&s_heap_layout_lock);
+}
+
+void process_heap_unlock(void) {
+    spin_unlock_nopreempt(&s_heap_layout_lock);
+}
 static volatile uint32_t s_ap_active_workers = 0u;
+static volatile uint32_t s_ap_batch_workers = 0u;
+static volatile uint32_t s_batch_generation = 0u;
 static int s_global_rr_cursor = 0;
+static uint32_t s_global_proc_rr_cursor = 0u;
 
 static inline cpu_sched_t *get_cpu_sched_for(uint32_t cpu_id) {
     cpu_sched_t *arr = __atomic_load_n(&s_cpu_sched, __ATOMIC_ACQUIRE);
@@ -160,7 +172,8 @@ static bool process_address_space_initialize(process_t *proc) {
     uint64_t total_ram = get_process_heap_capacity();
     ipo_vaddr_t unalloc_start = get_user_heap_start(total_ram);
     unalloc_start = (unalloc_start + 0x1FFFFFu) & ~(ipo_vaddr_t)0x1FFFFFu;
-    if (unalloc_start >= 0x09000000u && unalloc_start < (ipo_vaddr_t)0xC0000000u) {
+    ipo_vaddr_t pool_base = (ipo_vaddr_t)memory_map_get_pool_base();
+    if (unalloc_start >= pool_base && unalloc_start < (ipo_vaddr_t)0xC0000000u) {
         if (!address_space_set_identity_range(
                 proc->address_space,
                 unalloc_start,
@@ -525,7 +538,12 @@ void process_yield_kernel(void) {
 }
 
 void process_ipc_set_waiting(process_t *proc, uint32_t endpoint_id, uint8_t wait_kind) {
-    if (!proc || !batch_active || !proc->is_running) return;
+    if (!proc) return;
+    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+    if (!batch_active || !proc->is_running) {
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+        return;
+    }
     process_thread_t *thread = process_get_current_thread();
     if (thread && process_in_process_context()) {
         thread->ipc_wait_endpoint = endpoint_id;
@@ -533,16 +551,22 @@ void process_ipc_set_waiting(process_t *proc, uint32_t endpoint_id, uint8_t wait
         thread->ipc_wait_cancelled = false;
         thread->ipc_waiting = true;
         thread->state = PROCESS_THREAD_BLOCKED;
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
         return;
     }
     proc->ipc_wait_endpoint = endpoint_id;
     proc->ipc_wait_kind = wait_kind;
     proc->ipc_wait_cancelled = false;
     proc->ipc_waiting = true;
+    spin_unlock_irqrestore(&s_sched_lock, sflags);
 }
 
 void process_ipc_wake_waiters(uint32_t endpoint_id, uint8_t wait_kind) {
-    if (!batch_active || !batch_procs) return;
+    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
+    if (!batch_active || !batch_procs) {
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
+        return;
+    }
     for (int i = 0; i < batch_proc_count; i++) {
         process_t *proc = batch_procs[i];
         if (!proc) continue;
@@ -567,6 +591,7 @@ void process_ipc_wake_waiters(uint32_t endpoint_id, uint8_t wait_kind) {
                 thread->state = PROCESS_THREAD_RUNNABLE;
         }
     }
+    spin_unlock_irqrestore(&s_sched_lock, sflags);
 }
 
 void process_ipc_cancel_batch_waiters(void) {
@@ -1116,19 +1141,40 @@ void process_workspace_auto_scroll(process_t *proc) {
     uint16_t terminal_rows = VGA_HEIGHT - top_row;
     uint16_t last_line_start = (top_row + terminal_rows - 1) * vga_w;
 
-    if (proc->scroll_top_count >= proc->scroll_top_capacity) {
+    if (proc->scroll_top_count >= proc->scroll_top_capacity &&
+        proc->scroll_top_capacity < 2048 &&
+        !proc->text_screen_shared &&
+        (proc->window_id <= 0 || process_workspace_get_proc_count(proc->window_id) <= 1)) {
         int new_cap = (proc->scroll_top_capacity == 0) ? 128 : (proc->scroll_top_capacity * 2);
+        if (new_cap > 2048) new_cap = 2048;
         uint16_t *new_buf = (uint16_t *)krealloc(proc->scroll_top_buffer, (size_t)new_cap * (size_t)vga_w * sizeof(uint16_t));
         if (new_buf) {
+            uint16_t blank = (uint16_t)(((uint16_t)0x07u << 8) | ' ');
+            for (size_t i = (size_t)proc->scroll_top_capacity * (size_t)vga_w;
+                 i < (size_t)new_cap * (size_t)vga_w; i++) {
+                new_buf[i] = blank;
+            }
             proc->scroll_top_buffer = new_buf;
             proc->scroll_top_capacity = new_cap;
         }
     }
-    if (proc->scroll_top_buffer && proc->scroll_top_count < proc->scroll_top_capacity) {
-        memcpy(&proc->scroll_top_buffer[(size_t)proc->scroll_top_count * (size_t)vga_w],
-               &proc->text_vram_backup[(size_t)top_row * (size_t)vga_w],
-               (size_t)vga_w * sizeof(uint16_t));
-        proc->scroll_top_count++;
+    if (proc->scroll_top_buffer && proc->scroll_top_capacity > 0) {
+        if (proc->scroll_top_count < proc->scroll_top_capacity) {
+            memcpy(&proc->scroll_top_buffer[(size_t)proc->scroll_top_count * (size_t)vga_w],
+                   &proc->text_vram_backup[(size_t)top_row * (size_t)vga_w],
+                   (size_t)vga_w * sizeof(uint16_t));
+            proc->scroll_top_count++;
+        } else {
+            /* Buffer full: evict oldest row and store newest row at tail */
+            if (proc->scroll_top_capacity > 1) {
+                memmove(proc->scroll_top_buffer,
+                        proc->scroll_top_buffer + (size_t)vga_w,
+                        (size_t)(proc->scroll_top_capacity - 1) * (size_t)vga_w * sizeof(uint16_t));
+            }
+            memcpy(&proc->scroll_top_buffer[(size_t)(proc->scroll_top_capacity - 1) * (size_t)vga_w],
+                   &proc->text_vram_backup[(size_t)top_row * (size_t)vga_w],
+                   (size_t)vga_w * sizeof(uint16_t));
+        }
     }
     proc->scroll_bottom_count = 0;
 
@@ -3299,16 +3345,19 @@ bool process_heap_ensure_capacity(process_t *proc, uint32_t min_chunks) {
 static ipo_vaddr_t get_user_heap_start(uint64_t total_ram) {
     ipo_vaddr_t heap_start = (ipo_vaddr_t)USER_HEAP_START;
     if (total_ram > 0 && total_ram <= heap_start) {
-        /* On low-RAM systems (<= 256 MiB), reserve 128..144 MiB for kernel
-         * page tables / frame pool before user identity heaps begin. */
-        heap_start = (ipo_vaddr_t)0x09000000u;
+        /* On low-RAM systems (<= 256 MiB), start user identity heaps dynamically
+         * right above the kernel page-pool base and active kernel allocations. */
+        ipo_vaddr_t pool_base = (ipo_vaddr_t)memory_map_get_pool_base();
+        heap_start = (pool_base + 0x003FFFFFu) & ~(ipo_vaddr_t)0x003FFFFFu;
     }
     uint32_t rc = memory_map_get_region_count();
     for (uint32_t i = 0u; i < rc; i++) {
         const memory_region_t *reg = memory_map_get_region(i);
         if (reg && reg->is_usable && reg->used > 0u && reg->base < (ipo_paddr_t)0x40000000ULL) {
             ipo_vaddr_t reg_used_end = (ipo_vaddr_t)(reg->base + reg->used);
-            ipo_vaddr_t min_start = (ipo_vaddr_t)((reg_used_end + 0x00FFFFFFu) & ~0x003FFFFFu);
+            ipo_vaddr_t margin = (total_ram > 0ULL && total_ram <= 0x08000000ULL)
+                ? 0x001FFFFFu : 0x003FFFFFu;
+            ipo_vaddr_t min_start = (ipo_vaddr_t)((reg_used_end + margin + 0x001FFFFFu) & ~0x001FFFFFu);
             if (min_start > heap_start && min_start < (ipo_vaddr_t)0x70000000u) {
                 heap_start = min_start;
             }
@@ -3362,45 +3411,102 @@ static void process_collect_occupied_intervals(process_t *skip_proc,
                                       win_start, win_end);
     }
 
-    ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
-    for (process_t *curr = process_list; curr; curr = curr->next) {
-        if (curr == skip_proc) continue;
-        if (curr->binary_base && curr->binary_size) {
-            ipo_vaddr_t b_start = (ipo_vaddr_t)(uintptr_t)curr->binary_base;
-            ipo_vaddr_t b_end = 0u;
-            if (ipo_vaddr_add_ok(b_start, curr->binary_size, &b_end) &&
-                ipo_vaddr_align_up_ok(b_end, 4096u, &b_end)) {
-                process_push_clamped_interval(&arr, &count, &cap, b_start, b_end, win_start, win_end);
+    /* Two-pass snapshot: count under s_proc_lock, grow outside lock (avoids lock inversion with kmalloc). */
+    int base_count = count;
+    for (;;) {
+        int proc_need = 0;
+        ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
+        for (process_t *curr = process_list; curr; curr = curr->next) {
+            if (curr == skip_proc) continue;
+            if (curr->binary_base && curr->binary_size) proc_need++;
+            if (curr->heap_chunks && curr->heap_chunk_count > 0u) {
+                proc_need += (int)curr->heap_chunk_count;
+            } else if (curr->user_heap_base > 0u && !(curr == self_proc && skip_empty_active)) {
+                proc_need++;
+            }
+            if (curr->mmap_regions && curr->mmap_count > 0u) {
+                proc_need += (int)curr->mmap_count;
+            }
+            for (process_thread_t *th = curr->threads; th; th = th->next) {
+                if (th->stack_virtual_top > th->stack_virtual_bottom) proc_need++;
             }
         }
-        if (curr->heap_chunks && curr->heap_chunk_count > 0) {
-            for (uint32_t i = 0; i < curr->heap_chunk_count; i++) {
-                if (curr == self_proc && skip_empty_active && i == empty_active_idx) continue;
-                ipo_vaddr_t b = curr->heap_chunks[i].base;
-                ipo_vaddr_t lim = curr->heap_chunks[i].limit > b ? curr->heap_chunks[i].limit : (b + 4096u);
-                if (b > 0u) process_push_clamped_interval(&arr, &count, &cap, b, lim, win_start, win_end);
+        int total_need = base_count + proc_need;
+        if (total_need <= cap || proc_need == 0) {
+            count = base_count;
+            for (process_t *curr = process_list; curr; curr = curr->next) {
+                if (curr == skip_proc) continue;
+                if (curr->binary_base && curr->binary_size) {
+                    ipo_vaddr_t b_start = (ipo_vaddr_t)(uintptr_t)curr->binary_base;
+                    ipo_vaddr_t b_end = 0u;
+                    if (ipo_vaddr_add_ok(b_start, curr->binary_size, &b_end) &&
+                        ipo_vaddr_align_up_ok(b_end, 4096u, &b_end) &&
+                        b_end > (uint64_t)win_start && b_start < (uint64_t)win_end) {
+                        ipo_vaddr_t cs = (b_start < win_start) ? win_start : b_start;
+                        ipo_vaddr_t ce = (b_end > win_end) ? win_end : b_end;
+                        if (ce > cs && count < cap) arr[count++] = (mem_interval_t){cs, ce};
+                    }
+                }
+                if (curr->heap_chunks && curr->heap_chunk_count > 0u) {
+                    for (uint32_t i = 0u; i < curr->heap_chunk_count; i++) {
+                        if (curr == self_proc && skip_empty_active && i == empty_active_idx) continue;
+                        ipo_vaddr_t b = curr->heap_chunks[i].base;
+                        ipo_vaddr_t lim = curr->heap_chunks[i].limit > b ? curr->heap_chunks[i].limit : (b + 4096u);
+                        if (b > 0u && lim > win_start && b < win_end) {
+                            ipo_vaddr_t cs = (b < win_start) ? win_start : b;
+                            ipo_vaddr_t ce = (lim > win_end) ? win_end : lim;
+                            if (ce > cs && count < cap) arr[count++] = (mem_interval_t){cs, ce};
+                        }
+                    }
+                } else if (curr->user_heap_base > 0u && !(curr == self_proc && skip_empty_active)) {
+                    ipo_vaddr_t b = curr->user_heap_base;
+                    ipo_vaddr_t lim = curr->user_heap_limit > b ? curr->user_heap_limit : (b + 4096u);
+                    if (lim > win_start && b < win_end) {
+                        ipo_vaddr_t cs = (b < win_start) ? win_start : b;
+                        ipo_vaddr_t ce = (lim > win_end) ? win_end : lim;
+                        if (ce > cs && count < cap) arr[count++] = (mem_interval_t){cs, ce};
+                    }
+                }
+                if (curr->mmap_regions && curr->mmap_count > 0u) {
+                    for (uint32_t i = 0u; i < curr->mmap_count; i++) {
+                        uint64_t ms = curr->mmap_regions[i].base;
+                        uint64_t me = ms + (uint64_t)curr->mmap_regions[i].length;
+                        if (me > (uint64_t)win_start && ms < (uint64_t)win_end) {
+                            ipo_vaddr_t cs = (ms < (uint64_t)win_start) ? win_start : (ipo_vaddr_t)ms;
+                            ipo_vaddr_t ce = (me > (uint64_t)win_end) ? win_end : (ipo_vaddr_t)me;
+                            if (ce > cs && count < cap) arr[count++] = (mem_interval_t){cs, ce};
+                        }
+                    }
+                }
+                for (process_thread_t *th = curr->threads; th; th = th->next) {
+                    if (th->stack_virtual_top > th->stack_virtual_bottom) {
+                        ipo_vaddr_t sb = (th->stack_virtual_bottom >= 4096u) ? (th->stack_virtual_bottom - 4096u) : 0u;
+                        if (th->stack_virtual_top > win_start && sb < win_end) {
+                            ipo_vaddr_t cs = (sb < win_start) ? win_start : sb;
+                            ipo_vaddr_t ce = (th->stack_virtual_top > win_end) ? win_end : th->stack_virtual_top;
+                            if (ce > cs && count < cap) arr[count++] = (mem_interval_t){cs, ce};
+                        }
+                    }
+                }
             }
-        } else if (curr->user_heap_base > 0 && !(curr == self_proc && skip_empty_active)) {
-            ipo_vaddr_t b = curr->user_heap_base;
-            ipo_vaddr_t lim = curr->user_heap_limit > b ? curr->user_heap_limit : (b + 4096u);
-            process_push_clamped_interval(&arr, &count, &cap, b, lim, win_start, win_end);
+            spin_unlock_irqrestore(&s_proc_lock, pflags);
+            break;
         }
-        if (curr->mmap_regions && curr->mmap_count > 0u) {
-            for (uint32_t i = 0u; i < curr->mmap_count; i++) {
-                process_push_clamped_interval(&arr, &count, &cap,
-                                              curr->mmap_regions[i].base,
-                                              curr->mmap_regions[i].base + curr->mmap_regions[i].length,
-                                              win_start, win_end);
-            }
+        spin_unlock_irqrestore(&s_proc_lock, pflags);
+
+        int new_cap = cap > 0 ? cap : 16;
+        while (new_cap < total_need) {
+            if (new_cap > INT32_MAX / 2) { new_cap = total_need; break; }
+            new_cap *= 2;
         }
-        for (process_thread_t *th = curr->threads; th; th = th->next) {
-            if (th->stack_virtual_top > th->stack_virtual_bottom) {
-                ipo_vaddr_t sb = (th->stack_virtual_bottom >= 4096u) ? (th->stack_virtual_bottom - 4096u) : 0u;
-                process_push_clamped_interval(&arr, &count, &cap, sb, th->stack_virtual_top, win_start, win_end);
-            }
+        mem_interval_t *grown = (mem_interval_t *)krealloc(arr, (size_t)new_cap * sizeof(mem_interval_t));
+        if (!grown) {
+            count = base_count;
+            break;
         }
+        arr = grown;
+        cap = new_cap;
     }
-    spin_unlock_irqrestore(&s_proc_lock, pflags);
 
     for (int i = 0; i < count - 1; i++) {
         for (int j = i + 1; j < count; j++) {
@@ -3417,6 +3523,7 @@ static void process_collect_occupied_intervals(process_t *skip_proc,
 
 bool process_heap_init(process_t *proc) {
     if (!proc) return false;
+    process_heap_lock();
 
     uint64_t total_ram = get_process_heap_capacity();
     uint32_t heap_start = get_user_heap_start(total_ram);
@@ -3424,13 +3531,15 @@ bool process_heap_init(process_t *proc) {
     uint32_t heap_end = (total_ram > 0 && total_ram < 0xB0000000ULL)
         ? (uint32_t)total_ram : 0x7FFE0000u;
 
-    if (heap_end <= heap_start + 0x01000000u) {
+    if (heap_end <= heap_start || (heap_end - heap_start) < 4096u) {
         serial_printf("[process] Not enough RAM for user heaps: start=0x%x end=0x%x\n",
                       heap_start, heap_end);
+        process_heap_unlock();
         return false;
     }
 
     if (!process_heap_ensure_capacity(proc, 1)) {
+        process_heap_unlock();
         return false;
     }
 
@@ -3455,6 +3564,7 @@ bool process_heap_init(process_t *proc) {
                       proc->pid, proc->user_heap_base,
                       total_ram_str ? total_ram_str : "0 MiB");
         if (total_ram_str) kfree(total_ram_str);
+        process_heap_unlock();
         return true;
     }
 
@@ -3495,25 +3605,31 @@ bool process_heap_init(process_t *proc) {
         }
     }
 
-    if (best_gap_size < 0x01000000u) { /* 16 MiB minimum */
+    if (best_gap_size < 4096u) {
         if (active) kfree(active);
         char *gap_kib = format_size_kib_exact_dynamic((uint64_t)best_gap_size);
         serial_printf("[process] Physical RAM exhausted for pid=%u heap (best gap=%s)\n",
                       proc->pid, gap_kib ? gap_kib : "0 KiB");
         if (gap_kib) kfree(gap_kib);
+        process_heap_unlock();
         return false;
     }
 
     uint32_t candidate_base;
     if (best_gap_start == heap_start && active[0].start > heap_start) {
         candidate_base = heap_start;
-    } else {
+    } else if (best_gap_size >= 0x00800000u) {
         /* Split gap in half (4 MiB aligned) so adjacent heap can still grow */
-        uint32_t mid = best_gap_start + (best_gap_end - best_gap_start) / 2;
+        uint32_t mid = best_gap_start + (best_gap_end - best_gap_start) / 2u;
         candidate_base = (mid + 0x003FFFFFu) & ~0x003FFFFFu;
         if (candidate_base >= best_gap_end - 0x00400000u) {
             candidate_base = (best_gap_start + 0x003FFFFFu) & ~0x003FFFFFu;
         }
+    } else {
+        uint32_t mid = best_gap_start + (best_gap_end - best_gap_start) / 2u;
+        candidate_base = mid & ~0xFFFu;
+        if (candidate_base < best_gap_start) candidate_base = (best_gap_start + 0xFFFu) & ~0xFFFu;
+        if (candidate_base >= best_gap_end) candidate_base = best_gap_start;
     }
 
     if (active) kfree(active);
@@ -3536,6 +3652,7 @@ bool process_heap_init(process_t *proc) {
                   total_ram_str ? total_ram_str : "0 MiB");
     if (gap_mib_str) kfree(gap_mib_str);
     if (total_ram_str) kfree(total_ram_str);
+    process_heap_unlock();
     return true;
 }
 
@@ -3943,8 +4060,6 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
     ipo_vaddr_t cur_limit = proc->heap_chunks[chunk_idx].limit;
     if (new_limit <= cur_limit) return true;
 
-    uint64_t total_ram = get_process_heap_capacity();
-    if (total_ram > 0 && (uint64_t)new_limit > total_ram) return false;
     if ((uint64_t)new_limit > 0xB0000000ULL) return false;
     if (new_limit > cur_limit && !memory_map_is_valid_ram(cur_limit, (ipo_size_t)(new_limit - cur_limit))) {
         return false;
@@ -4023,6 +4138,25 @@ bool process_heap_chunk_can_expand(process_t *proc, uint32_t chunk_idx, ipo_vadd
                 return false;
             }
         }
+        if (curr->mmap_regions && curr->mmap_count > 0u) {
+            for (uint32_t m = 0u; m < curr->mmap_count; m++) {
+                ipo_vaddr_t mb = curr->mmap_regions[m].base;
+                ipo_vaddr_t me = mb + (ipo_vaddr_t)curr->mmap_regions[m].length;
+                if (cur_limit < me && new_limit > mb) {
+                    spin_unlock_irqrestore(&s_proc_lock, pflags);
+                    return false;
+                }
+            }
+        }
+        for (process_thread_t *th = curr->threads; th; th = th->next) {
+            if (th->stack_virtual_top > th->stack_virtual_bottom) {
+                ipo_vaddr_t sb = (th->stack_virtual_bottom >= 4096u) ? (th->stack_virtual_bottom - 4096u) : 0u;
+                if (cur_limit < th->stack_virtual_top && new_limit > sb) {
+                    spin_unlock_irqrestore(&s_proc_lock, pflags);
+                    return false;
+                }
+            }
+        }
     }
     spin_unlock_irqrestore(&s_proc_lock, pflags);
     return true;
@@ -4097,7 +4231,8 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
             ipo_vaddr_t gap_start = 0u;
             ipo_vaddr_t gap_end = ipo_vaddr_align_down(merged[i].start, 4096u);
             if (ipo_vaddr_align_up_ok(cur_pos, 4096u, &gap_start) &&
-                gap_end > gap_start && (ipo_size_t)(gap_end - gap_start) >= aligned_needed) {
+                gap_end > gap_start && (ipo_size_t)(gap_end - gap_start) >= aligned_needed &&
+                memory_map_is_valid_ram(gap_start, aligned_needed)) {
                 if (gap_start >= current_chunk_end && chosen_gap_start == 0) {
                     chosen_gap_start = gap_start;
                     break;
@@ -4113,7 +4248,8 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
         ipo_vaddr_t gap_start = 0u;
         if (ipo_vaddr_align_up_ok(cur_pos, 4096u, &gap_start) &&
             heap_end > gap_start && (ipo_size_t)(heap_end - gap_start) >= aligned_needed &&
-            gap_start >= current_chunk_end) {
+            gap_start >= current_chunk_end &&
+            memory_map_is_valid_ram(gap_start, aligned_needed)) {
             chosen_gap_start = gap_start;
         }
     }
@@ -4126,7 +4262,8 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
                 ipo_vaddr_t gap_start = 0u;
                 ipo_vaddr_t gap_end = ipo_vaddr_align_down(merged[i].start, 4096u);
                 if (ipo_vaddr_align_up_ok(cur_pos, 4096u, &gap_start) &&
-                    gap_end > gap_start && (ipo_size_t)(gap_end - gap_start) >= aligned_needed) {
+                    gap_end > gap_start && (ipo_size_t)(gap_end - gap_start) >= aligned_needed &&
+                    memory_map_is_valid_ram(gap_start, aligned_needed)) {
                     chosen_gap_start = gap_start;
                     break;
                 }
@@ -4138,7 +4275,8 @@ ipo_vaddr_t process_heap_allocate_new_chunk(process_t *proc, ipo_size_t needed_s
         if (chosen_gap_start == 0 && heap_end > cur_pos) {
             ipo_vaddr_t gap_start = 0u;
             if (ipo_vaddr_align_up_ok(cur_pos, 4096u, &gap_start) &&
-                heap_end > gap_start && (ipo_size_t)(heap_end - gap_start) >= aligned_needed) {
+                heap_end > gap_start && (ipo_size_t)(heap_end - gap_start) >= aligned_needed &&
+                memory_map_is_valid_ram(gap_start, aligned_needed)) {
                 chosen_gap_start = gap_start;
             }
         }
@@ -4352,10 +4490,15 @@ static void *allocate_process_memory(process_t *proc, ipo_size_t size, uint32_t 
     
     ipo_vaddr_t base = (ipo_vaddr_t)PROCESS_HEAP_START + (ipo_vaddr_t)global_process_heap_used;
     uint64_t total_ram = get_process_heap_capacity();
+    uint64_t proc_ceil = total_ram;
+    ipo_vaddr_t km_base = KMALLOC_HEAP_START;
+    if (km_base > (ipo_vaddr_t)PROCESS_HEAP_START && (uint64_t)km_base < proc_ceil) {
+        proc_ceil = (uint64_t)km_base;
+    }
 
-    if (total_ram > 0 && ((uint64_t)base + size) > total_ram) {
-        serial_printf("[process] Physical RAM exhausted: requested base 0x%llx + size %llu exceeds total RAM %llu bytes\n",
-                     (unsigned long long)base, (unsigned long long)size, total_ram);
+    if (proc_ceil > 0 && (size > proc_ceil || (uint64_t)base > proc_ceil - size)) {
+        serial_printf("[process] Process image arena exhausted: requested base 0x%llx + size %llu exceeds ceiling 0x%llx\n",
+                     (unsigned long long)base, (unsigned long long)size, (unsigned long long)proc_ceil);
         return NULL;
     }
 
@@ -4458,13 +4601,16 @@ static bool process_any_thread_on_other_cpu(process_t *proc, uint32_t self_cpu) 
 
 void process_thread_wake_sleepers(void) {
     uint64_t now_ns = timer_nanos();
+    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
     if (batch_active && batch_procs && batch_proc_count > 0) {
         for (int i = 0; i < batch_proc_count; i++) {
             if (batch_procs[i]) {
                 process_thread_wake_sleepers_for_proc(batch_procs[i], now_ns);
             }
         }
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
     } else {
+        spin_unlock_irqrestore(&s_sched_lock, sflags);
         ipo_reg_t pflags = spin_lock_irqsave(&s_proc_lock);
         for (process_t *curr = process_list; curr; curr = curr->next) {
             process_thread_wake_sleepers_for_proc(curr, now_ns);
@@ -4503,6 +4649,7 @@ static void process_release_execution_memory(process_t *proc) {
     if (!proc || proc->is_running) return;
     if (proc->async_task_count > 0) return;
     if (proc->pid != 0 && wm_has_windows_for_pid(proc->pid)) return;
+    __atomic_store_n(&proc->ap_eligible, false, __ATOMIC_RELEASE);
     process_wait_other_cpus_off_proc(proc);
     ipo_fs_cleanup_pid(proc->pid);
     audio_cleanup_streams_for_owner(proc);
@@ -4548,8 +4695,9 @@ static void process_release_execution_memory(process_t *proc) {
     if (proc->address_space) {
         if (!address_space_activate_kernel() ||
             !address_space_destroy(proc->address_space)) {
-            serial_printf("[process] failed to release address space for pid=%u\n",
+            serial_printf("[process] failed to release address space for pid=%u (deferring backing free)\n",
                           proc->pid);
+            return;
         } else {
             proc->address_space = NULL;
         }
@@ -4727,6 +4875,7 @@ void process_cleanup(process_t *proc) {
         proc->is_running = 0;
         return;
     }
+    __atomic_store_n(&proc->ap_eligible, false, __ATOMIC_RELEASE);
     process_wait_other_cpus_off_proc(proc);
     ipo_fs_cleanup_pid(proc->pid);
     wm_destroy_windows_for_pid(proc->pid);
@@ -4771,8 +4920,9 @@ void process_cleanup(process_t *proc) {
     if (proc->address_space) {
         if (!address_space_activate_kernel() ||
             !address_space_destroy(proc->address_space)) {
-            serial_printf("[process] failed to release address space for pid=%u\n",
+            serial_printf("[process] failed to release address space for pid=%u (deferring backing free)\n",
                           proc->pid);
+            return;
         } else {
             proc->address_space = NULL;
         }
@@ -5422,6 +5572,8 @@ process_t *process_spawn(const char *path, int argc, char **argv) {
     }
     serial_printf("[paging] pid=%u address_space=%p\n", proc->pid,
                   (void *)proc->address_space);
+    __atomic_store_n(&proc->ap_eligible, true, __ATOMIC_RELEASE);
+    process_signal_ap_work_available();
  
     serial_printf("Process %d ready: entry=0x%x, argc=%d\n",
            proc->pid, proc->entry_point, proc->argc);
@@ -5723,6 +5875,7 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
         old_batch_owner_cpu = s_batch_owner_cpu;
         base_ap_workers = __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE);
 
+        __atomic_fetch_add(&s_batch_generation, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&s_batch_owner_cpu, my_cpu, __ATOMIC_RELEASE);
         batch_procs = procs;
         batch_proc_count = count;
@@ -6324,8 +6477,8 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
     }
     if (!old_batch_active) {
         __atomic_store_n(&s_pending_ws_switch_step, 0, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) > 0u) {
-            smp_send_broadcast_ipi(0xE0u);
+        while (__atomic_load_n(&s_ap_batch_workers, __ATOMIC_ACQUIRE) > 0u) {
+            smp_send_ap_preempt_ipi();
             io_wait();
         }
     }
@@ -6703,11 +6856,8 @@ bool process_hotkey_os_suppressed(uint32_t check_flags) {
 }
 
 bool process_ap_has_pending_work(void) {
-    if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
-        return false;
-    }
-    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
     bool pending = false;
+    ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
     if (batch_active && batch_procs && batch_proc_count > 0) {
         process_t *fg = process_get_foreground();
         for (int i = 0; i < batch_proc_count; i++) {
@@ -6726,6 +6876,19 @@ bool process_ap_has_pending_work(void) {
                 break;
             }
         }
+    } else if (spin_trylock(&s_proc_lock)) {
+        for (process_t *p = process_list; p; p = p->next) {
+            if (!__atomic_load_n(&p->ap_eligible, __ATOMIC_ACQUIRE) ||
+                !p->is_running || p->signal_stopped ||
+                p->ipc_waiting || !p->address_space) {
+                continue;
+            }
+            if (process_thread_has_runnable(p)) {
+                pending = true;
+                break;
+            }
+        }
+        spin_unlock(&s_proc_lock);
     }
     spin_unlock_irqrestore(&s_sched_lock, sflags);
     return pending;
@@ -6734,27 +6897,23 @@ bool process_ap_has_pending_work(void) {
 void process_signal_ap_work_available(void) {
     uint32_t active = smp_get_active_cpu_count();
     if (active > 1u &&
-        __atomic_load_n(&batch_active, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&s_ap_active_workers, __ATOMIC_ACQUIRE) + 1u < active) {
-        smp_send_broadcast_ipi(0xE0u);
+        (void)smp_wake_one_idle_ap();
     }
 }
 
 void process_ap_schedule_loop(uint32_t cpu_id) {
     if (cpu_id == 0u) return;
-    if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) return;
 
     process_ensure_cpu_sched();
     cpu_sched_t *cs = get_cpu_sched_for(cpu_id);
 
     for (;;) {
-        if (!__atomic_load_n(&batch_active, __ATOMIC_ACQUIRE)) {
-            break;
-        }
         process_thread_wake_sleepers();
 
         process_t *picked_proc = NULL;
         process_thread_t *picked_thread = NULL;
+        bool picked_from_batch = false;
 
         ipo_reg_t sflags = spin_lock_irqsave(&s_sched_lock);
         if (batch_active && batch_procs && batch_proc_count > 0) {
@@ -6778,10 +6937,38 @@ void process_ap_schedule_loop(uint32_t cpu_id) {
                     s_global_rr_cursor = (idx + 1) % batch_proc_count;
                     picked_proc = p;
                     picked_thread = th;
+                    picked_from_batch = true;
                     __atomic_fetch_add(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
+                    __atomic_fetch_add(&s_ap_batch_workers, 1u, __ATOMIC_ACQ_REL);
                     break;
                 }
             }
+        } else if (spin_trylock(&s_proc_lock)) {
+            uint32_t total = 0u;
+            for (process_t *c = process_list; c; c = c->next) total++;
+            if (total > 0u) {
+                uint32_t start = s_global_proc_rr_cursor % total;
+                process_t *p = process_list;
+                for (uint32_t s = 0u; s < start && p; s++) p = p->next;
+                for (uint32_t step = 0u; step < total; step++) {
+                    if (!p) p = process_list;
+                    if (!p) break;
+                    if (__atomic_load_n(&p->ap_eligible, __ATOMIC_ACQUIRE) &&
+                        p->is_running && !p->signal_stopped &&
+                        !p->ipc_waiting && p->address_space) {
+                        process_thread_t *th = process_thread_pick_next(p);
+                        if (th) {
+                            s_global_proc_rr_cursor = (start + step + 1u) % total;
+                            picked_proc = p;
+                            picked_thread = th;
+                            __atomic_fetch_add(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
+                            break;
+                        }
+                    }
+                    p = p->next;
+                }
+            }
+            spin_unlock(&s_proc_lock);
         }
         spin_unlock_irqrestore(&s_sched_lock, sflags);
 
@@ -6789,12 +6976,14 @@ void process_ap_schedule_loop(uint32_t cpu_id) {
             break;
         }
 
+        smp_note_cpu_sched_thread(cpu_id);
         cs->cur_proc = picked_proc;
         cs->current_thread = picked_thread;
         if (!address_space_activate(picked_proc->address_space)) {
             __atomic_store_n(&picked_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
             cs->current_thread = NULL;
             cs->cur_proc = NULL;
+            if (picked_from_batch) __atomic_fetch_sub(&s_ap_batch_workers, 1u, __ATOMIC_ACQ_REL);
             __atomic_fetch_sub(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
             break;
         }
@@ -6813,6 +7002,7 @@ void process_ap_schedule_loop(uint32_t cpu_id) {
         __atomic_store_n(&picked_thread->on_cpu, 0xFFFFFFFFu, __ATOMIC_RELEASE);
         process_thread_reap_detached(picked_proc);
         cs->cur_proc = NULL;
+        if (picked_from_batch) __atomic_fetch_sub(&s_ap_batch_workers, 1u, __ATOMIC_ACQ_REL);
         __atomic_fetch_sub(&s_ap_active_workers, 1u, __ATOMIC_ACQ_REL);
 
         wm_independent_service_tick_from_ap();

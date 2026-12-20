@@ -82,6 +82,12 @@ typedef struct {
     uint16_t next_cid;
     uint8_t *bounce_page;
     uint64_t *prp_list_page;
+    uint64_t asq_pa;
+    uint64_t acq_pa;
+    uint64_t iosq_pa;
+    uint64_t iocq_pa;
+    uint64_t id_pa;
+    uint64_t prp_list_pa;
     spinlock_t lock;
     bool io_queues_ready;
 } nvme_ctrl_t;
@@ -126,7 +132,8 @@ static bool nvme_wait_ready(nvme_ctrl_t *c, bool want_ready) {
 static bool nvme_submit_sync(nvme_ctrl_t *c, uint16_t qid,
                              nvme_sqe_t *sq, nvme_cqe_t *cq, uint32_t q_depth,
                              uint16_t *sq_tail, uint16_t *cq_head, uint8_t *cq_phase,
-                             const nvme_sqe_t *cmd, uint32_t *out_dw0) {
+                             const nvme_sqe_t *cmd, uint32_t *out_dw0, bool *out_timed_out) {
+    if (out_timed_out) *out_timed_out = false;
     nvme_sqe_t entry = *cmd;
     uint16_t cid = c->next_cid++;
     if (c->next_cid == 0u) c->next_cid = 1u;
@@ -157,17 +164,18 @@ static bool nvme_submit_sync(nvme_ctrl_t *c, uint16_t qid,
         }
         __asm__ volatile("pause");
     }
+    if (out_timed_out) *out_timed_out = true;
     return false;
 }
 
 static bool nvme_admin_cmd(nvme_ctrl_t *c, const nvme_sqe_t *cmd, uint32_t *out_dw0) {
     return nvme_submit_sync(c, 0u, c->asq, c->acq, NVME_ADMIN_Q_DEPTH,
-                            &c->asq_tail, &c->acq_head, &c->acq_phase, cmd, out_dw0);
+                            &c->asq_tail, &c->acq_head, &c->acq_phase, cmd, out_dw0, NULL);
 }
 
-static bool nvme_io_cmd(nvme_ctrl_t *c, const nvme_sqe_t *cmd) {
+static bool nvme_io_cmd(nvme_ctrl_t *c, const nvme_sqe_t *cmd, bool *out_timed_out) {
     return nvme_submit_sync(c, 1u, c->iosq, c->iocq, NVME_IO_Q_DEPTH,
-                            &c->iosq_tail, &c->iocq_head, &c->iocq_phase, cmd, NULL);
+                            &c->iosq_tail, &c->iocq_head, &c->iocq_phase, cmd, NULL, out_timed_out);
 }
 
 static bool nvme_build_prps(nvme_ctrl_t *c, void *buf, size_t max_bytes, bool require_writable,
@@ -232,9 +240,99 @@ static bool nvme_build_prps(nvme_ctrl_t *c, void *buf, size_t max_bytes, bool re
     if (actual_entries == 1u) {
         *out_prp2 = c->prp_list_page[0];
     } else {
-        *out_prp2 = (uint64_t)(uintptr_t)c->prp_list_page;
+        uint64_t list_pa = c->prp_list_pa;
+        if (list_pa == 0ULL) {
+            list_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)c->prp_list_page, true);
+        }
+        if (list_pa == 0ULL) {
+            *out_bytes = first_len;
+            return true;
+        }
+        *out_prp2 = list_pa;
     }
     *out_bytes = mapped_end;
+    return true;
+}
+
+static bool nvme_enable_and_create_io_queues_locked(nvme_ctrl_t *ctrl, uint32_t *out_nn) {
+    ctrl->asq_tail = 0u;
+    ctrl->acq_head = 0u;
+    ctrl->acq_phase = 1u;
+    ctrl->iosq_tail = 0u;
+    ctrl->iocq_head = 0u;
+    ctrl->iocq_phase = 1u;
+    ctrl->io_queues_ready = false;
+
+    memset(ctrl->asq, 0, 4096u);
+    memset(ctrl->acq, 0, 4096u);
+    memset(ctrl->iosq, 0, 4096u);
+    memset(ctrl->iocq, 0, 4096u);
+
+    uint32_t aqa = ((NVME_ADMIN_Q_DEPTH - 1u) << 16) | (NVME_ADMIN_Q_DEPTH - 1u);
+    nvme_write32(ctrl, NVME_REG_AQA, aqa);
+    nvme_write32(ctrl, NVME_REG_ASQ_LO, (uint32_t)ctrl->asq_pa);
+    nvme_write32(ctrl, NVME_REG_ASQ_HI, (uint32_t)(ctrl->asq_pa >> 32));
+    nvme_write32(ctrl, NVME_REG_ACQ_LO, (uint32_t)ctrl->acq_pa);
+    nvme_write32(ctrl, NVME_REG_ACQ_HI, (uint32_t)(ctrl->acq_pa >> 32));
+
+    /* Enable controller: IOSQES=6 (64B), IOCQES=4 (16B), EN=1 */
+    uint32_t new_cc = (4u << 20) | (6u << 16) | 1u;
+    nvme_write32(ctrl, NVME_REG_CC, new_cc);
+    if (!nvme_wait_ready(ctrl, true)) {
+        return false;
+    }
+
+    if (out_nn) {
+        uint8_t *id_buf = ctrl->bounce_page;
+        memset(id_buf, 0, 4096u);
+        nvme_sqe_t id_ctrl_cmd;
+        memset(&id_ctrl_cmd, 0, sizeof(id_ctrl_cmd));
+        id_ctrl_cmd.opcode = NVME_ADMIN_IDENTIFY;
+        id_ctrl_cmd.prp1 = ctrl->id_pa;
+        id_ctrl_cmd.cdw10 = 1u; /* CNS = 1 (Controller) */
+        if (!nvme_admin_cmd(ctrl, &id_ctrl_cmd, NULL)) {
+            return false;
+        }
+        uint32_t nn = *(const uint32_t *)(id_buf + 516u);
+        *out_nn = (nn == 0u) ? 1u : nn;
+    }
+
+    /* Create I/O Completion Queue (QID=1) */
+    nvme_sqe_t cq_cmd;
+    memset(&cq_cmd, 0, sizeof(cq_cmd));
+    cq_cmd.opcode = NVME_ADMIN_CREATE_IOCQ;
+    cq_cmd.prp1 = ctrl->iocq_pa;
+    cq_cmd.cdw10 = ((NVME_IO_Q_DEPTH - 1u) << 16) | 1u;
+    cq_cmd.cdw11 = 1u; /* PC=1 (Physically Contiguous) */
+    if (!nvme_admin_cmd(ctrl, &cq_cmd, NULL)) {
+        return false;
+    }
+
+    /* Create I/O Submission Queue (QID=1, CQID=1) */
+    nvme_sqe_t sq_cmd;
+    memset(&sq_cmd, 0, sizeof(sq_cmd));
+    sq_cmd.opcode = NVME_ADMIN_CREATE_IOSQ;
+    sq_cmd.prp1 = ctrl->iosq_pa;
+    sq_cmd.cdw10 = ((NVME_IO_Q_DEPTH - 1u) << 16) | 1u;
+    sq_cmd.cdw11 = (1u << 16) | 1u; /* CQID=1, PC=1 */
+    if (!nvme_admin_cmd(ctrl, &sq_cmd, NULL)) {
+        return false;
+    }
+    ctrl->io_queues_ready = true;
+    return true;
+}
+
+static bool nvme_reset_and_reinit_locked(nvme_ctrl_t *ctrl) {
+    uint32_t cc = nvme_read32(ctrl, NVME_REG_CC);
+    if (cc & 1u) {
+        nvme_write32(ctrl, NVME_REG_CC, cc & ~1u);
+    }
+    ctrl->io_queues_ready = false;
+    if (!nvme_wait_ready(ctrl, false)) {
+        return false; /* Controller did not quiesce; DMA may still be active */
+    }
+    /* DMA is stopped; caller may safely free any timed-out bounce buffer. */
+    (void)nvme_enable_and_create_io_queues_locked(ctrl, NULL);
     return true;
 }
 
@@ -300,11 +398,23 @@ static bool nvme_rw_chunk(nvme_ns_t *ns, uint64_t lba, uint64_t rem_sectors,
     cmd.cdw11 = (uint32_t)(lba >> 32);
     cmd.cdw12 = (uint32_t)(xfer_secs - 1u);
 
-    bool ok = nvme_io_cmd(c, &cmd);
+    bool timed_out = false;
+    bool ok = nvme_io_cmd(c, &cmd, &timed_out);
     if (ok && raw_bounce && !is_write) {
         memcpy(buf, aligned_bounce, (size_t)xfer_secs * sec_sz);
     }
-    if (raw_bounce) {
+    if (timed_out) {
+        /* Quiesce and reset controller so DMA stops before freeing raw_bounce. */
+        bool dma_stopped = nvme_reset_and_reinit_locked(c);
+        if (raw_bounce) {
+            if (dma_stopped) {
+                kfree(raw_bounce);
+                serial_printf("[nvme] WARN: I/O timeout — controller reset, bounce buffer freed safely\n");
+            } else {
+                serial_printf("[nvme] WARN: I/O timeout — controller failed to quiesce, bounce quarantined\n");
+            }
+        }
+    } else if (raw_bounce) {
         kfree(raw_bounce);
     }
     if (ok && out_done_sectors) {
@@ -358,7 +468,11 @@ static bool nvme_bdev_flush(block_device_t *bdev) {
     cmd.nsid = ns->nsid;
 
     spin_lock_nopreempt(&c->lock);
-    bool ok = nvme_io_cmd(c, &cmd);
+    bool timed_out = false;
+    bool ok = nvme_io_cmd(c, &cmd, &timed_out);
+    if (timed_out) {
+        (void)nvme_reset_and_reinit_locked(c);
+    }
     spin_unlock_nopreempt(&c->lock);
     return ok;
 }
@@ -369,6 +483,17 @@ static const block_device_ops_t s_nvme_ops = {
     .flush = nvme_bdev_flush,
     .ioctl = NULL
 };
+
+static void nvme_free_ctrl(nvme_ctrl_t *ctrl) {
+    if (!ctrl) return;
+    if (ctrl->asq) memory_page_free(ctrl->asq);
+    if (ctrl->acq) memory_page_free(ctrl->acq);
+    if (ctrl->iosq) memory_page_free(ctrl->iosq);
+    if (ctrl->iocq) memory_page_free(ctrl->iocq);
+    if (ctrl->bounce_page) memory_page_free(ctrl->bounce_page);
+    if (ctrl->prp_list_page) memory_page_free(ctrl->prp_list_page);
+    kfree(ctrl);
+}
 
 static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
     (void)user_data;
@@ -415,8 +540,8 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
     ctrl->iocq = (nvme_cqe_t *)memory_page_alloc();
     ctrl->bounce_page = (uint8_t *)memory_page_alloc();
     ctrl->prp_list_page = (uint64_t *)memory_page_alloc();
-    if (!ctrl->asq || !ctrl->acq || !ctrl->iosq || !ctrl->iocq || !ctrl->bounce_page) {
-        kfree(ctrl);
+    if (!ctrl->asq || !ctrl->acq || !ctrl->iosq || !ctrl->iocq || !ctrl->bounce_page || !ctrl->prp_list_page) {
+        nvme_free_ctrl(ctrl);
         return;
     }
     memset(ctrl->asq, 0, 4096u);
@@ -424,68 +549,75 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
     memset(ctrl->iosq, 0, 4096u);
     memset(ctrl->iocq, 0, 4096u);
 
-    uint32_t aqa = ((NVME_ADMIN_Q_DEPTH - 1u) << 16) | (NVME_ADMIN_Q_DEPTH - 1u);
-    nvme_write32(ctrl, NVME_REG_AQA, aqa);
-    nvme_write32(ctrl, NVME_REG_ASQ_LO, (uint32_t)(uintptr_t)ctrl->asq);
-    nvme_write32(ctrl, NVME_REG_ASQ_HI, 0u);
-    nvme_write32(ctrl, NVME_REG_ACQ_LO, (uint32_t)(uintptr_t)ctrl->acq);
-    nvme_write32(ctrl, NVME_REG_ACQ_HI, 0u);
+    ctrl->asq_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->asq, true);
+    ctrl->acq_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->acq, true);
+    ctrl->iosq_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->iosq, true);
+    ctrl->iocq_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->iocq, true);
+    ctrl->id_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->bounce_page, true);
+    ctrl->prp_list_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ctrl->prp_list_page, true);
+    if (!ctrl->asq_pa) ctrl->asq_pa = (uint64_t)(uintptr_t)ctrl->asq;
+    if (!ctrl->acq_pa) ctrl->acq_pa = (uint64_t)(uintptr_t)ctrl->acq;
+    if (!ctrl->iosq_pa) ctrl->iosq_pa = (uint64_t)(uintptr_t)ctrl->iosq;
+    if (!ctrl->iocq_pa) ctrl->iocq_pa = (uint64_t)(uintptr_t)ctrl->iocq;
+    if (!ctrl->id_pa) ctrl->id_pa = (uint64_t)(uintptr_t)ctrl->bounce_page;
+    if (!ctrl->prp_list_pa) ctrl->prp_list_pa = (uint64_t)(uintptr_t)ctrl->prp_list_page;
 
-    /* Enable controller: IOSQES=6 (64B), IOCQES=4 (16B), EN=1 */
-    uint32_t new_cc = (4u << 20) | (6u << 16) | 1u;
-    nvme_write32(ctrl, NVME_REG_CC, new_cc);
-    if (!nvme_wait_ready(ctrl, true)) {
-        kfree(ctrl);
+    uint32_t nn = 1u;
+    if (!nvme_enable_and_create_io_queues_locked(ctrl, &nn)) {
+        nvme_free_ctrl(ctrl);
         return;
     }
 
-    /* Identify Controller */
+    /* Paginate Active Namespace ID List (CNS=2) dynamically without a 1024-NSID cap. */
     uint8_t *id_buf = ctrl->bounce_page;
-    memset(id_buf, 0, 4096u);
-    nvme_sqe_t id_ctrl_cmd;
-    memset(&id_ctrl_cmd, 0, sizeof(id_ctrl_cmd));
-    id_ctrl_cmd.opcode = NVME_ADMIN_IDENTIFY;
-    id_ctrl_cmd.prp1 = (uint64_t)(uintptr_t)id_buf;
-    id_ctrl_cmd.cdw10 = 1u; /* CNS = 1 (Controller) */
-    if (!nvme_admin_cmd(ctrl, &id_ctrl_cmd, NULL)) {
-        kfree(ctrl);
-        return;
-    }
-    uint32_t nn = *(const uint32_t *)(id_buf + 516u);
-    if (nn == 0u) nn = 1u;
+    uint32_t *active_nsids = NULL;
+    size_t ns_found = 0u;
+    size_t ns_cap = 0u;
+    uint32_t last_nsid = 0u;
+    bool cns2_ok = false;
 
-    /* Create I/O Completion Queue (QID=1) */
-    nvme_sqe_t cq_cmd;
-    memset(&cq_cmd, 0, sizeof(cq_cmd));
-    cq_cmd.opcode = NVME_ADMIN_CREATE_IOCQ;
-    cq_cmd.prp1 = (uint64_t)(uintptr_t)ctrl->iocq;
-    cq_cmd.cdw10 = ((NVME_IO_Q_DEPTH - 1u) << 16) | 1u;
-    cq_cmd.cdw11 = 1u; /* PC=1 (Physically Contiguous) */
-    if (!nvme_admin_cmd(ctrl, &cq_cmd, NULL)) {
-        kfree(ctrl);
-        return;
+    for (;;) {
+        memset(id_buf, 0, 4096u);
+        nvme_sqe_t id_list_cmd;
+        memset(&id_list_cmd, 0, sizeof(id_list_cmd));
+        id_list_cmd.opcode = NVME_ADMIN_IDENTIFY;
+        id_list_cmd.nsid = last_nsid;
+        id_list_cmd.prp1 = ctrl->id_pa;
+        id_list_cmd.cdw10 = 2u; /* CNS = 2 (Active Namespace List) */
+        if (!nvme_admin_cmd(ctrl, &id_list_cmd, NULL)) {
+            break;
+        }
+        cns2_ok = true;
+        const uint32_t *list = (const uint32_t *)id_buf;
+        size_t page_count = 0u;
+        uint32_t page_last = last_nsid;
+        while (page_count < 1024u && list[page_count] != 0u) {
+            uint32_t nsid = list[page_count];
+            if (nsid <= page_last) break; /* Guard against non-increasing emulator responses */
+            if (!kgrow_array((void **)&active_nsids, &ns_cap, ns_found + 1u, sizeof(uint32_t), 16u)) {
+                kfree(active_nsids);
+                nvme_free_ctrl(ctrl);
+                return;
+            }
+            active_nsids[ns_found++] = nsid;
+            page_last = nsid;
+            page_count++;
+        }
+        if (page_count < 1024u || page_last <= last_nsid) {
+            break;
+        }
+        last_nsid = page_last;
     }
 
-    /* Create I/O Submission Queue (QID=1, CQID=1) */
-    nvme_sqe_t sq_cmd;
-    memset(&sq_cmd, 0, sizeof(sq_cmd));
-    sq_cmd.opcode = NVME_ADMIN_CREATE_IOSQ;
-    sq_cmd.prp1 = (uint64_t)(uintptr_t)ctrl->iosq;
-    sq_cmd.cdw10 = ((NVME_IO_Q_DEPTH - 1u) << 16) | 1u;
-    sq_cmd.cdw11 = (1u << 16) | 1u; /* CQID=1, PC=1 */
-    if (!nvme_admin_cmd(ctrl, &sq_cmd, NULL)) {
-        kfree(ctrl);
-        return;
-    }
-    ctrl->io_queues_ready = true;
-
-    for (uint32_t nsid = 1u; nsid <= nn; nsid++) {
+    size_t iter_total = cns2_ok ? ns_found : (size_t)nn;
+    for (size_t ni = 0u; ni < iter_total; ni++) {
+        uint32_t nsid = cns2_ok ? active_nsids[ni] : (uint32_t)(ni + 1u);
         memset(id_buf, 0, 4096u);
         nvme_sqe_t id_ns_cmd;
         memset(&id_ns_cmd, 0, sizeof(id_ns_cmd));
         id_ns_cmd.opcode = NVME_ADMIN_IDENTIFY;
         id_ns_cmd.nsid = nsid;
-        id_ns_cmd.prp1 = (uint64_t)(uintptr_t)id_buf;
+        id_ns_cmd.prp1 = ctrl->id_pa;
         id_ns_cmd.cdw10 = 0u; /* CNS = 0 (Namespace) */
         if (!nvme_admin_cmd(ctrl, &id_ns_cmd, NULL)) continue;
 
@@ -509,9 +641,9 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
         ns->sector_size = sector_size;
         ns->total_sectors = nsze;
 
-        char *name = (char *)kmalloc(24u);
+        char *name = (char *)kmalloc(32u);
         if (name) {
-            snprintf(name, 24u, "nvme%un%u", s_nvme_ns_count, nsid);
+            snprintf(name, 32u, "nvme%un%u", s_nvme_ns_count, nsid);
         }
         bdev->name = name ? name : "nvme0n1";
         bdev->total_sectors = nsze;
@@ -529,6 +661,7 @@ static void nvme_probe_pci_cb(const pci_device_t *dev, void *user_data) {
             kfree(ns);
         }
     }
+    if (active_nsids) kfree(active_nsids);
 }
 
 void nvme_init(void) {

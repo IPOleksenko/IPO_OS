@@ -15,9 +15,193 @@ static uint64_t total_usable_ram = 0;
 static e820_entry_t *s_raw_e820_entries = NULL;
 static uint32_t s_raw_e820_count = 0;
 static uint32_t s_raw_e820_capacity = 0;
+static ipo_paddr_t memory_pointer_ceiling(void);
+
 static const ipo_boot_handover_t *s_boot_handover = NULL;
+extern char _kernel_bss_end[];
+
+static bool s_layout_ready = false;
+static ipo_paddr_t s_kmalloc_base = 0u;
+static ipo_size_t s_kmalloc_cap = 0u;
+static ipo_paddr_t s_pool_floor = 0u;
 
 #define MEMORY_PAGE_SIZE 4096u
+#define MEMORY_PROC_HEAP_START 0x00800000ULL
+#define MEMORY_PROC_RESERVE_CAP (56ULL * 1024ULL * 1024ULL)
+#define MEMORY_KMALLOC_PRIMARY_CAP (64ULL * 1024ULL * 1024ULL)
+
+static bool memory_read_boot_source(bool *out_have_e820, const e820_entry_t **out_entries,
+                                    uint32_t *out_count, uint64_t *out_ptr_val,
+                                    uint64_t *out_fallback_ram) {
+    if (s_boot_handover &&
+        s_boot_handover->magic == IPO_BOOT_HANDOVER_SIG_U64 &&
+        s_boot_handover->e820_count > 0u &&
+        s_boot_handover->e820_table_paddr != 0u) {
+        *out_have_e820 = true;
+        *out_count = s_boot_handover->e820_count;
+        *out_ptr_val = s_boot_handover->e820_table_paddr;
+        *out_entries = (const e820_entry_t *)(uintptr_t)s_boot_handover->e820_table_paddr;
+        *out_fallback_ram = s_boot_handover->total_usable_ram;
+        return true;
+    }
+
+    uint32_t magic = *(volatile uint32_t *)(uintptr_t)E820_MAGIC_ADDR;
+    uint32_t raw_count = *(volatile uint32_t *)(uintptr_t)E820_COUNT_ADDR;
+    uint64_t ptr_val = ((uint64_t)*(volatile uint32_t *)(uintptr_t)(E820_PTR_ADDR + 4)) << 32 |
+                       (uint64_t)*(volatile uint32_t *)(uintptr_t)E820_PTR_ADDR;
+    uint64_t fallback_ram = ((uint64_t)*(volatile uint32_t *)(uintptr_t)E820_RAM_HIGH_ADDR << 32) |
+                            (uint64_t)*(volatile uint32_t *)(uintptr_t)E820_RAM_LOW_ADDR;
+    *out_count = raw_count;
+    *out_ptr_val = ptr_val;
+    *out_fallback_ram = fallback_ram;
+    if (magic == E820_MAGIC_VAL && raw_count > 0u && ptr_val != 0u) {
+        *out_have_e820 = true;
+        *out_entries = (const e820_entry_t *)(uintptr_t)ptr_val;
+    } else {
+        *out_have_e820 = false;
+        *out_entries = NULL;
+    }
+    return true;
+}
+
+static uint64_t memory_align_up_u64(uint64_t v, uint64_t align) {
+    uint64_t rem = v % align;
+    if (rem == 0ULL) return v;
+    if (v > UINT64_MAX - (align - rem)) return UINT64_MAX;
+    return v + (align - rem);
+}
+
+static uint64_t memory_align_down_u64(uint64_t v, uint64_t align) {
+    return v - (v % align);
+}
+
+static void memory_find_largest_usable_span(bool have_e820, const e820_entry_t *entries,
+                                            uint32_t raw_count, uint64_t fallback_ram,
+                                            uint64_t min_base, uint64_t max_ptr_addr,
+                                            uint64_t *out_start, uint64_t *out_end) {
+    uint64_t best_s = 0ULL, best_e = 0ULL;
+    if (!have_e820 || !entries || raw_count == 0u) {
+        uint64_t end = (fallback_ram > max_ptr_addr) ? max_ptr_addr : fallback_ram;
+        end = memory_align_down_u64(end, MEMORY_PAGE_SIZE);
+        uint64_t start = memory_align_up_u64(min_base, MEMORY_PAGE_SIZE);
+        if (end > start) {
+            best_s = start;
+            best_e = end;
+        }
+        *out_start = best_s;
+        *out_end = best_e;
+        return;
+    }
+
+    for (uint32_t i = 0u; i < raw_count; i++) {
+        if (entries[i].type != E820_TYPE_USABLE || entries[i].length == 0ULL) continue;
+        uint64_t s = entries[i].base;
+        uint64_t e = (entries[i].length > UINT64_MAX - s) ? UINT64_MAX : (s + entries[i].length);
+        if (e > max_ptr_addr) e = max_ptr_addr;
+        if (e <= min_base) continue;
+        if (s < min_base) s = min_base;
+
+        bool merged;
+        do {
+            merged = false;
+            for (uint32_t j = 0u; j < raw_count; j++) {
+                if (entries[j].type != E820_TYPE_USABLE || entries[j].length == 0ULL) continue;
+                uint64_t js = entries[j].base;
+                uint64_t je = (entries[j].length > UINT64_MAX - js) ? UINT64_MAX : (js + entries[j].length);
+                if (je > max_ptr_addr) je = max_ptr_addr;
+                if (js <= e && je > e) {
+                    e = je;
+                    merged = true;
+                }
+            }
+        } while (merged);
+
+        uint64_t as = memory_align_up_u64(s, MEMORY_PAGE_SIZE);
+        uint64_t ae = memory_align_down_u64(e, MEMORY_PAGE_SIZE);
+        if (ae > as && (ae - as) > (best_e - best_s)) {
+            best_s = as;
+            best_e = ae;
+        }
+    }
+    *out_start = best_s;
+    *out_end = best_e;
+}
+
+/* Compute dynamic kernel heap and page-pool boundaries straight from bios RAM map
+ * without allocating memory, eliminating hardcoded 64 MiB / 128 MiB RAM floors. */
+static void memory_map_ensure_layout(void) {
+    if (s_layout_ready) return;
+
+    bool have_e820 = false;
+    const e820_entry_t *entries = NULL;
+    uint32_t raw_count = 0u;
+    uint64_t ptr_val = 0ULL;
+    uint64_t fallback_ram = 0ULL;
+    memory_read_boot_source(&have_e820, &entries, &raw_count, &ptr_val, &fallback_ram);
+
+    const uint64_t max_ptr_addr = (uint64_t)memory_pointer_ceiling();
+    uint64_t kernel_end = memory_align_up_u64((uint64_t)(uintptr_t)_kernel_bss_end, MEMORY_PAGE_SIZE);
+    uint64_t low_floor = (kernel_end > 0x00500000ULL) ? kernel_end : 0x00500000ULL;
+
+    uint64_t span_s = 0ULL, span_e = 0ULL;
+    bool above_proc_heap = true;
+    memory_find_largest_usable_span(have_e820, entries, raw_count, fallback_ram,
+                                    MEMORY_PROC_HEAP_START, max_ptr_addr, &span_s, &span_e);
+    if (span_e <= span_s || (span_e - span_s) < (MEMORY_PAGE_SIZE * 16ULL)) {
+        above_proc_heap = false;
+        memory_find_largest_usable_span(have_e820, entries, raw_count, fallback_ram,
+                                        low_floor, max_ptr_addr, &span_s, &span_e);
+    }
+
+    if (span_e <= span_s) {
+        s_kmalloc_base = 0u;
+        s_kmalloc_cap = 0u;
+        s_pool_floor = (ipo_paddr_t)low_floor;
+        s_layout_ready = true;
+        return;
+    }
+
+    uint64_t span_len = span_e - span_s;
+    uint64_t proc_reserve = 0ULL;
+    if (above_proc_heap && span_s == MEMORY_PROC_HEAP_START) {
+        proc_reserve = span_len / 4ULL;
+        if (proc_reserve > MEMORY_PROC_RESERVE_CAP) {
+            proc_reserve = MEMORY_PROC_RESERVE_CAP;
+        }
+        proc_reserve = memory_align_down_u64(proc_reserve, MEMORY_PAGE_SIZE);
+    }
+
+    uint64_t km_base = span_s + proc_reserve;
+    uint64_t after_proc = (span_e > km_base) ? (span_e - km_base) : 0ULL;
+    uint64_t km_cap = after_proc / 3ULL;
+    if (km_cap > MEMORY_KMALLOC_PRIMARY_CAP) {
+        km_cap = MEMORY_KMALLOC_PRIMARY_CAP;
+    }
+    km_cap = memory_align_down_u64(km_cap, MEMORY_PAGE_SIZE);
+    if (km_cap > (uint64_t)SIZE_MAX) {
+        km_cap = memory_align_down_u64((uint64_t)SIZE_MAX, MEMORY_PAGE_SIZE);
+    }
+
+    s_kmalloc_base = (ipo_paddr_t)km_base;
+    s_kmalloc_cap = (ipo_size_t)km_cap;
+    s_pool_floor = (ipo_paddr_t)(km_base + km_cap);
+    s_layout_ready = true;
+}
+
+ipo_paddr_t memory_map_get_kmalloc_base(void) {
+    memory_map_ensure_layout();
+    return s_kmalloc_base;
+}
+
+ipo_size_t memory_map_get_kmalloc_capacity(void) {
+    memory_map_ensure_layout();
+    return s_kmalloc_cap;
+}
+
+ipo_paddr_t memory_map_get_pool_base(void) {
+    memory_map_ensure_layout();
+    return s_pool_floor;
+}
 
 typedef struct reusable_frame {
     struct reusable_frame *next;
@@ -141,35 +325,19 @@ void memory_map_init(void) {
     uint64_t ptr_val = 0u;
     uint64_t fallback_ram = 0u;
     bool have_e820 = false;
+    const e820_entry_t *entries = NULL;
 
-    if (s_boot_handover &&
-        s_boot_handover->magic == IPO_BOOT_HANDOVER_SIG_U64 &&
-        s_boot_handover->e820_count > 0u &&
-        s_boot_handover->e820_table_paddr != 0u) {
-        have_e820 = true;
-        raw_count = s_boot_handover->e820_count;
-        ptr_val = s_boot_handover->e820_table_paddr;
-        fallback_ram = s_boot_handover->total_usable_ram;
-    } else {
-        uint32_t magic = *(volatile uint32_t *)(uintptr_t)E820_MAGIC_ADDR;
-        raw_count = *(volatile uint32_t *)(uintptr_t)E820_COUNT_ADDR;
-        ptr_val = ((uint64_t)*(volatile uint32_t *)(uintptr_t)(E820_PTR_ADDR + 4)) << 32 |
-                  (uint64_t)*(volatile uint32_t *)(uintptr_t)E820_PTR_ADDR;
-        fallback_ram = *(volatile uint32_t *)(uintptr_t)E820_RAM_LOW_ADDR;
-        if (magic == E820_MAGIC_VAL && raw_count > 0u && ptr_val != 0u) {
-            have_e820 = true;
-        }
-    }
+    memory_read_boot_source(&have_e820, &entries, &raw_count, &ptr_val, &fallback_ram);
+    memory_map_ensure_layout();
 
     region_count = 0u;
     total_usable_ram = 0u;
     s_raw_e820_count = 0u;
 
     const ipo_paddr_t max_ptr_addr = memory_pointer_ceiling();
+    const ipo_paddr_t pool_floor = s_pool_floor;
 
-    if (have_e820) {
-        const e820_entry_t *entries = (const e820_entry_t *)(uintptr_t)ptr_val;
-
+    if (have_e820 && entries) {
         printf("[mem] BIOS E820 Memory Map: %u entries at 0x%llx\n",
                raw_count, (unsigned long long)ptr_val);
 
@@ -181,25 +349,41 @@ void memory_map_init(void) {
 
             if (len == 0u) continue;
 
-            char *entry_sz = format_size_kib_exact_dynamic(len);
-            printf("[mem]   Entry %u: 0x%llx - 0x%llx (%s) [%s]\n",
+            uint64_t kib = len / 1024ULL;
+            char kib_buf[32];
+            size_t kpos = 0u;
+            if (kib == 0ULL) {
+                kib_buf[kpos++] = '0';
+            } else {
+                char rev[32];
+                size_t rpos = 0u;
+                uint64_t v = kib;
+                while (v > 0ULL && rpos < sizeof(rev)) {
+                    rev[rpos++] = (char)('0' + (v % 10ULL));
+                    v /= 10ULL;
+                }
+                while (rpos > 0u) {
+                    kib_buf[kpos++] = rev[--rpos];
+                }
+            }
+            kib_buf[kpos] = '\0';
+            printf("[mem]   Entry %u: 0x%llx - 0x%llx (%s KiB) [%s]\n",
                    i, (unsigned long long)base, (unsigned long long)(base + len),
-                   entry_sz ? entry_sz : "0 KiB", memory_map_e820_type_name(type));
-            if (entry_sz) kfree(entry_sz);
+                   kib_buf, memory_map_e820_type_name(type));
 
             if (type == E820_TYPE_USABLE) {
                 total_usable_ram += len;
 
-                /* Keep memory above 128 MiB (0x08000000) for the page/DMA pool */
-                if (base >= 0x08000000ull && base < max_ptr_addr) {
+                /* Dynamic split: reserve below pool_floor for kernel/process/kmalloc primary arena. */
+                if (base >= pool_floor && base < max_ptr_addr) {
                     uint64_t usable_len = len;
                     if (usable_len > max_ptr_addr - base) {
                         usable_len = max_ptr_addr - base;
                     }
                     memory_map_add_region(base, usable_len, 0u, true);
-                } else if (base < 0x08000000ull && len > 0x08000000ull - base) {
-                    ipo_paddr_t start = 0x08000000ull;
-                    uint64_t usable_len = (base + len) - 0x08000000ull;
+                } else if (base < pool_floor && len > pool_floor - base) {
+                    ipo_paddr_t start = pool_floor;
+                    uint64_t usable_len = (base + len) - pool_floor;
                     if (usable_len > max_ptr_addr - start) {
                         usable_len = max_ptr_addr - start;
                     }
@@ -211,10 +395,10 @@ void memory_map_init(void) {
         printf("[mem] Fallback memory detection: %llu bytes\n", (unsigned long long)fallback_ram);
         total_usable_ram = fallback_ram;
 
-        if (total_usable_ram > 0x08000000ull) {
+        if (total_usable_ram > pool_floor) {
             uint64_t clamped = (total_usable_ram > max_ptr_addr) ? max_ptr_addr : total_usable_ram;
-            uint64_t sz = clamped - 0x08000000ull;
-            memory_map_add_region(0x08000000ull, sz, 0u, true);
+            uint64_t sz = clamped - pool_floor;
+            memory_map_add_region(pool_floor, sz, 0u, true);
         }
     }
 
@@ -224,6 +408,10 @@ void memory_map_init(void) {
            (unsigned long long)total_usable_ram,
            region_count);
     if (total_mib_str) kfree(total_mib_str);
+    serial_printf("[mem] Dynamic split: kmalloc=0x%llx (+0x%llx B), page_pool=0x%llx+\n",
+                  (unsigned long long)s_kmalloc_base,
+                  (unsigned long long)s_kmalloc_cap,
+                  (unsigned long long)s_pool_floor);
     for (uint32_t r = 0u; r < region_count; r++) {
         char *pool_sz_str = format_size_mib_exact_dynamic((uint64_t)regions[r].size);
         char *pool_used_str = format_size_mib_exact_dynamic((uint64_t)regions[r].used);
@@ -259,8 +447,11 @@ void *memory_map_alloc(ipo_size_t size, ipo_size_t alignment) {
     if (alignment == 0u) alignment = 16u;
 
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_memory_map_lock);
-
-    if (region_count == 0u) memory_map_init();
+    if (region_count == 0u) {
+        spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+        memory_map_init();
+        irq_flags = spin_lock_irqsave(&s_memory_map_lock);
+    }
 
     const ipo_paddr_t max_ptr_addr = memory_pointer_ceiling();
 
@@ -289,6 +480,152 @@ void *memory_map_alloc(ipo_size_t size, ipo_size_t alignment) {
 
     spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
     return NULL;
+}
+
+typedef struct {
+    ipo_paddr_t base;
+    ipo_paddr_t end;
+} low_alloc_range_t;
+
+static low_alloc_range_t *s_low_allocs = NULL;
+static uint32_t s_low_alloc_count = 0u;
+static uint32_t s_low_alloc_cap = 0u;
+
+/* Allocate physically contiguous RAM strictly below max_addr (e.g. 16 MiB for ISA DMA)
+ * without crossing a power-of-2 boundary (e.g. 128 KiB), avoiding kernel image and BSP stack. */
+void *memory_map_alloc_low(ipo_size_t size, ipo_size_t alignment, ipo_paddr_t max_addr, ipo_size_t boundary) {
+    if (size == 0u || max_addr == 0u) return NULL;
+    if (alignment == 0u) alignment = MEMORY_PAGE_SIZE;
+
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_memory_map_lock);
+    if (s_raw_e820_count == 0u) {
+        spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+        return NULL;
+    }
+
+    ipo_paddr_t kernel_end = ((ipo_paddr_t)(uintptr_t)_kernel_bss_end + MEMORY_PAGE_SIZE - 1u) & ~(ipo_paddr_t)(MEMORY_PAGE_SIZE - 1u);
+    if (kernel_end < 0x00200000ULL) kernel_end = 0x00200000ULL;
+    const ipo_paddr_t bsp_stk_lo = 0x004FC000ULL;
+    const ipo_paddr_t bsp_stk_hi = 0x00500000ULL;
+    /* Keep ISA DMA strictly below process/kmalloc heap arenas */
+    ipo_paddr_t dma_cap = MEMORY_PROC_HEAP_START;
+    if (s_kmalloc_base > 0u && s_kmalloc_base < dma_cap) dma_cap = s_kmalloc_base;
+    if (max_addr > dma_cap) max_addr = dma_cap;
+    const ipo_paddr_t ptr_ceil = memory_pointer_ceiling();
+    if (max_addr > ptr_ceil) max_addr = ptr_ceil;
+
+    for (;;) {
+        for (uint32_t i = 0u; i < s_raw_e820_count; i++) {
+            if (s_raw_e820_entries[i].type != E820_TYPE_USABLE) continue;
+            ipo_paddr_t r_base = s_raw_e820_entries[i].base;
+            ipo_paddr_t r_end  = r_base + s_raw_e820_entries[i].length;
+            if (r_end < r_base) r_end = ptr_ceil;
+            if (r_base < kernel_end) r_base = kernel_end;
+            if (r_end > max_addr) r_end = max_addr;
+            if (r_end <= r_base || r_end - r_base < (ipo_paddr_t)size) continue;
+
+            ipo_paddr_t cand = r_base;
+            while (cand < r_end && (ipo_paddr_t)size <= r_end - cand) {
+                ipo_paddr_t rem = cand % (ipo_paddr_t)alignment;
+                if (rem != 0u) {
+                    ipo_paddr_t step = (ipo_paddr_t)alignment - rem;
+                    if (step > r_end - cand) break;
+                    cand += step;
+                    continue;
+                }
+                if (boundary > 0u) {
+                    ipo_paddr_t b_start = cand / (ipo_paddr_t)boundary;
+                    ipo_paddr_t b_end = (cand + (ipo_paddr_t)size - 1u) / (ipo_paddr_t)boundary;
+                    if (b_start != b_end) {
+                        ipo_paddr_t next_b = (b_start + 1u) * (ipo_paddr_t)boundary;
+                        if (next_b <= cand || next_b >= r_end) break;
+                        cand = next_b;
+                        continue;
+                    }
+                }
+                ipo_paddr_t cand_end = cand + (ipo_paddr_t)size;
+                if (cand < bsp_stk_hi && cand_end > bsp_stk_lo) {
+                    cand = bsp_stk_hi;
+                    continue;
+                }
+                bool overlap = false;
+                for (uint32_t j = 0u; j < s_low_alloc_count; j++) {
+                    if (cand < s_low_allocs[j].end && cand_end > s_low_allocs[j].base) {
+                        cand = s_low_allocs[j].end;
+                        overlap = true;
+                        break;
+                    }
+                }
+                if (overlap) continue;
+
+                /* Grow tracking array outside s_memory_map_lock to avoid lock-order inversion with kmalloc */
+                if (s_low_alloc_count >= s_low_alloc_cap) {
+                    uint32_t want_cap = (s_low_alloc_cap == 0u) ? 8u : (s_low_alloc_cap * 2u);
+                    if (want_cap > s_low_alloc_cap && want_cap <= (UINT32_MAX / sizeof(low_alloc_range_t))) {
+                        spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+                        low_alloc_range_t *new_arr = (low_alloc_range_t *)kmalloc((size_t)want_cap * sizeof(low_alloc_range_t));
+                        irq_flags = spin_lock_irqsave(&s_memory_map_lock);
+                        if (new_arr) {
+                            if (want_cap > s_low_alloc_cap) {
+                                if (s_low_allocs && s_low_alloc_count > 0u) {
+                                    memcpy(new_arr, s_low_allocs, (size_t)s_low_alloc_count * sizeof(low_alloc_range_t));
+                                }
+                                low_alloc_range_t *old_arr = s_low_allocs;
+                                s_low_allocs = new_arr;
+                                s_low_alloc_cap = want_cap;
+                                if (old_arr) {
+                                    spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+                                    kfree(old_arr);
+                                    irq_flags = spin_lock_irqsave(&s_memory_map_lock);
+                                }
+                            } else {
+                                spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+                                kfree(new_arr);
+                                irq_flags = spin_lock_irqsave(&s_memory_map_lock);
+                            }
+                            /* Re-scan because s_low_allocs may have changed while unlocked */
+                            goto rescan_low;
+                        }
+                    }
+                }
+                if (s_low_alloc_count >= s_low_alloc_cap) {
+                    spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+                    return NULL;
+                }
+                s_low_allocs[s_low_alloc_count].base = cand;
+                s_low_allocs[s_low_alloc_count].end  = cand_end;
+                s_low_alloc_count++;
+                spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+                return (void *)(uintptr_t)cand;
+            }
+        }
+        break;
+    rescan_low:
+        continue;
+    }
+
+    spin_unlock_irqrestore(&s_memory_map_lock, irq_flags);
+    return NULL;
+}
+
+/* Allocate physically contiguous pages tracked in s_frame_bitmap so memory_page_free() reclaims them. */
+void *memory_pages_alloc_contiguous(ipo_size_t size, ipo_size_t alignment) {
+    if (size == 0u || size > SIZE_MAX - (MEMORY_PAGE_SIZE - 1u)) return NULL;
+    ipo_size_t aligned_size = (size + MEMORY_PAGE_SIZE - 1u) & ~(ipo_size_t)(MEMORY_PAGE_SIZE - 1u);
+    if (alignment < MEMORY_PAGE_SIZE) alignment = MEMORY_PAGE_SIZE;
+
+    void *ptr = memory_map_alloc(aligned_size, alignment);
+    if (!ptr) return NULL;
+
+    ipo_reg_t irq_flags = spin_lock_irqsave(&s_frame_lock);
+    ipo_paddr_t base = (ipo_paddr_t)(uintptr_t)ptr;
+    ipo_size_t pages = aligned_size / MEMORY_PAGE_SIZE;
+    for (ipo_size_t p = 0u; p < pages; p++) {
+        uint64_t fidx = (uint64_t)(base + p * MEMORY_PAGE_SIZE) / MEMORY_PAGE_SIZE;
+        (void)memory_frame_set_allocated(fidx, true);
+    }
+    spin_unlock_irqrestore(&s_frame_lock, irq_flags);
+    return ptr;
 }
 
 void *memory_page_alloc(void) {
@@ -382,7 +719,8 @@ bool memory_map_is_valid_ram(ipo_paddr_t addr, ipo_size_t len) {
         }
     }
 
-    if (addr >= 0x10000ull && req_end <= 0x08000000ull) {
+    memory_map_ensure_layout();
+    if (addr >= 0x10000ull && req_end <= s_pool_floor) {
         if (req_end > 0x000A0000ull && addr < 0x00100000ull) {
             return false;
         }

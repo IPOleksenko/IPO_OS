@@ -637,7 +637,7 @@ bool ipc_stream_is_locked(void) {
 }
 
 void ipc_stream_force_unlock(void) {
-    spin_unlock(&ipc_stream_lock);
+    /* Never blindly break another CPU's active ipc_stream_lock on cross-core crash. */
 }
 
 void ipc_stream_kernel_notify(uint32_t recipient_pid, uint32_t event,

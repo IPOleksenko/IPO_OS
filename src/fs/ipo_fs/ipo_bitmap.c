@@ -46,6 +46,53 @@ bool bitmap_set(uint64_t bitmap_start, uint64_t bit_index, bool value) {
     return ok;
 }
 
+bool bitmap_clear_range(uint64_t bitmap_start, uint64_t start_bit, uint64_t count) {
+    if (count == 0ULL) return true;
+    uint8_t *buf = (uint8_t *)kmalloc(IPO_FS_BLOCK_SIZE);
+    if (!buf) return false;
+    const uint64_t bits_per_blk = (uint64_t)IPO_FS_BLOCK_SIZE * 8ULL;
+    uint64_t cur = start_bit;
+    uint64_t rem = count;
+    bool all_ok = true;
+    while (rem > 0ULL) {
+        uint64_t blk_idx = cur / bits_per_blk;
+        uint64_t off_in_blk = cur % bits_per_blk;
+        uint64_t take = bits_per_blk - off_in_blk;
+        if (take > rem) take = rem;
+        uint64_t lba = bitmap_start + blk_idx;
+        if (off_in_blk == 0ULL && take == bits_per_blk) {
+            memset(buf, 0, IPO_FS_BLOCK_SIZE);
+            if (!bitmap_block_io(lba, buf, true)) all_ok = false;
+        } else {
+            if (!bitmap_block_io(lba, buf, false)) {
+                all_ok = false;
+            } else {
+                uint64_t b = off_in_blk;
+                uint64_t left = take;
+                while (left > 0ULL && (b & 7ULL) != 0ULL) {
+                    buf[b >> 3] &= (uint8_t)~(1u << (b & 7ULL));
+                    b++; left--;
+                }
+                if (left >= 8ULL) {
+                    uint64_t whole_bytes = left >> 3;
+                    memset(buf + (b >> 3), 0, (size_t)whole_bytes);
+                    b += whole_bytes << 3;
+                    left &= 7ULL;
+                }
+                while (left > 0ULL) {
+                    buf[b >> 3] &= (uint8_t)~(1u << (b & 7ULL));
+                    b++; left--;
+                }
+                if (!bitmap_block_io(lba, buf, true)) all_ok = false;
+            }
+        }
+        cur += take;
+        rem -= take;
+    }
+    kfree(buf);
+    return all_ok;
+}
+
 static inline uint32_t popcount32(uint32_t x) {
     x = x - ((x >> 1) & 0x55555555u);
     x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);

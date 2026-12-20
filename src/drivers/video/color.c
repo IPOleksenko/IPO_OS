@@ -38,7 +38,8 @@ static double color_fabs(double x) {
 }
 
 static double color_clamp01(double x) {
-    if (x <= 0.0) return 0.0;
+    /* NaN-safe: !(x > 0.0) catches NaN and returns 0.0 instead of indexing LUTs with INT_MIN. */
+    if (!(x > 0.0)) return 0.0;
     if (x >= 1.0) return 1.0;
     return x;
 }
@@ -115,13 +116,25 @@ static double color_pow(double a, double b) {
     return color_exp(b * color_log(a));
 }
 
+static volatile int s_color_lut_lock = 0;
+
 static void ensure_color_luts(void) {
-    if (s_color_luts_ready) return;
+    if (__atomic_load_n(&s_color_luts_ready, __ATOMIC_ACQUIRE)) return;
+    while (__atomic_test_and_set(&s_color_lut_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+    if (s_color_luts_ready) {
+        __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
+        return;
+    }
     if (!s_srgb8_to_lin_lut) s_srgb8_to_lin_lut = (double *)kmalloc(256u * sizeof(double));
     if (!s_srgb10_to_lin_lut) s_srgb10_to_lin_lut = (double *)kmalloc(1024u * sizeof(double));
     if (!s_lin12_to_srgb8_lut) s_lin12_to_srgb8_lut = (uint8_t *)kmalloc(4096u * sizeof(uint8_t));
     if (!s_lin12_to_srgb10_lut) s_lin12_to_srgb10_lut = (uint16_t *)kmalloc(4096u * sizeof(uint16_t));
-    if (!s_srgb8_to_lin_lut || !s_srgb10_to_lin_lut || !s_lin12_to_srgb8_lut || !s_lin12_to_srgb10_lut) return;
+    if (!s_srgb8_to_lin_lut || !s_srgb10_to_lin_lut || !s_lin12_to_srgb8_lut || !s_lin12_to_srgb10_lut) {
+        __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
+        return;
+    }
     for (int i = 0; i < 256; i++) {
         double v = (double)i / 255.0;
         s_srgb8_to_lin_lut[i] = ipo_tf_to_linear(IPO_TF_SRGB, v, 100.0);
@@ -140,7 +153,8 @@ static void ensure_color_luts(void) {
         if (q10 < 0) q10 = 0; else if (q10 > 1023) q10 = 1023;
         s_lin12_to_srgb10_lut[i] = (uint16_t)q10;
     }
-    s_color_luts_ready = true;
+    __atomic_store_n(&s_color_luts_ready, true, __ATOMIC_RELEASE);
+    __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
 }
 
 uint16_t ipo_f64_to_f16(double v) {
@@ -842,7 +856,7 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
         }
     }
 
-    if (srgb_std) {
+    if (srgb_std && s_color_luts_ready) {
         switch (fmt->format_id) {
             case IPO_COLOR_FMT_XRGB8888:
             case IPO_COLOR_FMT_ARGB8888: {
@@ -989,7 +1003,7 @@ void ipo_color_pack_rgba64f(const ipo_pixel_format_t *fmt, void *pixel_ptr, ipo_
         }
     }
 
-    if (srgb_std) {
+    if (srgb_std && s_color_luts_ready) {
         switch (fmt->format_id) {
             case IPO_COLOR_FMT_XRGB8888:
             case IPO_COLOR_FMT_ARGB8888: {
@@ -1052,7 +1066,8 @@ void ipo_color_pack_rgba64f(const ipo_pixel_format_t *fmt, void *pixel_ptr, ipo_
 
     ipo_rgba64f_t encoded = ipo_rgba64f_from_linear(val, fmt);
     uint8_t *p = (uint8_t *)pixel_ptr;
-    memset(p, 0, fmt->bytes_per_pixel);
+    size_t px_bytes = fmt->bytes_per_pixel ? (size_t)fmt->bytes_per_pixel : (((size_t)fmt->bpp + 7u) >> 3);
+    if (px_bytes > 0u) memset(p, 0, px_bytes);
     for (uint32_t i = 0u; i < fmt->num_channels; i++) {
         const ipo_channel_desc_t *ch = &fmt->channels[i];
         double v = 0.0;
@@ -1111,8 +1126,104 @@ void ipo_color_convert_scanline(const ipo_pixel_format_t *src_fmt, const void *s
         return;
     }
 
+    /* Fast integer scanline paths for common SDR formats -> XRGB8888 / ARGB8888 (avoid x87 double pipeline) */
+    if (tonemap == IPO_TONEMAP_NONE &&
+        (dst_fmt->format_id == IPO_COLOR_FMT_XRGB8888 || dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888) &&
+        dst_fmt->transfer_fn == IPO_TF_SRGB && dst_fmt->color_space == IPO_CS_SRGB &&
+        src_fmt->transfer_fn == IPO_TF_SRGB && src_fmt->color_space == IPO_CS_SRGB) {
+        bool dst_a = (dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888);
+        uint32_t *d = (uint32_t *)dst_row;
+        if (src_fmt->format_id == IPO_COLOR_FMT_ARGB8888 || src_fmt->format_id == IPO_COLOR_FMT_XRGB8888) {
+            const uint32_t *s = (const uint32_t *)src_row;
+            if (!dst_a) {
+                for (uint32_t i = 0u; i < pixel_count; i++) d[i] = s[i] | 0xFF000000u;
+            } else if (src_fmt->format_id == IPO_COLOR_FMT_XRGB8888) {
+                for (uint32_t i = 0u; i < pixel_count; i++) d[i] = s[i] | 0xFF000000u;
+            } else {
+                memcpy(d, s, (size_t)pixel_count * 4u);
+            }
+            return;
+        }
+        if (src_fmt->format_id == IPO_COLOR_FMT_RGBA8888) {
+            const uint32_t *s = (const uint32_t *)src_row;
+            for (uint32_t i = 0u; i < pixel_count; i++) {
+                uint32_t p = s[i];
+                uint32_t r = p & 0xFFu;
+                uint32_t g = (p >> 8) & 0xFFu;
+                uint32_t b = (p >> 16) & 0xFFu;
+                uint32_t a = dst_a ? ((p >> 24) & 0xFFu) : 0xFFu;
+                d[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            return;
+        }
+        if (src_fmt->format_id == IPO_COLOR_FMT_RGB888) {
+            const uint8_t *s = (const uint8_t *)src_row;
+            for (uint32_t i = 0u; i < pixel_count; i++) {
+                /* Match little-endian 24-bit RGB888 layout (p[0]=B, p[1]=G, p[2]=R) used by unpack/pack */
+                d[i] = 0xFF000000u | ((uint32_t)s[i * 3u + 2u] << 16) |
+                       ((uint32_t)s[i * 3u + 1u] << 8) | s[i * 3u];
+            }
+            return;
+        }
+        if (src_fmt->format_id == IPO_COLOR_FMT_RGB565) {
+            const uint16_t *s = (const uint16_t *)src_row;
+            for (uint32_t i = 0u; i < pixel_count; i++) {
+                uint32_t p = s[i];
+                uint32_t r = (p >> 11) & 0x1Fu; r = (r << 3) | (r >> 2);
+                uint32_t g = (p >> 5) & 0x3Fu;  g = (g << 2) | (g >> 4);
+                uint32_t b = p & 0x1Fu;         b = (b << 3) | (b >> 2);
+                d[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+            return;
+        }
+        if (src_fmt->format_id == IPO_COLOR_FMT_RGB555) {
+            const uint16_t *s = (const uint16_t *)src_row;
+            for (uint32_t i = 0u; i < pixel_count; i++) {
+                uint32_t p = s[i];
+                uint32_t r = (p >> 10) & 0x1Fu; r = (r << 3) | (r >> 2);
+                uint32_t g = (p >> 5) & 0x1Fu;  g = (g << 3) | (g >> 2);
+                uint32_t b = p & 0x1Fu;         b = (b << 3) | (b >> 2);
+                d[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+            return;
+        }
+    }
+
+    /* Fast path: RGBA32F (linear HDR) -> XRGB8888 / ARGB8888 */
+    if (s_color_luts_ready &&
+        src_fmt->format_id == IPO_COLOR_FMT_RGBA32F &&
+        src_fmt->transfer_fn == IPO_TF_LINEAR && src_fmt->color_space == IPO_CS_LINEAR_RGB &&
+        (dst_fmt->format_id == IPO_COLOR_FMT_XRGB8888 || dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888) &&
+        dst_fmt->transfer_fn == IPO_TF_SRGB && dst_fmt->color_space == IPO_CS_SRGB) {
+        const ipo_rgba32f_t *s = (const ipo_rgba32f_t *)src_row;
+        uint32_t *d = (uint32_t *)dst_row;
+        bool has_a = (dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888);
+        bool unpremul = (src_fmt->alpha_mode == IPO_ALPHA_PREMULTIPLIED &&
+                         dst_fmt->alpha_mode == IPO_ALPHA_STRAIGHT);
+        for (uint32_t i = 0u; i < pixel_count; i++) {
+            ipo_rgba64f_t c = { (double)s[i].r, (double)s[i].g, (double)s[i].b, (double)s[i].a };
+            if (unpremul && c.a > 1e-12 && c.a < 1.0) {
+                double inv_a = 1.0 / c.a;
+                c.r *= inv_a; c.g *= inv_a; c.b *= inv_a;
+            }
+            if (tonemap != IPO_TONEMAP_NONE) {
+                c = ipo_rgba64f_tonemap(c, tonemap, 1.0);
+            }
+            int ir = (int)(color_clamp01(c.r) * 4095.0 + 0.5);
+            int ig = (int)(color_clamp01(c.g) * 4095.0 + 0.5);
+            int ib = (int)(color_clamp01(c.b) * 4095.0 + 0.5);
+            uint32_t a8 = has_a ? (uint32_t)(color_clamp01(c.a) * 255.0 + 0.5) : 0xFFu;
+            d[i] = (a8 << 24) |
+                   ((uint32_t)s_lin12_to_srgb8_lut[ir] << 16) |
+                   ((uint32_t)s_lin12_to_srgb8_lut[ig] << 8) |
+                   (uint32_t)s_lin12_to_srgb8_lut[ib];
+        }
+        return;
+    }
+
     /* Fast path: RGBA64F (linear HDR) -> XRGB8888 / ARGB8888 */
-    if (src_fmt->format_id == IPO_COLOR_FMT_RGBA64F &&
+    if (s_color_luts_ready &&
+        src_fmt->format_id == IPO_COLOR_FMT_RGBA64F &&
         src_fmt->transfer_fn == IPO_TF_LINEAR && src_fmt->color_space == IPO_CS_LINEAR_RGB &&
         (dst_fmt->format_id == IPO_COLOR_FMT_XRGB8888 || dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888) &&
         dst_fmt->transfer_fn == IPO_TF_SRGB && dst_fmt->color_space == IPO_CS_SRGB) {

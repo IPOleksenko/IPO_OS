@@ -38,6 +38,7 @@
 #include <ioport.h>
 #include <arch/cpu_regs.h>
 
+static spinlock_t s_syscall_table_lock = {0};
 static ipo_syscall_handler_t *ipo_syscall_table = NULL;
 static ipo_uarg_t ipo_syscall_table_size = 0;
 
@@ -238,11 +239,15 @@ static int delete_shared_var(const char *name) {
 }
 
 void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler) {
+    ipo_reg_t tflags = spin_lock_irqsave(&s_syscall_table_lock);
     if (ipo_syscall_table == NULL || num >= ipo_syscall_table_size) {
         ipo_uarg_t new_size = ipo_syscall_table_size ? ipo_syscall_table_size : 64u;
         while (new_size <= num) {
             if (new_size > (((ipo_uarg_t)-1) / 2u)) {
-                if (num == ((ipo_uarg_t)-1)) return;
+                if (num == ((ipo_uarg_t)-1)) {
+                    spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
+                    return;
+                }
                 new_size = num + 1u;
                 break;
             }
@@ -250,6 +255,7 @@ void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler) {
         }
         size_t alloc_bytes = 0u;
         if (!ipo_size_mul_ok((size_t)new_size, sizeof(ipo_syscall_handler_t), &alloc_bytes)) {
+            spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
             return;
         }
 
@@ -257,6 +263,7 @@ void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler) {
             (ipo_syscall_handler_t *)kmalloc(alloc_bytes);
 
         if (new_table == NULL) {
+            spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
             return;
         }
 
@@ -277,19 +284,23 @@ void ipo_register_syscall(ipo_uarg_t num, ipo_syscall_handler_t handler) {
     }
 
     ipo_syscall_table[num] = handler;
+    spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
 }
 
 void ipo_unregister_syscall(ipo_uarg_t num) {
+    ipo_reg_t tflags = spin_lock_irqsave(&s_syscall_table_lock);
     if (ipo_syscall_table != NULL && num < ipo_syscall_table_size) {
         ipo_syscall_table[num] = NULL;
     }
+    spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
 }
 
 ipo_syscall_handler_t ipo_get_syscall_handler(ipo_uarg_t num) {
-    if (ipo_syscall_table != NULL && num < ipo_syscall_table_size) {
-        return ipo_syscall_table[num];
-    }
-    return NULL;
+    ipo_reg_t tflags = spin_lock_irqsave(&s_syscall_table_lock);
+    ipo_syscall_handler_t fn = (ipo_syscall_table != NULL && num < ipo_syscall_table_size)
+        ? ipo_syscall_table[num] : NULL;
+    spin_unlock_irqrestore(&s_syscall_table_lock, tflags);
+    return fn;
 }
 
 static ipo_uarg_t syscall_builtin_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
@@ -306,8 +317,7 @@ static ipo_uarg_t syscall_builtin_register(ipo_uarg_t num, ipo_uarg_t argc, ipo_
         return IPO_SYSCALL_ENOSYS;
     }
 
-    if (process_in_process_context() &&
-        !ipc_user_range((const void *)(uintptr_t)handler_ptr, 1u)) {
+    if (process_in_process_context()) {
         return IPO_SYSCALL_ENOSYS;
     }
 
@@ -326,12 +336,7 @@ static ipo_uarg_t syscall_builtin_call(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     }
 
     uint32_t syscall_num = argv[0];
-
-    if (syscall_num >= ipo_syscall_table_size) {
-        return IPO_SYSCALL_ENOSYS;
-    }
-
-    ipo_syscall_handler_t fn = ipo_syscall_table[syscall_num];
+    ipo_syscall_handler_t fn = ipo_get_syscall_handler(syscall_num);
 
     if (fn == NULL) {
         return IPO_SYSCALL_ENOSYS;
@@ -1892,8 +1897,10 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     process_t *proc = process_get_current();
 
     if (proc && proc->user_heap_base != 0) {
+        process_heap_lock();
         if (proc->heap_chunk_count == 0) {
             if (!process_heap_ensure_capacity(proc, 1)) {
+                process_heap_unlock();
                 return (ipo_uarg_t)(ipo_sarg_t)-1;
             }
             proc->heap_chunk_count = 1;
@@ -1902,11 +1909,13 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             proc->heap_chunks[0].brk = proc->user_heap_break;
         }
         if (!proc->heap_chunks) {
+            process_heap_unlock();
             return (ipo_uarg_t)(ipo_sarg_t)-1;
         }
         uint32_t active_idx = proc->heap_chunk_count - 1;
         ipo_vaddr_t prev = proc->heap_chunks[active_idx].brk;
         if (inc == 0) {
+            process_heap_unlock();
             return (ipo_uarg_t)prev;
         }
         if (inc > 0) {
@@ -1941,24 +1950,32 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                             proc, mapped_start,
                             (ipo_size_t)(mapped_end - mapped_start),
                             true)) {
+                        process_heap_unlock();
                         return (ipo_uarg_t)(ipo_sarg_t)-1;
                     }
                     proc->heap_chunks[active_idx].limit = aligned_limit;
                     proc->user_heap_limit = aligned_limit;
+                    proc->heap_chunks[active_idx].brk = needed;
+                    proc->user_heap_break = needed;
+                    process_heap_unlock();
                     char *inc_kib = format_size_kib_exact_dynamic((uint64_t)inc_sz);
                     serial_printf("[process] Dynamic on-demand heap expanded for pid=%u chunk %u: limit=0x%llx (+%s)\n",
                                   proc->pid, active_idx,
                                   (unsigned long long)aligned_limit,
                                   inc_kib ? inc_kib : "0 KiB");
                     if (inc_kib) kfree(inc_kib);
+                    memset((void *)(uintptr_t)current_brk, 0, inc_sz);
+                    return (ipo_uarg_t)current_brk;
                 }
-                memset((void *)(uintptr_t)current_brk, 0, inc_sz);
                 proc->heap_chunks[active_idx].brk = needed;
                 proc->user_heap_break = needed;
+                process_heap_unlock();
+                memset((void *)(uintptr_t)current_brk, 0, inc_sz);
                 return (ipo_uarg_t)current_brk;
             } else {
                 /* Current heap chunk cannot expand here; allocate a new chunk elsewhere */
                 ipo_vaddr_t new_chunk_base = process_heap_allocate_new_chunk(proc, inc_sz);
+                process_heap_unlock();
                 if (new_chunk_base == 0) {
                     char *inc_kib = format_size_kib_exact_dynamic((uint64_t)inc_sz);
                     serial_printf("[process] Out of physical RAM for pid=%u heap: failed to allocate %s\n",
@@ -1971,6 +1988,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             }
         } else {
             if ((ipo_uarg_t)inc == ((ipo_uarg_t)1u << (sizeof(ipo_uarg_t) * 8u - 1u))) {
+                process_heap_unlock();
                 return (ipo_uarg_t)(ipo_sarg_t)-1;
             }
             ipo_size_t dec = (ipo_size_t)(0u - (ipo_uarg_t)inc);
@@ -1978,6 +1996,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             ipo_vaddr_t current_base = proc->heap_chunks[active_idx].base;
 
             if (dec > (ipo_size_t)(current_brk - current_base)) {
+                process_heap_unlock();
                 return (ipo_uarg_t)(ipo_sarg_t)-1;
             }
             ipo_vaddr_t new_break = current_brk - (ipo_vaddr_t)dec;
@@ -1994,11 +2013,13 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                 proc->user_heap_base = proc->heap_chunks[active_idx].base;
                 proc->user_heap_break = proc->heap_chunks[active_idx].brk;
                 proc->user_heap_limit = proc->heap_chunks[active_idx].limit;
+                process_heap_unlock();
                 return (ipo_uarg_t)current_brk;
             }
             ipo_vaddr_t new_limit = 0u;
             if (!ipo_vaddr_align_up_ok(new_break, 4096u, &new_limit) ||
                 new_limit > (ipo_vaddr_t)0xB0000000ULL) {
+                process_heap_unlock();
                 return (ipo_uarg_t)(ipo_sarg_t)-1;
             }
             if (new_limit < proc->heap_chunks[active_idx].limit) {
@@ -2010,6 +2031,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
                          proc, mapped_start,
                          (ipo_size_t)(mapped_end - mapped_start),
                          false))) {
+                    process_heap_unlock();
                     return (ipo_uarg_t)(ipo_sarg_t)-1;
                 }
                 proc->heap_chunks[active_idx].limit = new_limit;
@@ -2017,6 +2039,7 @@ static ipo_uarg_t syscall_builtin_sbrk(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
             }
             proc->heap_chunks[active_idx].brk = new_break;
             proc->user_heap_break = new_break;
+            process_heap_unlock();
             return (ipo_uarg_t)current_brk;
         }
     }
@@ -2400,7 +2423,7 @@ static wm_window_t *syscall_wm_window_owned_arg(ipo_uarg_t argc, ipo_uarg_t *arg
     wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
     if (!wm_is_window_valid(win)) return NULL;
     process_t *cur = process_get_current();
-    if (cur && cur->pid != 0u && win->owner_pid != 0u && win->owner_pid != cur->pid) {
+    if (cur && cur->pid != 0u && win->owner_pid != cur->pid) {
         return NULL;
     }
     return win;
@@ -2984,21 +3007,34 @@ static bool syscall_cur_owns_foreground_vga(process_t *cur);
 static ipo_uarg_t syscall_builtin_vga_set_mode(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc == 0 || !argv) return 0;
+    process_t *cur = process_get_current();
     if (argv[0] == 2 && argc >= 2 && argv[1] != 0) {
-        vga_gfx_flip((const uint8_t *)(uintptr_t)argv[1]);
+        if (!syscall_cur_owns_foreground_vga(cur)) return 0;
+        const uint8_t *buf = (const uint8_t *)(uintptr_t)argv[1];
+        size_t bytes = (size_t)VGA_GFX_WIDTH * (size_t)VGA_GFX_HEIGHT;
+        if (!syscall_user_buf_ok(buf, bytes)) return 0;
+        vga_gfx_flip(buf);
         return 0;
     }
     if (argv[0] == 3 && argc >= 2 && argv[1] != 0) {
+        if (!syscall_cur_owns_foreground_vga(cur)) return 0;
+        const uint8_t *buf = (const uint8_t *)(uintptr_t)argv[1];
         if (argc >= 4u) {
-            vga_gfx_flip_scaled_buffer((const uint8_t *)(uintptr_t)argv[1],
-                                       (int)argv[2],
-                                       (int)argv[3]);
+            int w = (int)argv[2];
+            int h = (int)argv[3];
+            if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / (size_t)h) return 0;
+            if (!syscall_user_buf_ok(buf, (size_t)w * (size_t)h)) return 0;
+            vga_gfx_flip_scaled_buffer(buf, w, h);
         } else {
-            vga_gfx_flip_desktop((const uint8_t *)(uintptr_t)argv[1]);
+            size_t dw = (size_t)(vga_gfx_get_width() > 0 ? vga_gfx_get_width() : VGA_GFX_WIDTH);
+            size_t dh = (size_t)(vga_gfx_get_height() > 0 ? vga_gfx_get_height() : VGA_GFX_HEIGHT);
+            if (dw > SIZE_MAX / dh || !syscall_user_buf_ok(buf, dw * dh)) return 0;
+            vga_gfx_flip_desktop(buf);
         }
         return 0;
     }
     if (argv[0] == 4 && argc >= 3) {
+        if (!syscall_cur_owns_foreground_vga(cur)) return 0;
         udt_val_t w = syscall_decode_udt_or_scalar(argv[1], true);
         udt_val_t h = syscall_decode_udt_or_scalar(argv[2], true);
         bool ok = vga_gfx_set_resolution(&w, &h, NULL);
@@ -3006,7 +3042,6 @@ static ipo_uarg_t syscall_builtin_vga_set_mode(ipo_uarg_t num, ipo_uarg_t argc, 
         udt_val_destroy(&h);
         return ok ? 1u : 0u;
     }
-    process_t *cur = process_get_current();
     if (argv[0] == 1) {
         if (cur) cur->wants_graphics = true;
         process_maybe_auto_focus_gfx(cur);
@@ -3480,8 +3515,18 @@ static bool gfx_user_surface_copy(const ipo_gfx_surface_desc_t *usurf,
         ipo_color_format_free(out_custom_fmt);
         return false;
     }
+    size_t bpp_bytes = fmt.bytes_per_pixel ? (size_t)fmt.bytes_per_pixel
+                                           : (((size_t)fmt.bpp + 7u) >> 3);
+    if (bpp_bytes == 0u || bpp_bytes > 0xFFFFFFFFu) {
+        ipo_color_format_free(out_custom_fmt);
+        return false;
+    }
+    fmt.bytes_per_pixel = (uint32_t)bpp_bytes;
+    if (out_surf->format_id == IPO_COLOR_FMT_CUSTOM) {
+        out_custom_fmt->bytes_per_pixel = (uint32_t)bpp_bytes;
+    }
     size_t row_bytes = 0u;
-    if (!ipo_size_mul_ok((size_t)out_surf->width, (size_t)fmt.bytes_per_pixel, &row_bytes)) {
+    if (!ipo_size_mul_ok((size_t)out_surf->width, bpp_bytes, &row_bytes)) {
         ipo_color_format_free(out_custom_fmt);
         return false;
     }
@@ -3505,7 +3550,8 @@ static bool gfx_user_surface_copy(const ipo_gfx_surface_desc_t *usurf,
 static ipo_uarg_t syscall_builtin_gfx_present_window(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
     (void)num;
     if (argc < 2u || !argv || !argv[0] || !argv[1]) return (ipo_uarg_t)(ipo_sarg_t)-1;
-    wm_window_t *win = (wm_window_t *)(uintptr_t)argv[0];
+    wm_window_t *win = syscall_wm_window_owned_arg(argc, argv);
+    if (!win) return (ipo_uarg_t)(ipo_sarg_t)-1;
     const ipo_gfx_surface_desc_t *usurf = (const ipo_gfx_surface_desc_t *)(uintptr_t)argv[1];
     ipo_gfx_surface_desc_t ksurf;
     ipo_pixel_format_t kcustom;
@@ -5245,7 +5291,7 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
     if (curr && curr->demand_loading) {
         process_demand_load_step(curr);
     }
-    if ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u) {
+    if (!arch_irq_is_enabled() && (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u) {
         keyboard_capture_ps2_hw();
     }
     if (curr && !curr->is_wm_app && !curr->wants_graphics &&
@@ -5296,9 +5342,7 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
             }
         }
     } else {
-        ipo_syscall_handler_t fn = (ipo_syscall_table && num < ipo_syscall_table_size)
-                                       ? ipo_syscall_table[num]
-                                       : NULL;
+        ipo_syscall_handler_t fn = ipo_get_syscall_handler(num);
         if (fn == NULL) {
             if (fs_locked) ipo_fs_unlock();
             return IPO_SYSCALL_ENOSYS;

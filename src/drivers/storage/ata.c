@@ -107,7 +107,7 @@ static void ata_init_channel_bmdma(ata_channel_info_t *ch, uint16_t bm_io) {
     ch->bm_io = bm_io;
     /*
      * Single 4 KiB page PRDT (512 entries = ~32 MiB scatter-gather): never crosses
-     * a 4 KiB / 64 KiB boundary and respects Intel PIIX4 / QEMU BM-DMA 512-PRD limit.
+     * a 4 KiB / 64 KiB boundary and respects the Intel PIIX4 BM-DMA 512-PRD limit.
      */
     void *prdt_p = memory_page_alloc();
     if (!prdt_p || (uint64_t)(uintptr_t)prdt_p + 4096ULL > 0x100000000ULL) {

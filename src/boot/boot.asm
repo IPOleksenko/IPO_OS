@@ -6,6 +6,12 @@ ORG 0x7C00
 start_entry:
     jmp short start
 banner: db "IPO_OS by IPOleksenko", 13, 10, 0
+disk_error:
+    mov ax, 0x0E45
+    int 0x10
+halt:
+    hlt
+    jmp halt
 
 start:
     cli
@@ -14,14 +20,20 @@ start:
     mov es, ax
     mov ss, ax
     mov sp, 0x7C00
-    sti
 
-    mov [BOOT_DRIVE], dl
+    mov bp, dx                      ; preserve BOOT_DRIVE in BP (low byte)
 
     mov si, banner
-    call print
+    mov ah, 0x0E
+.ploop:
+    lodsb
+    test al, al
+    jz .pdone
+    int 0x10
+    jmp .ploop
+.pdone:
 
-    ; Probe 32-bit EFLAGS (NT bit 14) before executing 32-bit ops
+    ; Probe >=286/32-bit EFLAGS (NT bit 14) before executing 32-bit ops
     pushf
     pop ax
     mov cx, ax
@@ -31,11 +43,7 @@ start:
     pushf
     pop ax
     xor ax, cx
-    jnz .cpu32_ok
-    mov si, msg_16bit
-    call print
-    jmp halt
-.cpu32_ok:
+    jz disk_error
 
     ; Require INT 13h LBA extensions
     mov ah, 0x41
@@ -45,10 +53,14 @@ start:
     cmp bx, 0xAA55
     jne disk_error
 
-    ; Enable Fast A20 (port 0x92)
+    ; Enable Fast A20 (port 0x92) without pulsing bit 0 system reset
     in al, 0x92
+    cmp al, 0xFF
+    je .a20_done
+    and al, 0xFE
     or al, 00000010b
     out 0x92, al
+.a20_done:
 
     ; Enter Unreal Mode temporarily to load 4 GiB limits into DS/ES
     cli
@@ -61,79 +73,90 @@ start:
     mov es, bx
     dec ax
     mov cr0, eax
-    xor bx, bx
-    mov ds, bx
-    mov es, bx
+    push ss
+    pop ds
+    push ss
+    pop es
     sti
+    cld
 
-    ; Load kernel from LBA 1 in 64-sector chunks through 0x10000 bounce buffer -> 1 MiB
+    ; Load kernel from LBA 34 in 64-sector chunks through 0x10000 bounce buffer -> 1 MiB
     mov cx, KERNEL_SECTORS
     mov edi, 0x00100000
 
 .read_loop:
-    jcxz .read_done
-
+    mov si, dap
     mov ax, 64
     cmp cx, ax
     jae .do_read
     mov ax, cx
 
 .do_read:
-    mov [dap_sectors], ax
-    push cx
-    push edi
-    mov si, dap
-    mov dl, [BOOT_DRIVE]
+    mov [si+2], ax
+    pushad
+    mov dx, bp
     mov ah, 0x42
     int 0x13
     jc disk_error
 
-    pop edi
-    mov esi, 0x00010000
-    movzx ecx, word [dap_sectors]
-    add [dap_lba], ecx
+    popad
+    push cx
+    movzx ecx, word [si+2]
+    add [si+8], ecx
     shl ecx, 7
-    cld
+    mov esi, 0x00010000
     a32 rep movsd
 
     pop cx
-    sub cx, [dap_sectors]
-    jmp .read_loop
+    sub cx, 64
+    ja .read_loop
 
-.read_done:
-    ; Build E820 map at 0x6000; store header (magic, count, ptr, low sum) at 0x8FE0..0x8FF0
+    ; Build E820 map at 0x6000; store header (magic, count, ptr, 64-bit sum) at 0x8FE0..0x8FF7
     xor ebx, ebx
     mov di, 0x8FE0
+    mov si, di
     mov eax, 0x45383230             ; 'E820' magic
     stosd                           ; [0x8FE0]
     xor eax, eax
-    mov cl, 4
-    rep stosd                       ; [0x8FE4..0x8FF0] = 0
-    mov byte [0x8FE9], 0x60         ; ptr low = 0x6000
+    mov cx, 5
+    rep stosd                       ; [0x8FE4..0x8FF7] = 0 (leaves ECX = 0)
+    mov byte [si+9], 0x60           ; ptr low = 0x6000
     push 0x0600
     pop es
     xor di, di
 
 .detect_loop:
+    ; Guard against overwriting stack/bootloader at 0x7C00 (0x6000 + di < 0x7800)
+    cmp di, 0x17E0
+    jae .detect_done
     mov eax, 0xE820
-    push dword 20
-    pop ecx
+    push 24
+    pop cx
     mov edx, 0x534D4150
     int 0x15
     jc .detect_done
-    cmp eax, 0x534D4150
+    cmp eax, edx
     jne .detect_done
-
-    inc dword [0x8FE4]
+    cmp cl, 20
+    jb .skip_entry
+    cmp cl, 24
+    jb .no_ext_attr
+    test byte [es:di+20], 1
+    jz .skip_entry
+.no_ext_attr:
+    inc dword [si+4]
 
     cmp dword [es:di+16], 1
     jne .next_entry
 
     mov eax, [es:di+8]
-    add dword [0x8FF0], eax
+    mov edx, [es:di+12]
+    add [si+16], eax
+    adc [si+20], edx
 
 .next_entry:
     add di, 20
+.skip_entry:
     test ebx, ebx
     jnz .detect_loop
 
@@ -146,17 +169,17 @@ start:
     jc .detect_exit
     test ax, ax
     jnz .have_e801
-    mov ax, cx
+    xchg ax, cx
     mov bx, dx
 .have_e801:
-    cwde
+    movzx eax, ax
     shl eax, 10
-    mov [0x8FF0], eax
-    add [0x8FF2], bx
+    mov [si+16], eax
+    add [si+18], bx
+    adc byte [si+20], 0
 
 .detect_exit:
     cli
-    lgdt [gdt_desc]
     mov eax, cr0
     inc ax
     mov cr0, eax
@@ -173,40 +196,23 @@ gdt_end:
 
 [BITS 32]
 pmode_entry:
-    mov ax, 0x10
+    push byte 0x10
+    pop eax
     mov ds, ax
     mov es, ax
     mov ss, ax
     mov esi, 0x00100002
     mov edi, banner
     cmpsd
-    jne halt
+    jne .pm_halt
     cmpsw
-    jne halt
+    jne .pm_halt
     jmp 0x00100000
+.pm_halt:
+    hlt
+    jmp .pm_halt
 
 [BITS 16]
-print:
-    mov ah, 0x0E
-.ploop:
-    lodsb
-    test al, al
-    jz .pdone
-    int 0x10
-    jmp .ploop
-.pdone:
-    ret
-
-disk_error:
-    mov ax, 0x0E45
-    int 0x10
-halt:
-    hlt
-    jmp halt
-
-msg_16bit: db "16", 0
-BOOT_DRIVE: db 0
-
 dap:
     db 16
     db 0

@@ -2273,7 +2273,8 @@ void rtc_init(void) {
     spin_unlock_irqrestore(&s_rtc_hw_lock, hf);
 
     uint32_t irq_slot = irq_register_handler(8u, rtc_irq8_handler, NULL, 0u);
-    s_rtc_irq8_registered = (irq_slot != 0xFFFFFFFFu);
+    /* irq_register_handler returns 0u on failure, not 0xFFFFFFFFu */
+    s_rtc_irq8_registered = (irq_slot != 0u);
 
     /* Clear any interrupt flag latched between programming Reg B and unmasking IRQ8. */
     hf = spin_lock_irqsave(&s_rtc_hw_lock);
@@ -2750,7 +2751,7 @@ static rtc_status_t rtc_commit_datetime_to_clock(const rtc_datetime_t *dt) {
 
     /*
      * Target date is outside hardware/emulated CMOS limits (negative year, >4 digits,
-     * missing century register, or platform/QEMU 64-bit rtc range): keep hardware CMOS +
+     * missing century register, or extended 64-bit RTC range): keep hardware CMOS +
      * IRQ8 running on a valid hardware anchor and store a signed BigInt second offset.
      */
     rtc_raw_hw_t anchor_raw;

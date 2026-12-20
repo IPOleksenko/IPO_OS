@@ -46,7 +46,8 @@ int scanf(const char *format, ...) {
     if (bytes_read == -2) {
         /* Ctrl+C interrupted the read; return early without output */
         if (input != NULL) {
-            kfree(input);
+            ipo_uarg_t free_args[1] = { (ipo_uarg_t)(uintptr_t)input };
+            (void)ipo_syscall(IPO_SYSCALL_FREE, 1u, free_args);
         }
         return -1;
     }
@@ -54,7 +55,8 @@ int scanf(const char *format, ...) {
     if (bytes_read < 0 || input == NULL) {
         serial_printf("[scanf] syscall read failed (error %d)\n", bytes_read);
         if (input != NULL) {
-            kfree(input);
+            ipo_uarg_t free_args[1] = { (ipo_uarg_t)(uintptr_t)input };
+            (void)ipo_syscall(IPO_SYSCALL_FREE, 1u, free_args);
         }
         return -1;
     }
@@ -67,8 +69,6 @@ int scanf(const char *format, ...) {
             input[length - 1u] == '\r')) {
         input[--length] = '\0';
     }
-
-    serial_printf("[scanf] received line=\"%s\" (len=%u)\n", input, length);
 
     va_list args;
     va_start(args, format);

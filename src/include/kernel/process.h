@@ -93,6 +93,7 @@ typedef struct process {
     process_return_value_t return_val;
     bool return_val_explicit;
     uint8_t is_running;
+    volatile bool ap_eligible;
     bool waiting_for_input;
     bool ipc_waiting;
     bool ipc_wait_cancelled;
@@ -355,6 +356,8 @@ void process_crash_exit(void);
 void process_emergency_crash_exit(void);
 
 /* Discontinuous on-demand user heap chunks */
+void process_heap_lock(void);
+void process_heap_unlock(void);
 bool process_heap_init(process_t *proc);
 void process_heap_cleanup(process_t *proc);
 bool process_heap_can_expand(process_t *proc, ipo_vaddr_t new_limit);

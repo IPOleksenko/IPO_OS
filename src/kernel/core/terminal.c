@@ -33,6 +33,8 @@
 #include <storage/storage_pool.h>
 #include <kernel/kmod.h>
 #include <kernel/cpu_info.h>
+#include <driver/virtio_gpu.h>
+#include <driver/vbe_bga.h>
 
 static bool terminal_input_locked = false;
 
@@ -72,6 +74,8 @@ static int32_t prompt_start_cursor = 0;
 static int32_t prompt_origin = 0;
 static int32_t input_start_cursor = 0;
 static bool terminal_suppress_external_hook = false;
+
+#define TERMINAL_COMMAND_HISTORY_MAX 128
 
 static char **command_history = NULL;
 static int command_history_capacity = 0;
@@ -125,15 +129,21 @@ static inline process_t *active_separate_fg(void) {
     return NULL;
 }
 
+/* Terminal scrollback is the single intentionally bounded ring buffer:
+ * once full, the oldest line is evicted so new lines are always preserved. */
+#define TERMINAL_SCROLLBACK_MAX_LINES 2048u
+
 static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
     if (needed_lines <= 0) {
         return false;
     }
+    if ((size_t)needed_lines > TERMINAL_SCROLLBACK_MAX_LINES) {
+        return false; /* caller evicts oldest line in-place */
+    }
     const size_t row_bytes = (size_t)VGA_WIDTH * sizeof(uint16_t);
-    size_t max_lines = SIZE_MAX / row_bytes;
+    size_t max_lines = TERMINAL_SCROLLBACK_MAX_LINES;
     process_t *fg = active_separate_fg();
     if (fg) {
-        if (max_lines > (size_t)INT32_MAX) max_lines = (size_t)INT32_MAX;
         if ((size_t)needed_lines > max_lines) return false;
         uint16_t **bufp = top ? &fg->scroll_top_buffer : &fg->scroll_bottom_buffer;
         int *capp = top ? &fg->scroll_top_capacity : &fg->scroll_bottom_capacity;
@@ -143,10 +153,11 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
             (fg->window_id > 0 && process_workspace_get_proc_count(fg->window_id) > 1))) {
             return false;
         }
-        size_t new_cap = (*capp > 0) ? (size_t)*capp : 128u;
+        size_t old_cap = (*capp > 0) ? (size_t)*capp : 0u;
+        size_t new_cap = (old_cap > 0u) ? old_cap : 128u;
         while (new_cap < (size_t)needed_lines) {
             if (new_cap > max_lines / 2u) {
-                new_cap = (size_t)needed_lines;
+                new_cap = max_lines;
                 break;
             }
             new_cap *= 2u;
@@ -156,7 +167,7 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
         uint16_t *new_buf = *bufp ? (uint16_t *)krealloc(*bufp, bytes)
                                   : (uint16_t *)kmalloc(bytes);
         if (!new_buf) return false;
-        if (!*bufp) init_scroll_buffer(new_buf, new_cap);
+        init_scroll_buffer(new_buf + old_cap * (size_t)VGA_WIDTH, new_cap - old_cap);
         *bufp = new_buf;
         *capp = (int)new_cap;
         return true;
@@ -167,10 +178,11 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
     size_t *capp = top ? &terminal_top_cap : &terminal_bottom_cap;
     if (*bufp && (size_t)needed_lines <= *capp) return true;
 
-    size_t new_cap = *capp ? *capp : 128u;
+    size_t old_cap = *capp;
+    size_t new_cap = old_cap ? old_cap : 128u;
     while (new_cap < (size_t)needed_lines) {
         if (new_cap > max_lines / 2u) {
-            new_cap = (size_t)needed_lines;
+            new_cap = max_lines;
             break;
         }
         new_cap *= 2u;
@@ -180,7 +192,7 @@ static bool ensure_active_scroll_capacity(bool top, int needed_lines) {
     uint16_t *new_buf = *bufp ? (uint16_t *)krealloc(*bufp, bytes)
                               : (uint16_t *)kmalloc(bytes);
     if (!new_buf) return false;
-    if (!*bufp) init_scroll_buffer(new_buf, new_cap);
+    init_scroll_buffer(new_buf + old_cap * (size_t)VGA_WIDTH, new_cap - old_cap);
     *bufp = new_buf;
     *capp = new_cap;
     return true;
@@ -228,11 +240,14 @@ void terminal_scroll_up(void);
 void terminal_scroll_down(void);
 
 static inline uint16_t terminal_top_row(void) {
-    return VGA_START_CURSOR_POSITION / VGA_WIDTH;
+    uint16_t w = VGA_WIDTH;
+    return (w > 0u) ? (uint16_t)(VGA_START_CURSOR_POSITION / w) : 0u;
 }
 
 static inline uint16_t terminal_rows(void) {
-    return VGA_HEIGHT - terminal_top_row();
+    uint16_t h = VGA_HEIGHT;
+    uint16_t top = terminal_top_row();
+    return (h > top) ? (uint16_t)(h - top) : 0u;
 }
 
 void print_header_row(volatile uint16_t *row, size_t width) {
@@ -553,9 +568,15 @@ void terminal_on_external_output(void) {
 }
 
 static void ensure_input_buffer(size_t needed) {
-    if (input_buf == NULL || input_capacity < needed + 1u) {
+    if (needed >= SIZE_MAX) return;
+    size_t req = needed + 1u;
+    if (input_buf == NULL || input_capacity < req) {
         size_t new_capacity = input_capacity ? input_capacity : 256u;
-        while (new_capacity < needed + 1u) {
+        while (new_capacity < req) {
+            if (new_capacity > SIZE_MAX / 2u) {
+                new_capacity = req;
+                break;
+            }
             new_capacity *= 2u;
         }
         char *new_buf = kmalloc(new_capacity);
@@ -618,17 +639,32 @@ static void push_command_history(const char *cmd) {
         return;
     }
 
-    if (command_history_count >= command_history_capacity) {
+    if (command_history_count >= TERMINAL_COMMAND_HISTORY_MAX) {
+        /* Evict oldest command so history stays bounded without dropping new entries */
+        if (command_history[0] != NULL) {
+            kfree(command_history[0]);
+        }
+        if (TERMINAL_COMMAND_HISTORY_MAX > 1) {
+            memmove(&command_history[0],
+                    &command_history[1],
+                    (size_t)(TERMINAL_COMMAND_HISTORY_MAX - 1) * sizeof(char *));
+        }
+        command_history_count = TERMINAL_COMMAND_HISTORY_MAX - 1;
+        command_history[command_history_count] = NULL;
+    } else if (command_history_count >= command_history_capacity) {
         int new_cap = (command_history_capacity == 0) ? 16 : (command_history_capacity * 2);
-        char **new_history = (char **)kmalloc(new_cap * sizeof(char *));
+        if (new_cap > TERMINAL_COMMAND_HISTORY_MAX) {
+            new_cap = TERMINAL_COMMAND_HISTORY_MAX;
+        }
+        char **new_history = (char **)kmalloc((size_t)new_cap * sizeof(char *));
         if (!new_history) {
             return;
         }
         if (command_history && command_history_count > 0) {
-            memcpy(new_history, command_history, command_history_count * sizeof(char *));
+            memcpy(new_history, command_history, (size_t)command_history_count * sizeof(char *));
             kfree(command_history);
         }
-        memset(new_history + command_history_count, 0, (new_cap - command_history_count) * sizeof(char *));
+        memset(new_history + command_history_count, 0, (size_t)(new_cap - command_history_count) * sizeof(char *));
         command_history = new_history;
         command_history_capacity = new_cap;
     }
@@ -692,7 +728,17 @@ static void restore_snapshot_input(void) {
 
 static void save_top_line(uint16_t row) {
     int *top_cnt = active_top_count();
-    if (!top_cnt || !ensure_active_scroll_capacity(true, *top_cnt + 1)) {
+    if (!top_cnt) return;
+    if (!ensure_active_scroll_capacity(true, *top_cnt + 1)) {
+        /* Buffer full (or ungrowable/shared): evict oldest line and overwrite tail */
+        uint16_t *top_buf = active_top_buffer();
+        if (!top_buf || *top_cnt <= 0) return;
+        size_t row_bytes = (size_t)VGA_WIDTH * sizeof(uint16_t);
+        if (*top_cnt > 1) {
+            memmove(top_buf, top_buf + (size_t)VGA_WIDTH,
+                    (size_t)(*top_cnt - 1) * row_bytes);
+        }
+        read_line_from_vga(row, top_buf + (size_t)(*top_cnt - 1) * (size_t)VGA_WIDTH);
         return;
     }
     uint16_t *top_buf = active_top_buffer();
@@ -734,6 +780,15 @@ void terminal_scroll_down(void) {
         if (top_buf) {
             read_line_from_vga(top, top_buf + (size_t)(*top_cnt) * (size_t)vga_w);
             (*top_cnt)++;
+        }
+    } else if (*top_cnt > 0) {
+        uint16_t *top_buf = active_top_buffer();
+        if (top_buf) {
+            if (*top_cnt > 1) {
+                memmove(top_buf, top_buf + (size_t)vga_w,
+                        (size_t)(*top_cnt - 1) * (size_t)vga_w * sizeof(uint16_t));
+            }
+            read_line_from_vga(top, top_buf + (size_t)(*top_cnt - 1) * (size_t)vga_w);
         }
     }
 
@@ -1151,7 +1206,7 @@ static void builtin_help(void) {
     printf("   - Titlebar Drag          : Move window (automatically restores if maximized).\n");
     printf("   - Window Border Drag     : Resize window using its outer edges or corners.\n");
     printf("   - Window Click           : Focus and raise an unfocused window.\n");
-    printf("   - Taskbar Tabs           : Click to focus or restore a window; click [x] or right-click to close.\n");
+    printf("   - Taskbar Tabs           : Click to focus, minimize if active, or restore a window; click [x] or right-click to close.\n");
     printf("   - Taskbar < / >          : Scroll taskbar tabs left / right.\n");
     printf("   - Taskbar [Close]        : Close focused workspace or exit window manager mode.\n");
     printf("   - Taskbar Language Box   : Left-click: next layout; right-click: previous layout.\n");
@@ -1480,18 +1535,30 @@ static void builtin_cd(int argc, char **argv) {
     const char *path_arg = argv[1];
     if (argc > 2) {
         size_t total_len = 0;
+        bool len_ok = true;
         for (int i = 1; i < argc; i++) {
-            total_len += strlen(argv[i]) + 1;
-        }
-        combined_arg = (char *)kmalloc(total_len + 1);
-        if (combined_arg) {
-            combined_arg[0] = '\0';
-            for (int i = 1; i < argc; i++) {
-                if (i > 1) strcat(combined_arg, " ");
-                strcat(combined_arg, argv[i]);
+            size_t part = strlen(argv[i]);
+            if (part > SIZE_MAX - 2u || total_len > SIZE_MAX - 2u - part) {
+                len_ok = false;
+                break;
             }
-            path_arg = combined_arg;
+            total_len += part + 1u;
         }
+        if (!len_ok) {
+            printf("cd: path too long\n");
+            return;
+        }
+        combined_arg = (char *)kmalloc(total_len + 1u);
+        if (!combined_arg) {
+            printf("cd: out of memory\n");
+            return;
+        }
+        combined_arg[0] = '\0';
+        for (int i = 1; i < argc; i++) {
+            if (i > 1) strcat(combined_arg, " ");
+            strcat(combined_arg, argv[i]);
+        }
+        path_arg = combined_arg;
     }
     char *target = fs_make_absolute_path(path_arg, NULL);
     if (!target) {
@@ -2224,7 +2291,9 @@ static char *rtc_join_args(int argc, char **argv, int start_idx) {
     if (start_idx >= argc) return NULL;
     size_t total = 1u;
     for (int i = start_idx; i < argc; i++) {
-        total += strlen(argv[i]) + 1u;
+        size_t part = strlen(argv[i]);
+        if (part > SIZE_MAX - 1u || total > SIZE_MAX - 1u - part) return NULL;
+        total += part + 1u;
     }
     char *out = (char *)kmalloc(total);
     if (!out) return NULL;
@@ -2534,6 +2603,19 @@ static void print_prompt(void) {
     terminal_suppress_external_hook = true;
     vga_hide_cursor();
 
+    if (VGA_WIDTH == 0u || VGA_HEIGHT == 0u || !VGA_MEMORY) {
+        for (const char *p = terminal_cwd; *p; p++) {
+            putchar_color(*p, PROMPT_FG, VGA_COLOR_BLACK);
+        }
+        putchar_color('>', PROMPT_FG, VGA_COLOR_BLACK);
+        putchar(' ');
+        prompt_shown = true;
+        previous_rendered_vis_len = 0;
+        input_len = 0;
+        cursor_pos = 0;
+        return;
+    }
+
     uint16_t cur_pos = vga_get_cursor_position();
     if ((cur_pos % VGA_WIDTH) != 0) {
         /* External output didn't end with a newline; start prompt on next line */
@@ -2826,8 +2908,8 @@ static void builtin_hardware(int argc, char **argv) {
             if (!r) continue;
             char *rsize = format_size_dynamic((uint64_t)r->size);
             char *used_str = format_size_dynamic((uint64_t)r->used);
-            printf("  %-2u  0x%08x    %-12s  %-12s  %s\n",
-                   i, r->base, rsize ? rsize : "Unknown",
+            printf("  %-2u  0x%08llx    %-12s  %-12s  %s\n",
+                   i, (unsigned long long)r->base, rsize ? rsize : "Unknown",
                    used_str ? used_str : "Unknown",
                    r->is_usable ? "ACTIVE" : "INITIALIZED");
             if (rsize) kfree(rsize);
@@ -3300,6 +3382,63 @@ static void builtin_drivers(int argc, char **argv) {
     printf("Usage: drivers [list | info <id/name> | unload <id/name> | status]\n");
 }
 
+static void builtin_perf(void) {
+    uint32_t ncpu = smp_get_cpu_count();
+    uint32_t act = smp_get_active_cpu_count();
+    uint32_t wm_svc = wm_get_service_cpu_id();
+    uint64_t total_sched = 0ULL, total_strips = 0ULL, total_wakes = 0ULL;
+    for (uint32_t i = 0u; i < ncpu; i++) {
+        const cpu_info_t *ci = smp_get_cpu_info(i);
+        if (!ci) continue;
+        total_sched += ci->sched_threads_run;
+        total_strips += ci->parallel_strips_run;
+        total_wakes += ci->idle_wake_ipis;
+    }
+    ipo_gpu_telemetry_t gt;
+    virtio_gpu_get_telemetry(&gt);
+    const char *bname = (gt.backend_mode == 2u) ? "VIRGL3D"
+                      : (gt.backend_mode == 1u) ? "VIRTIO2D"
+                      : (vbe_bga_is_primary_active() ? "BGA" : "VGA13H");
+    printf("[perf] cpus=%u active=%u wm_svc_cpu=%u sched_threads=%llu parallel_strips=%llu idle_wake_ipis=%llu\n",
+           (unsigned)ncpu, (unsigned)act, (unsigned)wm_svc,
+           (unsigned long long)total_sched, (unsigned long long)total_strips,
+           (unsigned long long)total_wakes);
+    printf("[perf] gpu=%s bga_primary=%u vgpu_wm=%u cursorq=%u dblbuf=%u blits3d=%llu readbacks=%llu xfers2d=%llu flushes=%llu cur_moves=%llu inflight_peak=%llu timeouts=%llu oom_fb=%llu wm_comp=%llu\n",
+           bname,
+           vbe_bga_is_primary_active() ? 1u : 0u,
+           (unsigned)gt.wm_active,
+           (unsigned)gt.cursorq_active,
+           (unsigned)gt.double_buffered,
+           (unsigned long long)gt.blits_gpu_to_gpu,
+           (unsigned long long)gt.readbacks_cpu,
+           (unsigned long long)gt.xfers_2d,
+           (unsigned long long)gt.flushes,
+           (unsigned long long)gt.cursor_moves,
+           (unsigned long long)gt.inflight_peak,
+           (unsigned long long)gt.timeouts,
+           (unsigned long long)gt.oom_fallbacks,
+           (unsigned long long)wm_get_composites_count());
+    serial_printf("[perf] cpus=%u active=%u wm_svc_cpu=%u sched_threads=%llu parallel_strips=%llu idle_wake_ipis=%llu\n",
+                  (unsigned)ncpu, (unsigned)act, (unsigned)wm_svc,
+                  (unsigned long long)total_sched, (unsigned long long)total_strips,
+                  (unsigned long long)total_wakes);
+    serial_printf("[perf] gpu=%s bga_primary=%u vgpu_wm=%u cursorq=%u dblbuf=%u blits3d=%llu readbacks=%llu xfers2d=%llu flushes=%llu cur_moves=%llu inflight_peak=%llu timeouts=%llu oom_fb=%llu wm_comp=%llu\n",
+                  bname,
+                  vbe_bga_is_primary_active() ? 1u : 0u,
+                  (unsigned)gt.wm_active,
+                  (unsigned)gt.cursorq_active,
+                  (unsigned)gt.double_buffered,
+                  (unsigned long long)gt.blits_gpu_to_gpu,
+                  (unsigned long long)gt.readbacks_cpu,
+                  (unsigned long long)gt.xfers_2d,
+                  (unsigned long long)gt.flushes,
+                  (unsigned long long)gt.cursor_moves,
+                  (unsigned long long)gt.inflight_peak,
+                  (unsigned long long)gt.timeouts,
+                  (unsigned long long)gt.oom_fallbacks,
+                  (unsigned long long)wm_get_composites_count());
+}
+
 int try_execute_command(const char *cmdline) {
     if (!cmdline) return -1;
 
@@ -3359,6 +3498,9 @@ int try_execute_command(const char *cmdline) {
         builtin_handled = 1;
     } else if (strcmp(name, "ps") == 0) {
         builtin_ps();
+        builtin_handled = 1;
+    } else if (strcmp(name, "perf") == 0) {
+        builtin_perf();
         builtin_handled = 1;
     } else if (strcmp(name, "kill") == 0) {
         builtin_kill(argc, argv);
@@ -3600,7 +3742,12 @@ static void terminal_handle_scancode(uint8_t scancode) {
                     size_t snapshot_len = input_buf ? strlen(input_buf) : 0u;
                     if (current_input_snapshot == NULL || current_input_snapshot_cap < snapshot_len + 1u) {
                         size_t new_cap = current_input_snapshot_cap ? current_input_snapshot_cap : 256u;
+                        if (snapshot_len >= SIZE_MAX) return;
                         while (new_cap < snapshot_len + 1u) {
+                            if (new_cap > SIZE_MAX / 2u) {
+                                new_cap = snapshot_len + 1u;
+                                break;
+                            }
                             new_cap *= 2u;
                         }
                         char *new_snapshot = kmalloc(new_cap);

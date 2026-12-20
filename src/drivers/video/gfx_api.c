@@ -55,7 +55,7 @@ int ipo_gfx_k_get_caps(ipo_gfx_caps_t *out_caps) {
     out_caps->struct_size = (uint32_t)sizeof(*out_caps);
     out_caps->api_version = IPO_GFX_API_VERSION;
 
-    bool bga_avail = vbe_bga_is_available();
+    bool bga_avail = vbe_bga_is_primary_active();
     bool vgpu_disp = (!bga_avail && virtio_gpu_scanout_has_display());
     out_caps->hw_bga_available = bga_avail ? 1u : 0u;
     out_caps->hw_available = 1u;
@@ -93,8 +93,8 @@ int ipo_gfx_k_get_caps(ipo_gfx_caps_t *out_caps) {
     out_caps->active_hw_fmt_id = (uint32_t)bpp_to_fmt_id(act_bpp);
     out_caps->active_width = (uint32_t)act_w;
     out_caps->active_height = (uint32_t)act_h;
-    out_caps->sw_pipeline_max_fmt_id = IPO_COLOR_FMT_RGBA64F;
-    out_caps->sw_pipeline_max_bpp = 256u;
+    out_caps->sw_pipeline_max_fmt_id = IPO_COLOR_FMT_RGBA256EXT;
+    out_caps->sw_pipeline_max_bpp = 1024u;
     out_caps->supports_hdr_compositor = 1u;
     out_caps->supports_arbitrary_bpp = 1u;
     return 0;
@@ -119,7 +119,7 @@ static const int s_std_bpps[] = { 32, 24, 16, 15, 8 };
 
 int ipo_gfx_k_enum_modes(uint32_t index, ipo_gfx_mode_info_t *out_mode) {
     if (!out_mode) return -1;
-    bool bga = vbe_bga_is_available();
+    bool bga = vbe_bga_is_primary_active();
     bool vgpu_disp = (!bga && virtio_gpu_scanout_has_display());
     int cur_hw_w = 0, cur_hw_h = 0, cur_hw_bpp = 8;
     bool have_cur_hw = vga_gfx_get_hw_fb_info_ex(NULL, &cur_hw_w, &cur_hw_h, &cur_hw_bpp, NULL);
@@ -180,22 +180,22 @@ int ipo_gfx_k_get_mode(ipo_gfx_mode_info_t *out_mode) {
     out_mode->struct_size = (uint32_t)sizeof(*out_mode);
     int w = 0, h = 0, bpp = vga_gfx_get_active_bpp();
     vga_gfx_get_screen_bounds(&w, &h);
-    if (bpp <= 0) bpp = (vbe_bga_is_available() || virtio_gpu_scanout_has_display()) ? vga_gfx_get_requested_bpp() : 8;
+    if (bpp <= 0) bpp = (vbe_bga_is_primary_active() || virtio_gpu_scanout_has_display()) ? vga_gfx_get_requested_bpp() : 8;
     out_mode->width = (uint32_t)w;
     out_mode->height = (uint32_t)h;
     out_mode->bpp = (uint32_t)bpp;
     out_mode->format_id = (uint32_t)bpp_to_fmt_id(bpp);
     out_mode->bytes_per_row = (uint32_t)w * (uint32_t)((bpp + 7) / 8);
     out_mode->hw_supported = 1u;
-    out_mode->lfb_wc = (vbe_bga_is_available() && vbe_bga_is_wc_enabled()) ? 1u : 0u;
+    out_mode->lfb_wc = (vbe_bga_is_primary_active() && vbe_bga_is_wc_enabled()) ? 1u : 0u;
     return 0;
 }
 
 int ipo_gfx_k_present_window(struct wm_window *win, const ipo_gfx_surface_desc_t *surf) {
     if (!win || !surf) return -1;
     process_t *cur = process_in_process_context() ? process_get_current() : NULL;
-    if (!wm_is_window_valid(win)) return -1;
-    if (cur && win->owner_pid != 0u && win->owner_pid != cur->pid) return -1;
+    uint32_t caller_pid = cur ? cur->pid : 0u;
+    if (!wm_window_owned_by_pid(win, caller_pid)) return -1;
     if (!wm_present_window_surface(win, surf)) return -1;
     __atomic_add_fetch(&s_gfx_frames_presented, 1ULL, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_gfx_pixels_converted,
@@ -232,10 +232,14 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
         return 0;
     }
 
+    if (surf->width == 0u || surf->height == 0u ||
+        surf->width > 0x7FFFFFFFu || surf->height > 0x7FFFFFFFu) {
+        return -1;
+    }
     int w = (int)surf->width;
     int h = (int)surf->height;
-    size_t px = (size_t)w * (size_t)h;
-    if (px > (SIZE_MAX / sizeof(uint32_t))) return -1;
+    size_t px = 0u;
+    if (!ipo_size_mul_ok((size_t)w, (size_t)h, &px) || px > (SIZE_MAX / sizeof(uint32_t))) return -1;
 
     ipo_pixel_format_t src_fmt, xrgb_fmt;
     if (surf->format_id == IPO_COLOR_FMT_CUSTOM && surf->custom_format) {
@@ -246,56 +250,86 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
     if (!ipo_color_format_is_valid(&src_fmt)) return -1;
     ipo_color_format_from_id(IPO_COLOR_FMT_XRGB8888, &xrgb_fmt);
 
+    size_t min_stride = 0u;
+    if (!ipo_size_mul_ok((size_t)w, (size_t)src_fmt.bytes_per_pixel, &min_stride) ||
+        min_stride > 0xFFFFFFFFu) {
+        return -1;
+    }
     uint32_t stride = surf->stride_bytes;
-    if (stride == 0u) stride = (uint32_t)w * src_fmt.bytes_per_pixel;
-    if (stride < (uint32_t)w * src_fmt.bytes_per_pixel) return -1;
+    if (stride == 0u) stride = (uint32_t)min_stride;
+    if (stride < (uint32_t)min_stride) return -1;
 
     gfx_scr_lock();
     if (!vga_is_graphics_mode()) {
         vga_set_mode_13h_hardware();
     }
 
+    double exposure = (surf->exposure > 0.0) ? surf->exposure : 1.0;
+    const uint32_t *xrgb_src = NULL;
     static uint32_t *s_scr_xrgb = NULL;
     static size_t s_scr_xrgb_cap = 0u;
-    if (!s_scr_xrgb || s_scr_xrgb_cap < px) {
-        uint32_t *nb = (uint32_t *)krealloc(s_scr_xrgb, px * sizeof(uint32_t));
-        if (!nb) { gfx_scr_unlock(); return -1; }
-        s_scr_xrgb = nb;
-        s_scr_xrgb_cap = px;
+
+    /* Fast path: source is already XRGB8888 with no tonemap/exposure — blit directly without copy
+     * (only when not in user process context, so AP parallel strips never dereference a user VA). */
+    if (!process_in_process_context() &&
+        exposure == 1.0 &&
+        surf->tonemap_op == IPO_TONEMAP_NONE &&
+        surf->format_id == IPO_COLOR_FMT_XRGB8888 &&
+        (stride & 3u) == 0u) {
+        volatile void *hw_fb = NULL;
+        int hw_w = 0, hw_h = 0, hw_bpp = 8;
+        if (vga_gfx_get_hw_fb_info_ex(&hw_fb, &hw_w, &hw_h, &hw_bpp, NULL) && hw_bpp >= 15) {
+            vga_gfx_blit_xrgb8888_hardware((const uint32_t *)surf->pixels, w, h, (int)(stride >> 2), true);
+            gfx_scr_unlock();
+            __atomic_add_fetch(&s_gfx_frames_presented, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_gfx_direct_blits, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_gfx_pixels_converted, (uint64_t)px, __ATOMIC_RELAXED);
+            return 0;
+        }
+        xrgb_src = (const uint32_t *)surf->pixels;
     }
 
-    double exposure = (surf->exposure > 0.0) ? surf->exposure : 1.0;
-    const uint32_t *pal32 = vga_gfx_get_palette_xrgb8888();
-    const uint8_t *src_bytes = (const uint8_t *)surf->pixels;
-    if (exposure != 1.0) {
-        ipo_pixel_format_t hdr_fmt;
-        ipo_color_format_from_id(IPO_COLOR_FMT_RGBA64F, &hdr_fmt);
-        static ipo_rgba64f_t *s_scr_64f = NULL;
-        static size_t s_scr_64f_cap = 0u;
-        if (!kgrow_array((void **)&s_scr_64f, &s_scr_64f_cap, (size_t)w, sizeof(ipo_rgba64f_t), 64u)) {
-            gfx_scr_unlock();
-            return -1;
+    if (!xrgb_src) {
+        if (!s_scr_xrgb || s_scr_xrgb_cap < px) {
+            uint32_t *nb = (uint32_t *)krealloc(s_scr_xrgb, px * sizeof(uint32_t));
+            if (!nb) { gfx_scr_unlock(); return -1; }
+            s_scr_xrgb = nb;
+            s_scr_xrgb_cap = px;
         }
-        for (int y = 0; y < h; y++) {
-            const uint8_t *srow = src_bytes + (size_t)y * stride;
-            uint32_t *drow = s_scr_xrgb + (size_t)y * (size_t)w;
-            ipo_color_convert_scanline(&src_fmt, srow, &hdr_fmt, s_scr_64f, (uint32_t)w,
-                                       IPO_TONEMAP_NONE, pal32);
-            for (int i = 0; i < w; i++) {
-                s_scr_64f[i].r *= exposure;
-                s_scr_64f[i].g *= exposure;
-                s_scr_64f[i].b *= exposure;
+
+        const uint32_t *pal32 = vga_gfx_get_palette_xrgb8888();
+        const uint8_t *src_bytes = (const uint8_t *)surf->pixels;
+        if (exposure != 1.0) {
+            ipo_pixel_format_t hdr_fmt;
+            ipo_color_format_from_id(IPO_COLOR_FMT_RGBA64F, &hdr_fmt);
+            static ipo_rgba64f_t *s_scr_64f = NULL;
+            static size_t s_scr_64f_cap = 0u;
+            if (!kgrow_array((void **)&s_scr_64f, &s_scr_64f_cap, (size_t)w, sizeof(ipo_rgba64f_t), 64u)) {
+                gfx_scr_unlock();
+                return -1;
             }
-            ipo_color_convert_scanline(&hdr_fmt, s_scr_64f, &xrgb_fmt, drow, (uint32_t)w,
-                                       (ipo_tonemap_op_t)surf->tonemap_op, pal32);
+            for (int y = 0; y < h; y++) {
+                const uint8_t *srow = src_bytes + (size_t)y * stride;
+                uint32_t *drow = s_scr_xrgb + (size_t)y * (size_t)w;
+                ipo_color_convert_scanline(&src_fmt, srow, &hdr_fmt, s_scr_64f, (uint32_t)w,
+                                           IPO_TONEMAP_NONE, pal32);
+                for (int i = 0; i < w; i++) {
+                    s_scr_64f[i].r *= exposure;
+                    s_scr_64f[i].g *= exposure;
+                    s_scr_64f[i].b *= exposure;
+                }
+                ipo_color_convert_scanline(&hdr_fmt, s_scr_64f, &xrgb_fmt, drow, (uint32_t)w,
+                                           (ipo_tonemap_op_t)surf->tonemap_op, pal32);
+            }
+        } else {
+            for (int y = 0; y < h; y++) {
+                const void *srow = src_bytes + (size_t)y * stride;
+                uint32_t *drow = s_scr_xrgb + (size_t)y * (size_t)w;
+                ipo_color_convert_scanline(&src_fmt, srow, &xrgb_fmt, drow, (size_t)w,
+                                           (ipo_tonemap_op_t)surf->tonemap_op, pal32);
+            }
         }
-    } else {
-        for (int y = 0; y < h; y++) {
-            const void *srow = src_bytes + (size_t)y * stride;
-            uint32_t *drow = s_scr_xrgb + (size_t)y * (size_t)w;
-            ipo_color_convert_scanline(&src_fmt, srow, &xrgb_fmt, drow, (size_t)w,
-                                       (ipo_tonemap_op_t)surf->tonemap_op, pal32);
-        }
+        xrgb_src = s_scr_xrgb;
     }
 
     volatile void *hw_fb = NULL;
@@ -306,7 +340,7 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
     }
 
     if (hw_bpp >= 15) {
-        vga_gfx_blit_xrgb8888_hardware(s_scr_xrgb, w, h, w, true);
+        vga_gfx_blit_xrgb8888_hardware(xrgb_src, w, h, w, true);
     } else {
         /* 8-bpp fallback quantization via nearest 6x6x6 cube */
         static uint8_t *s_scr_8 = NULL;
@@ -318,7 +352,7 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
             s_scr_8_cap = px;
         }
         for (size_t i = 0; i < px; i++) {
-            uint32_t c = s_scr_xrgb[i];
+            uint32_t c = xrgb_src[i];
             int r = (int)(((c >> 16) & 0xFFu) * 5u + 127u) / 255u;
             int g = (int)(((c >> 8) & 0xFFu) * 5u + 127u) / 255u;
             int b = (int)((c & 0xFFu) * 5u + 127u) / 255u;
@@ -348,13 +382,14 @@ int ipo_gfx_k_get_stats(ipo_gfx_stats_t *out_stats) {
         __atomic_load_n(&s_gfx_pixels_converted, __ATOMIC_RELAXED) + wm_px;
     out_stats->active_hw_bpp = (uint32_t)vga_gfx_get_active_bpp();
     out_stats->active_render_fmt_id = IPO_COLOR_FMT_RGBA64F;
-    out_stats->lfb_wc_active = (vbe_bga_is_available() && vbe_bga_is_wc_enabled()) ? 1u : 0u;
+    out_stats->lfb_wc_active = (vbe_bga_is_primary_active() && vbe_bga_is_wc_enabled()) ? 1u : 0u;
     return 0;
 }
 
 int ipo_gfx_k_get_palette32(uint32_t *out_xrgb256) {
     if (!out_xrgb256) return -1;
     const uint32_t *pal = vga_gfx_get_palette_xrgb8888();
+    if (!pal) return -1;
     memcpy(out_xrgb256, pal, 256u * sizeof(uint32_t));
     return 0;
 }

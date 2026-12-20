@@ -13,7 +13,8 @@
 #include <string.h>
 #include "x86_intrinsics.h"
 
-#define IPO_IDT_ENTRY_FLAGS    0xEEu
+#define IPO_IDT_EXC_GATE_FLAGS 0x8Eu   /* DPL=0 interrupt gate (IF=0) for CPU exceptions */
+#define IPO_IDT_ENTRY_FLAGS    0xEEu   /* DPL=3 gate for INT 0x80 syscall entry */
 #define IPO_KERNEL_CODE_SEG    0x08u
 #define IPO_KERNEL_CODE64_SEG  0x38u
 
@@ -688,7 +689,7 @@ void syscall_trap_init(void) {
     kernel_gdt[8] = 0x00CF93000000FFFFULL;
 
     for (int i = 0; i < 32; i++) {
-        ipo_idt_set_gate_pair((uint8_t)i, isr_stub_table[i], lm64_isr_stub_table[i], IPO_IDT_ENTRY_FLAGS);
+        ipo_idt_set_gate_pair((uint8_t)i, isr_stub_table[i], lm64_isr_stub_table[i], IPO_IDT_EXC_GATE_FLAGS);
     }
 
     /* Remap PIC to vectors 0x20..0x2F and unmask IRQ0 (PIT) */

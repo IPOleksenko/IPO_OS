@@ -53,6 +53,36 @@ bool     virtio_gpu_scanout_present_xrgb8888(const uint32_t *xrgb, int width, in
                                              int stride_pixels, int rx, int ry, int rw, int rh);
 void     virtio_gpu_scanout_disable(void);
 
+/* Hardware cursor queue (cursorq) support */
+bool     virtio_gpu_cursor_supported(void);
+bool     virtio_gpu_cursor_set_image(const uint32_t *argb_64x64, uint32_t hot_x, uint32_t hot_y);
+bool     virtio_gpu_cursor_move(int32_t x, int32_t y, bool visible);
+
+/* Zero-readback VirGL 3D WM compositor helpers */
+bool     virtio_gpu_wm_3d_compositor_ready(void);
+bool     virtio_gpu_wm_present_3d_window(const uint32_t *ui_xrgb, int hw_w, int hw_h,
+                                         struct wm_window *const *wins, int win_count,
+                                         int max_py, bool top_fs);
+void     virtio_gpu_release_window_resource(uint32_t gpu_res_id);
+
+typedef struct {
+    uint32_t backend_mode; /* 0=CPU, 1=VirtIO-2D, 2=VirGL-3D */
+    uint8_t  wm_active;
+    uint8_t  cursorq_active;
+    uint8_t  double_buffered;
+    uint8_t  reserved0;
+    uint64_t blits_gpu_to_gpu;
+    uint64_t readbacks_cpu;
+    uint64_t xfers_2d;
+    uint64_t flushes;
+    uint64_t cursor_moves;
+    uint64_t inflight_peak;
+    uint64_t timeouts;
+    uint64_t oom_fallbacks;
+} ipo_gpu_telemetry_t;
+
+void     virtio_gpu_get_telemetry(ipo_gpu_telemetry_t *out);
+
 /* Present a rendered GPU color target directly into a WM window or screen. */
 int      virtio_gpu_present_res_to_window(uint32_t res_id, struct wm_window *win,
                                           int src_w, int src_h, uint32_t caller_pid);

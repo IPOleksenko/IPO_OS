@@ -147,6 +147,15 @@ struct wm_window {
     bool       has_custom_palette;
     uint32_t  *palette_xrgb;
     size_t     palette_xrgb_cap;
+
+    /* Zero-readback VirtIO-GPU / VirGL 3D window surface (kernel-only tail) */
+    uint32_t   gpu_res_id;
+    uint32_t   gpu_ctx_id;
+    uint32_t   gpu_w;
+    uint32_t   gpu_h;
+    uint32_t   gpu_fmt;
+    bool       gpu_res_valid;
+    bool       gpu_dirty;
 };
 
 /* wm_session_start() switches mode and returns immediately; wm_create_window()
@@ -162,6 +171,9 @@ wm_window_t *wm_create_window(const wm_window_options_t *opts);
 void         wm_destroy_window(wm_window_t *win);
 void         wm_destroy_windows_for_pid(uint32_t pid);
 bool         wm_is_window_valid(wm_window_t *win);
+bool         wm_window_owned_by_pid(wm_window_t *win, uint32_t pid);
+uint32_t     wm_get_service_cpu_id(void);
+uint64_t     wm_get_composites_count(void);
 
 int          wm_get_window_count(void);
 int          wm_get_window_count_for_pid(uint32_t pid);

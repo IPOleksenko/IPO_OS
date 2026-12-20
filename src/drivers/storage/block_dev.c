@@ -50,7 +50,8 @@ int block_dev_register(block_device_t *bdev) {
 
     char *unique_name = NULL;
     size_t base_len = strlen(bdev->name);
-    for (uint32_t suffix = 0u; suffix < 64u; suffix++) {
+    for (uint32_t suffix = 0u; ; suffix++) {
+        if (base_len > SIZE_MAX - 16u) break;
         size_t need = base_len + 16u;
         char *cand = (char *)kmalloc(need);
         if (!cand) break;
@@ -71,27 +72,24 @@ int block_dev_register(block_device_t *bdev) {
             break;
         }
         kfree(cand);
+        if (suffix == UINT32_MAX) break;
     }
 
+    if (!unique_name) {
+        spin_unlock_nopreempt(&s_block_dev_lock);
+        return -2;
+    }
     block_device_t *node = (block_device_t *)kmalloc(sizeof(block_device_t));
     if (!node) {
-        if (unique_name) kfree(unique_name);
+        kfree(unique_name);
         spin_unlock_nopreempt(&s_block_dev_lock);
         return -2;
     }
 
     memcpy(node, bdev, sizeof(block_device_t));
-    node->name = unique_name ? unique_name : (char *)kmalloc(base_len + 1u);
-    if (!node->name) {
-        kfree(node);
-        spin_unlock_nopreempt(&s_block_dev_lock);
-        return -2;
-    }
-    if (!unique_name) {
-        memcpy(node->name, bdev->name, base_len + 1u);
-    }
-    node->id = (bdev->id != 0) ? bdev->id : s_next_bdev_id++;
-    if (bdev->id >= s_next_bdev_id) {
+    node->name = unique_name;
+    node->id = (bdev->id != 0u) ? bdev->id : (s_next_bdev_id ? s_next_bdev_id++ : 1u);
+    if (bdev->id >= s_next_bdev_id && bdev->id < UINT32_MAX) {
         s_next_bdev_id = bdev->id + 1u;
     }
     if (node->sector_size == 0) node->sector_size = 512;
@@ -178,7 +176,9 @@ block_device_t *block_dev_get(const char *name) {
         if (valid_num) {
             curr = s_block_dev_head;
             while (curr) {
-                if ((uint32_t)(uintptr_t)curr->priv_data == idx) {
+                /* Restrict numeric/ataN fallback to ATA devices to avoid pointer truncation aliasing */
+                if (curr->name && strncmp(curr->name, "ata", 3u) == 0 &&
+                    (uint32_t)(uintptr_t)curr->priv_data == idx) {
                     spin_unlock_nopreempt(&s_block_dev_lock);
                     return curr;
                 }
@@ -263,6 +263,7 @@ bool block_dev_write(block_device_t *bdev, uint64_t lba, uint64_t count, const v
 bool block_dev_next_phys_run(const void *buf, size_t offset, size_t total_bytes,
                              bool require_writable, uint64_t *out_paddr, size_t *out_len) {
     if (!buf || !out_paddr || !out_len || offset >= total_bytes) return false;
+    if ((uintptr_t)buf > UINTPTR_MAX - offset) return false;
     ipo_vaddr_t vaddr = (ipo_vaddr_t)(uintptr_t)buf + (ipo_vaddr_t)offset;
     ipo_paddr_t p0 = address_space_virt_to_phys(vaddr, require_writable);
     if (p0 == 0u) return false;
@@ -272,6 +273,7 @@ bool block_dev_next_phys_run(const void *buf, size_t offset, size_t total_bytes,
     if (run > total_bytes - offset) run = total_bytes - offset;
 
     while (offset + run < total_bytes) {
+        if (vaddr > (ipo_vaddr_t)UINTPTR_MAX - run || p0 > (ipo_paddr_t)UINT64_MAX - run) break;
         ipo_vaddr_t next_va = vaddr + (ipo_vaddr_t)run;
         ipo_paddr_t next_pa = address_space_virt_to_phys(next_va, require_writable);
         if (next_pa != p0 + (ipo_paddr_t)run) {

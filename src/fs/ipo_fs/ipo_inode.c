@@ -363,9 +363,7 @@ int64_t allocate_inode(void) {
 
 static void free_extent_blocks(const struct ipo_extent *ext) {
     if (ext->block_count == 0 || ext->physical_block == 0) return;
-    for (uint32_t b = 0; b < ext->block_count; b++) {
-        free_block(ext->physical_block + b);
-    }
+    (void)free_blocks_range(ext->physical_block, ext->block_count);
 }
 
 static bool check_inode_allocated(uint64_t inode_no) {

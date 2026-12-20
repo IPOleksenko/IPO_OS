@@ -2,6 +2,7 @@
 #include <driver/pci.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
+#include <memory/address_space.h>
 #include <kernel/irq.h>
 #include <system/timer.h>
 #include <stdio.h>
@@ -247,7 +248,8 @@ static bool vsnd_setup_queue(uint16_t qidx, vsnd_queue_t *q, bool alloc_now) {
     q->notify_ptr = (volatile uint16_t *)(s_vsnd.notify_base +
                         (uint32_t)s_vsnd.common->queue_notify_off * s_vsnd.notify_mult);
 
-    uint64_t pbase = (uint64_t)(uintptr_t)mem;
+    uint64_t pbase = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)mem, false);
+    if (pbase == 0u) return false;
     s_vsnd.common->queue_msix_vector = 0xFFFFu;
     s_vsnd.common->queue_desc_lo   = (uint32_t)pbase;
     s_vsnd.common->queue_desc_hi   = (uint32_t)(pbase >> 32);
@@ -281,12 +283,13 @@ static bool vsnd_ctrl_exec(const void *req, uint32_t req_len, void *resp, uint32
     memset(resp_dma, 0, resp_len);
 
     vsnd_queue_t *q = &s_vsnd.ctrlq;
-    q->desc[0].addr  = (uint64_t)(uintptr_t)req_dma;
+    if (q->qsz < 2u) return false;
+    q->desc[0].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)req_dma, false);
     q->desc[0].len   = req_len;
     q->desc[0].flags = 1u; /* NEXT */
     q->desc[0].next  = 1u;
 
-    q->desc[1].addr  = (uint64_t)(uintptr_t)resp_dma;
+    q->desc[1].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)resp_dma, false);
     q->desc[1].len   = resp_len;
     q->desc[1].flags = 2u; /* WRITE */
     q->desc[1].next  = 0u;
@@ -318,7 +321,7 @@ static void vsnd_reap_tx(void) {
         uint32_t head = q->used->ring[us].id;
         q->last_used++;
         uint32_t slot = head / 3u;
-        if (slot < VSND_PERIOD_SLOTS && s_vsnd.tx_inflight[slot]) {
+        if ((head % 3u) == 0u && slot < VSND_PERIOD_SLOTS && s_vsnd.tx_inflight[slot]) {
             s_vsnd.tx_inflight[slot] = false;
             s_vsnd.tx_completed += VSND_PERIOD_FRAMES;
         }
@@ -337,21 +340,23 @@ static void vsnd_submit_ready_tx(void) {
         if (s_vsnd.tx_inflight[slot]) break;
 
         uint16_t d0 = (uint16_t)(slot * 3u);
+        if ((uint32_t)d0 + 2u >= (uint32_t)q->qsz) break;
         s_vsnd.tx_hdrs[slot].stream_id = s_vsnd.out_stream_id;
         s_vsnd.tx_stats[slot].status = 0u;
         s_vsnd.tx_stats[slot].latency_bytes = 0u;
 
-        q->desc[d0].addr  = (uint64_t)(uintptr_t)&s_vsnd.tx_hdrs[slot];
+        q->desc[d0].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)&s_vsnd.tx_hdrs[slot], false);
         q->desc[d0].len   = sizeof(vsnd_pcm_xfer_t);
         q->desc[d0].flags = 1u;
         q->desc[d0].next  = (uint16_t)(d0 + 1u);
 
-        q->desc[d0 + 1u].addr  = (uint64_t)(uintptr_t)s_vsnd.out_ring + (uint64_t)slot * VSND_PERIOD_BYTES;
+        q->desc[d0 + 1u].addr  = (uint64_t)address_space_virt_to_phys(
+            (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_vsnd.out_ring + (size_t)slot * VSND_PERIOD_BYTES), false);
         q->desc[d0 + 1u].len   = VSND_PERIOD_BYTES;
         q->desc[d0 + 1u].flags = 1u;
         q->desc[d0 + 1u].next  = (uint16_t)(d0 + 2u);
 
-        q->desc[d0 + 2u].addr  = (uint64_t)(uintptr_t)&s_vsnd.tx_stats[slot];
+        q->desc[d0 + 2u].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)&s_vsnd.tx_stats[slot], false);
         q->desc[d0 + 2u].len   = sizeof(vsnd_pcm_status_t);
         q->desc[d0 + 2u].flags = 2u; /* WRITE */
         q->desc[d0 + 2u].next  = 0u;
@@ -433,13 +438,15 @@ static void vsnd_stop(void) {
     vsnd_pcm_hdr_t cmd = { .code = VSND_R_PCM_STOP, .stream_id = s_vsnd.out_stream_id };
     uint32_t st = 0u;
     (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
-    for (int i = 0; i < 5000 && s_vsnd.tx_completed < s_vsnd.tx_submitted; i++) {
+    uint32_t t0 = timer_millis();
+    while (s_vsnd.tx_completed < s_vsnd.tx_submitted && (uint32_t)(timer_millis() - t0) < 250u) {
         vsnd_reap_tx();
         __asm__ volatile("pause");
     }
     cmd.code = VSND_R_PCM_RELEASE;
     (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
     vsnd_reap_tx();
+    s_vsnd.txq.last_used = s_vsnd.txq.used->idx;
     s_vsnd.tx_running = false;
 }
 
@@ -458,21 +465,23 @@ static void vsnd_set_master_vol(uint8_t left, uint8_t right) {
 static void vsnd_submit_rx_slot(uint32_t slot) {
     vsnd_queue_t *q = &s_vsnd.rxq;
     uint16_t d0 = (uint16_t)(slot * 3u);
+    if ((uint32_t)d0 + 2u >= (uint32_t)q->qsz) return;
     s_vsnd.rx_hdrs[slot].stream_id = s_vsnd.in_stream_id;
     s_vsnd.rx_stats[slot].status = 0u;
     s_vsnd.rx_stats[slot].latency_bytes = 0u;
 
-    q->desc[d0].addr  = (uint64_t)(uintptr_t)&s_vsnd.rx_hdrs[slot];
+    q->desc[d0].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)&s_vsnd.rx_hdrs[slot], false);
     q->desc[d0].len   = sizeof(vsnd_pcm_xfer_t);
     q->desc[d0].flags = 1u;
     q->desc[d0].next  = (uint16_t)(d0 + 1u);
 
-    q->desc[d0 + 1u].addr  = (uint64_t)(uintptr_t)s_vsnd.in_ring + (uint64_t)slot * VSND_PERIOD_BYTES;
+    q->desc[d0 + 1u].addr  = (uint64_t)address_space_virt_to_phys(
+        (ipo_vaddr_t)(uintptr_t)((uint8_t *)s_vsnd.in_ring + (size_t)slot * VSND_PERIOD_BYTES), false);
     q->desc[d0 + 1u].len   = VSND_PERIOD_BYTES;
     q->desc[d0 + 1u].flags = 3u; /* NEXT | WRITE */
     q->desc[d0 + 1u].next  = (uint16_t)(d0 + 2u);
 
-    q->desc[d0 + 2u].addr  = (uint64_t)(uintptr_t)&s_vsnd.rx_stats[slot];
+    q->desc[d0 + 2u].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)&s_vsnd.rx_stats[slot], false);
     q->desc[d0 + 2u].len   = sizeof(vsnd_pcm_status_t);
     q->desc[d0 + 2u].flags = 2u; /* WRITE */
     q->desc[d0 + 2u].next  = 0u;

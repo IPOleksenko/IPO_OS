@@ -10,24 +10,45 @@ static pci_device_t *s_pci_devices = NULL;
 static uint32_t s_pci_count = 0;
 static uint32_t s_pci_capacity = 0;
 
+static spinlock_t s_pci_cfg_lock = {0};
+
 uint32_t pci_read_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
     uint32_t address = (uint32_t)((1u << 31) |
                                  ((uint32_t)bus << 16) |
                                  ((uint32_t)slot << 11) |
                                  ((uint32_t)func << 8) |
                                  (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
     outl(PCI_CONFIG_ADDRESS, address);
-    return inl(PCI_CONFIG_DATA);
+    uint32_t val = inl(PCI_CONFIG_DATA);
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
+    return val;
 }
 
 uint16_t pci_read_word(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    uint32_t dword = pci_read_dword(bus, slot, func, offset);
-    return (uint16_t)((dword >> ((offset & 2) * 8)) & 0xFFFF);
+    uint32_t address = (uint32_t)((1u << 31) |
+                                 ((uint32_t)bus << 16) |
+                                 ((uint32_t)slot << 11) |
+                                 ((uint32_t)func << 8) |
+                                 (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
+    outl(PCI_CONFIG_ADDRESS, address);
+    uint16_t val = inw((uint16_t)(PCI_CONFIG_DATA + (offset & 2u)));
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
+    return val;
 }
 
 uint8_t pci_read_byte(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    uint32_t dword = pci_read_dword(bus, slot, func, offset);
-    return (uint8_t)((dword >> ((offset & 3) * 8)) & 0xFF);
+    uint32_t address = (uint32_t)((1u << 31) |
+                                 ((uint32_t)bus << 16) |
+                                 ((uint32_t)slot << 11) |
+                                 ((uint32_t)func << 8) |
+                                 (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
+    outl(PCI_CONFIG_ADDRESS, address);
+    uint8_t val = inb((uint16_t)(PCI_CONFIG_DATA + (offset & 3u)));
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
+    return val;
 }
 
 void pci_write_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
@@ -36,22 +57,35 @@ void pci_write_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, ui
                                  ((uint32_t)slot << 11) |
                                  ((uint32_t)func << 8) |
                                  (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
     outl(PCI_CONFIG_ADDRESS, address);
     outl(PCI_CONFIG_DATA, val);
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
 }
 
 void pci_write_word(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint16_t val) {
-    uint32_t dword = pci_read_dword(bus, slot, func, offset);
-    uint32_t shift = (offset & 2) * 8;
-    dword = (dword & ~(0xFFFFu << shift)) | ((uint32_t)val << shift);
-    pci_write_dword(bus, slot, func, offset, dword);
+    /* Native 16-bit write avoids clearing RW1C bits in the adjacent half (e.g. Status at 0x06) */
+    uint32_t address = (uint32_t)((1u << 31) |
+                                 ((uint32_t)bus << 16) |
+                                 ((uint32_t)slot << 11) |
+                                 ((uint32_t)func << 8) |
+                                 (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
+    outl(PCI_CONFIG_ADDRESS, address);
+    outw((uint16_t)(PCI_CONFIG_DATA + (offset & 2u)), val);
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
 }
 
 void pci_write_byte(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t val) {
-    uint32_t dword = pci_read_dword(bus, slot, func, offset);
-    uint32_t shift = (offset & 3) * 8;
-    dword = (dword & ~(0xFFu << shift)) | ((uint32_t)val << shift);
-    pci_write_dword(bus, slot, func, offset, dword);
+    uint32_t address = (uint32_t)((1u << 31) |
+                                 ((uint32_t)bus << 16) |
+                                 ((uint32_t)slot << 11) |
+                                 ((uint32_t)func << 8) |
+                                 (offset & 0xFC));
+    ipo_reg_t f = spin_lock_irqsave(&s_pci_cfg_lock);
+    outl(PCI_CONFIG_ADDRESS, address);
+    outb((uint16_t)(PCI_CONFIG_DATA + (offset & 3u)), val);
+    spin_unlock_irqrestore(&s_pci_cfg_lock, f);
 }
 
 static char *pci_dup_clean_ascii(const uint8_t *raw, size_t max_len) {

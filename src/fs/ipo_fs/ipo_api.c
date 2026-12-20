@@ -683,7 +683,7 @@ static bool ipo_fs_ftruncate_locked(int fd, uint64_t size) {
         return false;
     }
     if (fds[fd].offset > size && size > 0) {
-        /* POSIX leaves file offset unchanged on ftruncate; leave fds[fd].offset intact */
+        /* Keep file offset unchanged on ftruncate; leave fds[fd].offset intact */
     }
     return true;
 }
@@ -1113,7 +1113,7 @@ void ipo_fs_wipe_storage(void) {
                    bdev->name ? bdev->name : "disk", (uint32_t)bdev->total_sectors);
 
             if (bdev->total_sectors >= 4096) {
-                for (uint64_t lba = 4079; lba < 4096; lba += 8) {
+                for (uint64_t lba = 4078; lba < 4096; lba += 8) {
                     uint16_t count = (4096 - lba < 8) ? (uint16_t)(4096 - lba) : 8;
                     block_dev_write(bdev, lba, count, zero_buf);
                 }

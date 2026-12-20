@@ -50,6 +50,8 @@ typedef struct {
 bool     vbe_bga_probe(vbe_bga_info_t *out_info);
 bool     vbe_bga_is_available(void);
 bool     vbe_bga_is_enabled(void);
+bool     vbe_bga_is_primary_active(void);
+void     vbe_bga_set_superseded(bool superseded);
 bool     vbe_bga_mode_request_valid(int width, int height, int bpp);
 void     vbe_bga_disable(void);
 ipo_paddr_t vbe_bga_get_lfb_address(void);

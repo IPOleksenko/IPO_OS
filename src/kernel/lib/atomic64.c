@@ -19,7 +19,7 @@ static inline uint32_t atomic64_lock_irqsave(void) {
         if (prev == 0) {
             break;
         }
-        __asm__ volatile("nop" ::: "memory");
+        __asm__ volatile("pause" ::: "memory");
     }
     return eflags;
 }

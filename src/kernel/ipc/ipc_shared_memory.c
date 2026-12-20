@@ -178,7 +178,7 @@ bool ipc_shared_memory_is_locked(void) {
 }
 
 void ipc_shared_memory_force_unlock(void) {
-    spin_unlock(&ipc_shm_lock);
+    /* Never blindly break another CPU's active ipc_shm_lock on cross-core crash. */
 }
 
 static int ipc_shm_create(const char *user_name, ipo_size_t size,

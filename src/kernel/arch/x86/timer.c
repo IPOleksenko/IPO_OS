@@ -25,9 +25,37 @@ static volatile uint32_t timer_ticks = 0;
 static uint64_t tsc_per_ms = TSC_FALLBACK_PER_MS;
 static uint64_t last_tsc_value = 0ULL;
 static uint32_t last_slice_yield_ms = 0;
+static bool s_has_cpuid = false;
+static bool s_has_tsc = false;
 static spinlock_t s_timer_lock = {0};
 
+static bool timer_probe_cpuid(void) {
+#if defined(__i386__)
+    uint32_t eflags_before = 0u, eflags_after = 0u;
+    __asm__ volatile(
+        "pushfl\n\t"
+        "popl %0\n\t"
+        "movl %0, %1\n\t"
+        "xorl $0x00200000, %1\n\t"
+        "pushl %1\n\t"
+        "popfl\n\t"
+        "pushfl\n\t"
+        "popl %1\n\t"
+        "pushl %0\n\t"
+        "popfl"
+        : "=&r"(eflags_before), "=&r"(eflags_after)
+        :
+        : "cc");
+    return ((eflags_before ^ eflags_after) & 0x00200000u) != 0u;
+#else
+    return true;
+#endif
+}
+
 uint64_t read_tsc(void) {
+    if (!s_has_tsc) {
+        return 0ULL;
+    }
     uint32_t lo;
     uint32_t hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -41,6 +69,9 @@ static inline void cpuid_query(uint32_t leaf, uint32_t *eax, uint32_t *ebx, uint
 }
 
 static uint64_t calibrate_tsc_per_ms(void) {
+    if (!s_has_cpuid || !s_has_tsc) {
+        return TSC_FALLBACK_PER_MS;
+    }
     uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
     cpuid_query(0, &max_leaf, &ebx, &ecx, &edx);
 
@@ -120,6 +151,17 @@ uint64_t timer_get_tsc_per_ms(void) {
 
 void timer_init(void) {
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_timer_lock);
+    s_has_cpuid = timer_probe_cpuid();
+    s_has_tsc = false;
+    if (s_has_cpuid) {
+        uint32_t max_leaf = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        cpuid_query(0u, &max_leaf, &ebx, &ecx, &edx);
+        if (max_leaf >= 1u) {
+            uint32_t eax1 = 0u;
+            cpuid_query(1u, &eax1, &ebx, &ecx, &edx);
+            s_has_tsc = (edx & (1u << 4)) != 0u;
+        }
+    }
     timer_ms = 0;
     timer_ms64 = 0ULL;
     timer_ticks = 0;
@@ -128,8 +170,12 @@ void timer_init(void) {
     last_slice_yield_ms = 0;
     pit_init(1000u);
     spin_unlock_irqrestore(&s_timer_lock, irq_flags);
-    printf("[timer] PIT initialized at 1000 Hz, calibrated TSC: %u MHz (%u ticks/ms).\n",
-           (uint32_t)(tsc_per_ms / 1000ULL), (uint32_t)tsc_per_ms);
+    if (s_has_tsc) {
+        printf("[timer] PIT initialized at 1000 Hz, calibrated TSC: %u MHz (%u ticks/ms).\n",
+               (uint32_t)(tsc_per_ms / 1000ULL), (uint32_t)tsc_per_ms);
+    } else {
+        printf("[timer] PIT initialized at 1000 Hz (no TSC detected; using PIT fallback).\n");
+    }
 }
 
 static void timer_update_locked(void) {
@@ -158,7 +204,7 @@ void timer_update(void) {
     spin_unlock_irqrestore(&s_timer_lock, irq_flags);
 }
 
-#define PROCESS_TIMESLICE_MS 4u
+#define PROCESS_TIMESLICE_MS 10u
 
 static void timer_preempt_if_due(void) {
     if (!process_is_batch_active()) {
@@ -192,8 +238,8 @@ void timer_irq_handler(void) {
     uint64_t before_tsc = last_tsc_value;
     uint32_t prev_ms = timer_ms;
     timer_update_locked();
-    if (timer_ms == prev_ms && read_tsc() == before_tsc) {
-        /* Fallback only if hardware TSC is not advancing */
+    if (!s_has_tsc || (timer_ms == prev_ms && read_tsc() == before_tsc)) {
+        /* PIT 1000 Hz tick fallback when TSC is absent or stalled */
         timer_ms++;
         timer_ms64++;
         timer_ticks++;

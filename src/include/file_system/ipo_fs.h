@@ -168,9 +168,11 @@ int64_t allocate_block(void);
 int64_t allocate_contiguous_blocks(uint32_t count);
 int64_t allocate_contiguous_blocks_unzeroed(uint32_t count);
 bool free_block(uint64_t phys_block);
+bool free_blocks_range(uint64_t phys_block, uint32_t count);
 
 bool bitmap_get(uint64_t bitmap_start, uint64_t bit_index);
 bool bitmap_set(uint64_t bitmap_start, uint64_t bit_index, bool value);
+bool bitmap_clear_range(uint64_t bitmap_start, uint64_t start_bit, uint64_t count);
 uint32_t bitmap_count_set(uint64_t bitmap_start, uint64_t total_bits);
 
 bool read_inode(uint64_t inode_no, struct ipo_inode *out);

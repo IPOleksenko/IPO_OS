@@ -46,6 +46,20 @@ bool vbe_bga_probe(vbe_bga_info_t *out_info) {
             pci_found = true;
         }
     }
+    /* Probe DISPI framebuffer registers FIRST before touching PCI Command bits on unrelated GPUs */
+    bga_write_register(VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
+    uint16_t id = bga_read_register(VBE_DISPI_INDEX_ID);
+    if (id < VBE_DISPI_ID0 || id > VBE_DISPI_ID5) {
+        bga_write_register(VBE_DISPI_INDEX_ID, VBE_DISPI_ID4);
+        id = bga_read_register(VBE_DISPI_INDEX_ID);
+    }
+
+    if (id < VBE_DISPI_ID0 || id > VBE_DISPI_ID5) {
+        g_bga_info.available = false;
+        if (out_info) memset(out_info, 0, sizeof(*out_info));
+        return false;
+    }
+
     if (pci_found) {
         /* Enable I/O space (bit 0), memory space (bit 1), and bus mastering (bit 2) */
         uint16_t cmd = pci_read_word(dev.bus, dev.slot, dev.func, 0x04);
@@ -58,20 +72,6 @@ bool vbe_bga_probe(vbe_bga_info_t *out_info) {
                 g_bga_info.lfb_addr = bar0;
             }
         }
-    }
-
-    /* Probe DISPI framebuffer registers on I/O ports 0x1CE / 0x1CF */
-    bga_write_register(VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
-    uint16_t id = bga_read_register(VBE_DISPI_INDEX_ID);
-    if (id < VBE_DISPI_ID0 || id > VBE_DISPI_ID5) {
-        bga_write_register(VBE_DISPI_INDEX_ID, VBE_DISPI_ID4);
-        id = bga_read_register(VBE_DISPI_INDEX_ID);
-    }
-
-    if (id < VBE_DISPI_ID0 || id > VBE_DISPI_ID5) {
-        g_bga_info.available = false;
-        if (out_info) memset(out_info, 0, sizeof(*out_info));
-        return false;
     }
 
     g_bga_info.available = true;
@@ -109,6 +109,15 @@ bool vbe_bga_is_available(void) {
 }
 
 static int s_bga_enabled_cached = -1;
+static bool s_bga_superseded = false;
+
+void vbe_bga_set_superseded(bool superseded) {
+    s_bga_superseded = superseded;
+}
+
+bool vbe_bga_is_primary_active(void) {
+    return vbe_bga_is_available() && !s_bga_superseded;
+}
 
 static void bga_program_mode_regs(uint16_t w, uint16_t h, uint16_t bpp) {
     bga_write_register(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
@@ -131,16 +140,27 @@ bool vbe_bga_is_enabled(void) {
 }
 
 bool vbe_bga_mode_request_valid(int width, int height, int bpp) {
-    if (!vbe_bga_is_available() || width <= 0 || height <= 0 ||
-        (bpp != 8 && bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32)) {
+    if (!vbe_bga_is_available() || width <= 0 || height <= 0) {
         return false;
     }
-
+    int bit = -1;
+    uint64_t bpp_bytes = 0ULL;
+    if (bpp == 8)       { bit = 0; bpp_bytes = 1ULL; }
+    else if (bpp == 15) { bit = 1; bpp_bytes = 2ULL; }
+    else if (bpp == 16) { bit = 2; bpp_bytes = 2ULL; }
+    else if (bpp == 24) { bit = 3; bpp_bytes = 3ULL; }
+    else if (bpp == 32) { bit = 4; bpp_bytes = 4ULL; }
+    else return false;
+    if ((s_bga_bpp_mask & (1u << bit)) == 0u) return false;
+    if (s_bga_vram_bytes > 0u) {
+        uint64_t need = (uint64_t)(uint32_t)width * (uint64_t)(uint32_t)height * bpp_bytes;
+        if (need > (uint64_t)s_bga_vram_bytes) return false;
+    }
     return true;
 }
 
 void vbe_bga_disable(void) {
-    if (vbe_bga_is_available()) {
+    if (vbe_bga_is_available() && !s_bga_superseded) {
         bga_write_register(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         s_bga_enabled_cached = 0;
     }
@@ -232,7 +252,7 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
 
 void vbe_bga_restore_text_mode(void) {
     virtio_gpu_scanout_disable();
-    if (vbe_bga_is_available()) {
+    if (vbe_bga_is_available() && !s_bga_superseded) {
         bga_write_register(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         s_bga_enabled_cached = 0;
     }
