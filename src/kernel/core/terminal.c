@@ -990,6 +990,7 @@ bool terminal_is_builtin(const char *name) {
         "df",
         "free",
         "drivers",
+        "kernel_modules",
         "kernel_symbols",
         "storage",
         "keymap",
@@ -1070,10 +1071,21 @@ static void builtin_help(void) {
     printf("        'set <width> <height>' to specify a size in pixels.\n");
     printf("        width, height - Horizontal and vertical cursor size in pixels (>= 1).\n");
     printf("  [Drivers & Kernel Modules]\n");
-    printf("    drivers [list | info <id/name> | unload <id/name> | status]\n");
-    printf("      - Manage loaded kernel drivers (run a driver binary as an app to load/register it).\n");
+    printf("    drivers [list | status | info <pid|name> | unload <pid|name>]\n");
+    printf("      - View and stop active drivers (run a driver app to add it; one app may provide multiple drivers):\n");
+    printf("          list (default)     : Show all running drivers with their PID, name, app, capabilities, and description.\n");
+    printf("          status             : Show how many drivers and driver apps are currently running.\n");
+    printf("          info <pid|name>    : Show full details for a driver by name or for all drivers of the given PID.\n");
+    printf("          unload <pid|name>  : Stop a driver by name, or stop all drivers belonging to the given PID.\n");
+    printf("    kernel_modules [list | status | info <id|name> | unload <id|name> | symbols [filter]]\n");
+    printf("      - View and unload active kernel modules (run a module app to add it; one app may provide multiple modules):\n");
+    printf("          list (default)     : Show all loaded kernel modules with their ID, name, author, size, and status.\n");
+    printf("          status             : Show how many kernel modules are loaded and how many kernel symbols are available.\n");
+    printf("          info <id|name>     : Show full details for a kernel module by its ID or name.\n");
+    printf("          unload <id|name>   : Disable and remove a loaded kernel module by its ID or name.\n");
+    printf("          symbols [filter]   : Show available kernel symbols, optionally filtered by text.\n");
     printf("    kernel_symbols [filter]\n");
-    printf("      - Inspect generated kernel symbol names and addresses.\n");
+    printf("      - Alias for 'kernel_modules symbols [filter]': show available kernel symbols.\n");
     printf("\n");
     printf("  [Hardware Resources & Infrastructure]\n");
     printf("    hardware [overview | list | cpu | memory | pci | storage | network | usb | refresh | info <id> | status]\n");
@@ -3291,13 +3303,126 @@ static void builtin_kernel_symbols(int argc, char **argv) {
     }
 }
 
+static bool parse_strict_u32(const char *s, uint32_t *out) {
+    if (!s || !s[0] || !out) return false;
+    uint32_t val = 0u;
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        uint32_t digit = (uint32_t)(s[i] - '0');
+        if (val > (0xFFFFFFFFu - digit) / 10u) return false;
+        val = val * 10u + digit;
+    }
+    *out = val;
+    return true;
+}
+
+static void builtin_driver_print_one(const driver_t *d) {
+    if (!d) return;
+    printf("=== Driver: %s ===\n", (d->name && d->name[0]) ? d->name : "Unknown");
+    printf("  Description: %s\n", (d->description && d->description[0]) ? d->description : "Unknown");
+    if (d->owner && process_is_valid((process_t *)d->owner)) {
+        process_t *p = (process_t *)d->owner;
+        printf("  Owner PID:   %u (%s)\n", p->pid, (p->name && p->name[0]) ? p->name : "Unknown");
+    } else if (d->flags & DRIVER_FLAG_KERNEL) {
+        printf("  Owner:       Kernel Core\n");
+    }
+    printf("  Flags:       0x%08x (%s)\n",
+           d->flags, (d->flags & DRIVER_FLAG_ACTIVE) ? "ACTIVE" : "REGISTERED");
+    printf("  Hooks:       ");
+    bool any = false;
+    if (d->on_tick) { printf("Timer "); any = true; }
+    if (d->on_key) { printf("Keyboard "); any = true; }
+    if (d->on_command) { printf("Command "); any = true; }
+    if (d->on_char_output) { printf("CharOut "); any = true; }
+    if (d->read || d->write) { printf("I/O "); any = true; }
+    if (!any) printf("-");
+    putchar('\n');
+}
+
 static void builtin_drivers(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "list") == 0) {
-        printf("=== Loaded Drivers & Dynamic Modules ===\n");
-        printf("  Loaded Dynamic Drivers:  %u active\n", driver_count_kernel() + driver_count_user());
-        printf("  Dynamic Modules (KMOD):  %u loaded\n\n", kmod_count());
+        uint32_t total = driver_count_user() + driver_count_kernel();
+        printf("=== Drivers ===\n");
+        printf("  Active Drivers:  %u (%u process(es))\n\n",
+               total, driver_count_owner_pids());
         driver_print_list();
-        printf("\n");
+        return;
+    }
+
+    if (strcmp(argv[1], "status") == 0) {
+        uint32_t user_cnt = driver_count_user();
+        uint32_t kern_cnt = driver_count_kernel();
+        printf("=== Driver Subsystem Status ===\n");
+        printf("  Active Drivers:   %u\n", user_cnt + kern_cnt);
+        printf("  Owner Processes:  %u\n", driver_count_owner_pids());
+        if (kern_cnt > 0u) {
+            printf("  Core Drivers:     %u\n", kern_cnt);
+        }
+        return;
+    }
+
+    if (strcmp(argv[1], "info") == 0) {
+        if (argc < 3) {
+            printf("Usage: drivers info <pid|name>\n");
+            return;
+        }
+        uint32_t pid = 0u;
+        if (parse_strict_u32(argv[2], &pid) && pid > 0u) {
+            uint32_t found = 0u;
+            for (driver_t *d = driver_get_list(); d != NULL; d = d->next) {
+                if (d->owner && process_is_valid((process_t *)d->owner) &&
+                    ((process_t *)d->owner)->pid == pid) {
+                    builtin_driver_print_one(d);
+                    found++;
+                }
+            }
+            if (found == 0u) {
+                printf("drivers: No drivers owned by PID %u.\n", pid);
+            }
+            return;
+        }
+
+        driver_t *d = driver_find(argv[2]);
+        if (d) {
+            builtin_driver_print_one(d);
+            return;
+        }
+
+        printf("drivers: Driver '%s' not found.\n", argv[2]);
+        return;
+    }
+
+    if (strcmp(argv[1], "unload") == 0) {
+        if (argc < 3) {
+            printf("Usage: drivers unload <pid|name>\n");
+            return;
+        }
+        uint32_t pid = 0u;
+        if (parse_strict_u32(argv[2], &pid) && pid > 0u) {
+            int removed = driver_unregister_by_pid(pid);
+            if (removed > 0) {
+                printf("drivers: Stopped %d driver(s) for PID %u.\n", removed, pid);
+            } else {
+                printf("drivers: No removable drivers found for PID %u.\n", pid);
+            }
+            return;
+        }
+
+        int res = driver_unregister(argv[2]);
+        if (res == 0) {
+            printf("drivers: Stopped driver '%s'.\n", argv[2]);
+        } else {
+            printf("drivers: Failed to stop driver '%s' (error code %d).\n", argv[2], res);
+        }
+        return;
+    }
+
+    printf("drivers: unknown subcommand '%s'.\n", argv[1]);
+    printf("Usage: drivers [list | status | info <pid|name> | unload <pid|name>]\n");
+}
+
+static void builtin_kernel_modules(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "list") == 0) {
         kmod_print_list();
         return;
     }
@@ -3305,81 +3430,70 @@ static void builtin_drivers(int argc, char **argv) {
     if (strcmp(argv[1], "status") == 0) {
         size_t ksym_cnt = 0;
         kmod_get_symbols(&ksym_cnt);
-        printf("=== Driver Subsystem Status ===\n");
-        printf("  Loaded Dynamic Drivers:  %u active\n", driver_count_kernel() + driver_count_user());
-        printf("  Dynamic Modules (KMOD):  %u loaded\n", kmod_count());
-        printf("  Kernel Symbols:          %u entries\n", (uint32_t)ksym_cnt);
+        printf("=== Kernel Module Subsystem Status ===\n");
+        printf("  Loaded Modules:  %u\n", kmod_count());
+        printf("  Kernel Symbols:  %u entries\n", (uint32_t)ksym_cnt);
+        return;
+    }
+
+    if (strcmp(argv[1], "symbols") == 0) {
+        builtin_kernel_symbols(argc - 1, argv + 1);
         return;
     }
 
     if (strcmp(argv[1], "info") == 0) {
         if (argc < 3) {
-            printf("Usage: drivers info <id|name>\n");
+            printf("Usage: kernel_modules info <id|name>\n");
             return;
         }
-        uint32_t id = 0;
-        for (int i = 0; argv[2][i] >= '0' && argv[2][i] <= '9'; i++) {
-            id = id * 10 + (argv[2][i] - '0');
-        }
-        kmod_t *mod = (id > 0) ? kmod_find_by_id(id) : kmod_find_by_name(argv[2]);
+        uint32_t id = 0u;
+        kmod_t *mod = (parse_strict_u32(argv[2], &id) && id > 0u)
+                    ? kmod_find_by_id(id)
+                    : kmod_find_by_name(argv[2]);
         if (mod) {
-            printf("=== Dynamic Driver Module: %s ===\n", (mod->name && mod->name[0]) ? mod->name : "Unknown");
+            uint32_t hmask = kmod_get_hook_mask_for_mod(mod->id);
+            printf("=== Kernel Module: %s ===\n", (mod->name && mod->name[0]) ? mod->name : "Unknown");
             printf("  Module ID:   %u\n", mod->id);
             printf("  Author:      %s\n", (mod->author && mod->author[0]) ? mod->author : "Unknown");
             printf("  Description: %s\n", (mod->description && mod->description[0]) ? mod->description : "Unknown");
             printf("  Memory Base: %p (%u bytes)\n", mod->image_base, (uint32_t)mod->image_size);
             printf("  References:  %u\n", mod->ref_count);
             printf("  Status:      %s\n", (mod->flags & KMOD_FLAG_ACTIVE) ? "ACTIVE" : "LOADED");
-            return;
-        }
-
-        driver_t *d = driver_find(argv[2]);
-        if (d) {
-            printf("=== %s Driver: %s ===\n",
-                   (d->flags & DRIVER_FLAG_KERNEL) ? "Built-in Kernel" : "Userland Resident",
-                   (d->name && d->name[0]) ? d->name : "Unknown");
-            printf("  Description: %s\n", (d->description && d->description[0]) ? d->description : "Unknown");
-            printf("  Type:        %s\n", (d->flags & DRIVER_FLAG_KERNEL) ? "Kernel Core" : "Userland Process");
-            if (d->owner && process_is_valid((process_t *)d->owner)) {
-                process_t *p = (process_t *)d->owner;
-                printf("  Owner PID:   %u (%s)\n", p->pid, (p->name && p->name[0]) ? p->name : "Unknown");
-            }
-            printf("  Flags:       0x%08x (%s)\n",
-                   d->flags, (d->flags & DRIVER_FLAG_ACTIVE) ? "ACTIVE" : "REGISTERED");
             printf("  Hooks:       ");
-            if (d->on_tick) printf("Timer ");
-            if (d->on_key) printf("Keyboard ");
-            if (d->on_command) printf("Command ");
-            if (d->on_char_output) printf("CharOut ");
-            if (d->read || d->write) printf("I/O ");
+            if (hmask == 0u) {
+                printf("-");
+            } else {
+                if (hmask & (1u << 0)) printf("Timer ");
+                if (hmask & (1u << 1)) printf("Keyboard ");
+                if (hmask & (1u << 2)) printf("Command ");
+                if (hmask & (1u << 3)) printf("CharOut ");
+            }
             putchar('\n');
             return;
         }
-
-        printf("drivers: Module or driver '%s' not found.\n", argv[2]);
+        printf("kernel_modules: Module '%s' not found.\n", argv[2]);
         return;
     }
 
     if (strcmp(argv[1], "unload") == 0) {
         if (argc < 3) {
-            printf("Usage: drivers unload <id|name>\n");
+            printf("Usage: kernel_modules unload <id|name>\n");
             return;
         }
-        uint32_t id = 0;
-        for (int i = 0; argv[2][i] >= '0' && argv[2][i] <= '9'; i++) {
-            id = id * 10 + (argv[2][i] - '0');
-        }
-        int res = (id > 0) ? kmod_unload(id) : kmod_unload_by_name(argv[2]);
+        uint32_t id = 0u;
+        int res = (parse_strict_u32(argv[2], &id) && id > 0u)
+                ? kmod_unload(id)
+                : kmod_unload_by_name(argv[2]);
         if (res == 0) {
-            printf("drivers: Successfully unloaded module '%s'.\n", argv[2]);
+            printf("kernel_modules: Successfully unloaded module '%s'.\n", argv[2]);
         } else {
-            printf("drivers: Failed to unload module '%s' (error code %d).\n", argv[2], res);
+            printf("kernel_modules: Failed to unload module '%s' (error code %d).\n", argv[2], res);
         }
         return;
     }
 
-    printf("drivers: unknown subcommand '%s'.\n", argv[1]);
-    printf("Usage: drivers [list | info <id/name> | unload <id/name> | status]\n");
+    printf("kernel_modules: unknown subcommand '%s'.\n", argv[1]);
+    printf("Usage: kernel_modules [list | status | info <id|name> | unload <id|name> | symbols [filter]]\n");
 }
 
 static void builtin_perf(void) {
@@ -3517,6 +3631,9 @@ int try_execute_command(const char *cmdline) {
     } else if (strcmp(name, "drivers") == 0) {
         builtin_drivers(argc, argv);
         builtin_handled = 1;
+    } else if (strcmp(name, "kernel_modules") == 0) {
+        builtin_kernel_modules(argc, argv);
+        builtin_handled = 1;
     } else if (strcmp(name, "kernel_symbols") == 0) {
         builtin_kernel_symbols(argc, argv);
         builtin_handled = 1;
@@ -3560,7 +3677,8 @@ int try_execute_command(const char *cmdline) {
     } else if (strcmp(name, "cursor") == 0) {
         builtin_cursor(argc, argv);
         builtin_handled = 1;
-    } else if (driver_dispatch_command(name, argc, argv) == 0) {
+    } else if (kmod_dispatch_command(name, argc, argv) == 0 ||
+               driver_dispatch_command(name, argc, argv) == 0) {
         builtin_handled = 1;
     }
 
@@ -3700,7 +3818,8 @@ static void terminal_handle_scancode(uint8_t scancode) {
 
     bool is_break_code = (scancode & 0x80) != 0;
 
-    if (driver_dispatch_key(scancode, is_break_code)) {
+    if (kmod_dispatch_key(scancode, is_break_code) ||
+        driver_dispatch_key(scancode, is_break_code)) {
         return;
     }
 
@@ -3972,6 +4091,7 @@ void terminal_console(void){
     }
 
     terminal_language_bar_tick();
+    kmod_dispatch_tick();
     driver_dispatch_tick();
 
     if (!prompt_shown) print_prompt();

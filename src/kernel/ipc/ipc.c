@@ -1,4 +1,5 @@
 #include <kernel/ipc.h>
+#include <kernel/driver.h>
 #include <kernel/input_ext.h>
 #include <kernel/process.h>
 #include <kernel/smp.h>
@@ -59,6 +60,12 @@ bool ipc_user_range(const void *ptr, ipo_size_t length) {
     ipo_vaddr_t start = (ipo_vaddr_t)ptr;
     ipo_vaddr_t end = 0u;
     if (!ipo_vaddr_add_ok(start, length, &end)) return false;
+
+    if (driver_in_callback() &&
+        address_space_is_trampoline_addr(start) &&
+        address_space_is_trampoline_addr(end - 1u)) {
+        return true;
+    }
 
     if (proc->binary_base && proc->binary_size) {
         ipo_vaddr_t base = proc->address_space

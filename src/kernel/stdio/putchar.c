@@ -6,6 +6,7 @@
 #include <ioport.h>
 #include <kernel/terminal.h>
 #include <kernel/driver.h>
+#include <kernel/kmod.h>
 #include <kernel/process.h>
 #include <kernel/smp.h>
 #include <kernel/utf.h>
@@ -233,25 +234,17 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
         serial_lock_release(sflags);
     }
 
-    if (!driver_has_char_output()) {
+    if (!driver_has_char_output() && !kmod_has_char_output()) {
         putchar_write_color_raw(str, len, fg, bg, capture_buf);
         return;
     }
 
-    /* Run driver_dispatch_char_output outside IRQ-disabled output_lock. */
-    char stack_xlate[128];
-    if (len <= sizeof(stack_xlate)) {
-        for (ipo_size_t i = 0u; i < len; i++) {
-            stack_xlate[i] = driver_dispatch_char_output(str[i]);
-        }
-        putchar_write_color_raw(stack_xlate, len, fg, bg, capture_buf);
-        return;
-    }
-
+    /* Run kmod/driver char-output hooks outside IRQ-disabled output_lock. */
     char *heap_xlate = (char *)kmalloc(len);
     if (heap_xlate) {
         for (ipo_size_t i = 0u; i < len; i++) {
-            heap_xlate[i] = driver_dispatch_char_output(str[i]);
+            char ch = kmod_dispatch_char_output(str[i]);
+            heap_xlate[i] = driver_dispatch_char_output(ch);
         }
         putchar_write_color_raw(heap_xlate, len, fg, bg, capture_buf);
         kfree(heap_xlate);
@@ -259,7 +252,8 @@ static void putchar_write_color_ex(const char *str, ipo_size_t len, uint8_t fg, 
     }
 
     for (ipo_size_t i = 0u; i < len; i++) {
-        char ch = driver_dispatch_char_output(str[i]);
+        char ch = kmod_dispatch_char_output(str[i]);
+        ch = driver_dispatch_char_output(ch);
         putchar_write_color_raw(&ch, 1u, fg, bg, capture_buf);
     }
 }

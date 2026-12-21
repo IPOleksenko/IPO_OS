@@ -509,7 +509,7 @@ void process_yield_kernel(void) {
         return;
     }
 
-    if (!cur->is_running) {
+    if (!cur->is_running && cur->async_task_count == 0) {
         ipc_process_terminated(cur->pid);
     }
 
@@ -4429,17 +4429,24 @@ void process_set_keep_alive(process_t *proc, int enabled) {
         return;
     }
 
+    bool dropped_to_zero = false;
     if (proc->async_task_count > 0) {
         proc->async_task_count--;
         serial_printf("[process] pid=%u keep_alive-- -> %u\n",
                       proc->pid, proc->async_task_count);
+        dropped_to_zero = (proc->async_task_count == 0);
     }
 
-    if (proc->async_task_count == 0) {
+    if (dropped_to_zero && !(proc->is_running && proc == process_get_current())) {
         serial_printf("[process] pid=%u final async cleanup\n", proc->pid);
         proc->is_running = 0;
         if (!process_is_batch_active()) {
+            process_t *caller = process_get_current();
+            address_space_t *caller_as = (caller && caller != proc) ? caller->address_space : NULL;
             process_cleanup(proc);
+            if (caller_as) {
+                (void)address_space_activate(caller_as);
+            }
             log_process_heap_state("after cleanup");
         }
     }
@@ -4861,7 +4868,6 @@ int process_adjust_stack_size(process_t *proc, int32_t delta) {
 
 void process_cleanup(process_t *proc) {
     if (!proc) return;
-    ipc_process_terminated(proc->pid);
     
     serial_printf("Cleaning up process %d\n", proc->pid);
     if (process_is_batch_active()) {
@@ -4875,6 +4881,7 @@ void process_cleanup(process_t *proc) {
         proc->is_running = 0;
         return;
     }
+    ipc_process_terminated(proc->pid);
     __atomic_store_n(&proc->ap_eligible, false, __ATOMIC_RELEASE);
     process_wait_other_cpus_off_proc(proc);
     ipo_fs_cleanup_pid(proc->pid);
@@ -6425,7 +6432,9 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
             } else {
                 (void)address_space_activate_kernel();
             }
-            ipc_process_terminated(ran_proc->pid);
+            if (ran_proc->async_task_count == 0) {
+                ipc_process_terminated(ran_proc->pid);
+            }
             process_release_execution_memory(ran_proc);
         } else if (old_address_space) {
             (void)address_space_activate(old_address_space);
@@ -6627,6 +6636,20 @@ static int process_run_batch_ex_impl(process_t **procs, int count, bool separate
                    proc->pid, proc->async_task_count);
         } else {
             process_cleanup(proc);
+        }
+    }
+    if (!old_batch_active) {
+        process_t *reap = process_list;
+        while (reap != NULL) {
+            process_t *next = reap->next;
+            if (process_is_valid(reap) &&
+                !reap->is_running &&
+                reap->async_task_count == 0u &&
+                reap != process_get_current() &&
+                !(reap->pid != 0u && wm_has_windows_for_pid(reap->pid))) {
+                process_cleanup(reap);
+            }
+            reap = next;
         }
     }
     log_process_heap_state("after cleanup");

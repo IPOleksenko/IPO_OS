@@ -36,11 +36,13 @@ typedef struct driver {
 int driver_register(driver_t *drv);
 int driver_unregister(const char *name);
 int driver_unregister_force(const char *name);
+int driver_unregister_by_pid(uint32_t pid);
 void driver_unregister_by_owner(void *owner_proc);
 driver_t* driver_find(const char *name);
 driver_t* driver_get_list(void);
 uint32_t driver_count_kernel(void);
 uint32_t driver_count_user(void);
+uint32_t driver_count_owner_pids(void);
 void driver_print_list(void);
 int driver_set_description(const char *name, const char *new_desc);
 
@@ -50,5 +52,6 @@ bool driver_dispatch_key(uint8_t scancode, bool is_break);
 int  driver_dispatch_command(const char *cmd, int argc, char **argv);
 bool driver_has_char_output(void);
 char driver_dispatch_char_output(char c);
+bool driver_in_callback(void);
 
 #endif /* IPO_DRIVER_H */

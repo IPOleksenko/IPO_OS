@@ -1,7 +1,9 @@
 #include <kernel/driver.h>
 #include <kernel/process.h>
+#include <kernel/smp.h>
 #include <system/timer.h>
 #include <memory/kmalloc.h>
+#include <memory/address_space.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -16,58 +18,127 @@ static driver_t *driver_head = NULL;
 static uint32_t s_continuous_tick_count = 0;
 
 static bool driver_matches_name(const driver_t *curr, const char *name) {
-    if (strcmp(curr->name, name) == 0) {
-        return true;
-    }
-    if (curr->owner != NULL && process_is_valid((process_t *)curr->owner)) {
-        process_t *p = (process_t *)curr->owner;
-        if (p->name != NULL) {
-            const char *base = strrchr(p->name, '/');
-            base = base ? base + 1 : p->name;
-            if (strcmp(base, name) == 0) {
-                return true;
-            }
+    return (curr != NULL && curr->name != NULL && name != NULL && strcmp(curr->name, name) == 0);
+}
+
+static int driver_unregister_internal(const char *name, bool force);
+
+typedef struct {
+    const driver_t *drv;
+    process_t *owner;
+    enum {
+        DRV_CB_CLEANUP = 0,
+        DRV_CB_TICK,
+        DRV_CB_KEY,
+        DRV_CB_COMMAND,
+        DRV_CB_CHAR_OUT,
+    } kind;
+    uint8_t scancode;
+    bool is_break;
+    bool key_consumed;
+    const char *cmd;
+    int argc;
+    char **argv;
+    int cmd_res;
+    char ch_in;
+    char ch_out;
+} driver_call_ctx_t;
+
+typedef struct driver_cb_frame {
+    uint32_t cpu_id;
+    struct driver_cb_frame *next;
+} driver_cb_frame_t;
+
+static spinlock_t s_drv_cb_lock = { 0 };
+static driver_cb_frame_t *s_drv_cb_head = NULL;
+
+bool driver_in_callback(void) {
+    uint32_t cpu = smp_get_current_cpu_id();
+    ipo_reg_t flags = spin_lock_irqsave(&s_drv_cb_lock);
+    for (driver_cb_frame_t *f = s_drv_cb_head; f != NULL; f = f->next) {
+        if (f->cpu_id == cpu) {
+            spin_unlock_irqrestore(&s_drv_cb_lock, flags);
+            return true;
         }
     }
+    spin_unlock_irqrestore(&s_drv_cb_lock, flags);
     return false;
 }
 
-static bool driver_enter_owner_ctx(const driver_t *drv,
-                                   process_t **out_prev_mapped,
-                                   process_t **out_prev_current,
-                                   bool *out_switched) {
-    *out_switched = false;
-    *out_prev_mapped = NULL;
-    *out_prev_current = NULL;
+static void driver_owner_trampoline(void *raw) {
+    driver_call_ctx_t *c = (driver_call_ctx_t *)raw;
+    driver_cb_frame_t frame;
+    frame.cpu_id = smp_get_current_cpu_id();
+    ipo_reg_t cb_flags = spin_lock_irqsave(&s_drv_cb_lock);
+    frame.next = s_drv_cb_head;
+    s_drv_cb_head = &frame;
+    spin_unlock_irqrestore(&s_drv_cb_lock, cb_flags);
 
-    if (drv->owner != NULL) {
-        process_t *owner = (process_t *)drv->owner;
-        if (!process_is_valid(owner)) {
-            return false;
-        }
-        *out_prev_mapped = process_get_mapped_app();
-        *out_prev_current = process_get_current();
-        process_map_app(owner);
-        process_set_current(owner);
-        *out_switched = true;
-        return true;
+    process_t *prev_mapped = NULL;
+    process_t *prev_current = NULL;
+    if (c->owner != NULL) {
+        prev_mapped = process_get_mapped_app();
+        prev_current = process_get_current();
+        process_map_app(c->owner);
+        process_set_current(c->owner);
     }
 
-    return (drv->flags & DRIVER_FLAG_KERNEL) != 0u;
+    switch (c->kind) {
+        case DRV_CB_CLEANUP:
+            if (c->drv->cleanup) (void)c->drv->cleanup();
+            break;
+        case DRV_CB_TICK:
+            if (c->drv->on_tick) c->drv->on_tick();
+            break;
+        case DRV_CB_KEY:
+            if (c->drv->on_key) c->key_consumed = c->drv->on_key(c->scancode, c->is_break);
+            break;
+        case DRV_CB_COMMAND:
+            if (c->drv->on_command) c->cmd_res = c->drv->on_command(c->cmd, c->argc, c->argv);
+            break;
+        case DRV_CB_CHAR_OUT:
+            if (c->drv->on_char_output) c->ch_out = c->drv->on_char_output(c->ch_in);
+            break;
+    }
+
+    if (c->owner != NULL) {
+        if (prev_mapped != NULL && !process_is_valid(prev_mapped)) prev_mapped = NULL;
+        if (prev_current != NULL && !process_is_valid(prev_current)) prev_current = NULL;
+        process_map_app(prev_mapped);
+        process_set_current(prev_current);
+    }
+
+    cb_flags = spin_lock_irqsave(&s_drv_cb_lock);
+    driver_cb_frame_t **pp = &s_drv_cb_head;
+    while (*pp != NULL) {
+        if (*pp == &frame) {
+            *pp = frame.next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    spin_unlock_irqrestore(&s_drv_cb_lock, cb_flags);
 }
 
-static void driver_leave_owner_ctx(process_t *prev_mapped,
-                                   process_t *prev_current,
-                                   bool switched) {
-    if (!switched) return;
-    if (prev_mapped != NULL && !process_is_valid(prev_mapped)) {
-        prev_mapped = NULL;
+static bool driver_invoke_in_owner(const driver_t *drv, driver_call_ctx_t *ctx) {
+    if (!drv || !ctx) return false;
+    ctx->drv = drv;
+    if (drv->owner != NULL) {
+        process_t *owner = (process_t *)drv->owner;
+        if (!process_is_valid(owner) || !owner->address_space) {
+            return false;
+        }
+        ctx->owner = owner;
+        address_space_call_with_copy(owner->address_space,
+                                     driver_owner_trampoline, ctx, sizeof(*ctx));
+        return true;
     }
-    if (prev_current != NULL && !process_is_valid(prev_current)) {
-        prev_current = NULL;
+    if ((drv->flags & DRIVER_FLAG_KERNEL) != 0u) {
+        ctx->owner = NULL;
+        driver_owner_trampoline(ctx);
+        return true;
     }
-    process_map_app(prev_mapped);
-    process_set_current(prev_current);
+    return false;
 }
 
 driver_t* driver_find(const char *name) {
@@ -89,7 +160,12 @@ int driver_register(driver_t *drv) {
 
     driver_t *existing = driver_find(drv->name);
     if (existing != NULL) {
-        driver_unregister(drv->name);
+        process_t *cur_owner = (drv->flags & DRIVER_FLAG_USER) ? process_get_current() : NULL;
+        if (existing->owner != cur_owner ||
+            ((existing->flags & DRIVER_FLAG_KERNEL) != 0u && (drv->flags & DRIVER_FLAG_USER) != 0u)) {
+            return -5;
+        }
+        driver_unregister_internal(drv->name, (existing->flags & DRIVER_FLAG_KERNEL) != 0u);
     }
 
     driver_t *node = (driver_t *)kmalloc(sizeof(driver_t));
@@ -151,16 +227,10 @@ static void driver_destroy_node(driver_t *curr) {
     }
 
     if (curr->cleanup != NULL) {
-        if (curr->owner != NULL) {
-            process_t *prev_mapped, *prev_current;
-            bool switched = false;
-            if (driver_enter_owner_ctx(curr, &prev_mapped, &prev_current, &switched)) {
-                curr->cleanup();
-                driver_leave_owner_ctx(prev_mapped, prev_current, switched);
-            }
-        } else {
-            curr->cleanup();
-        }
+        driver_call_ctx_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.kind = DRV_CB_CLEANUP;
+        (void)driver_invoke_in_owner(curr, &ctx);
     }
 
     serial_printf("[driver] unregistered '%s'\n", curr->name);
@@ -211,6 +281,36 @@ int driver_unregister_force(const char *name) {
     return driver_unregister_internal(name, true);
 }
 
+int driver_unregister_by_pid(uint32_t pid) {
+    if (pid == 0u) return -1;
+    int removed = 0;
+    driver_t *curr = driver_head;
+    driver_t *prev = NULL;
+    while (curr != NULL) {
+        driver_t *next = curr->next;
+        bool match = false;
+        if (!(curr->flags & DRIVER_FLAG_KERNEL) &&
+            curr->owner != NULL &&
+            process_is_valid((process_t *)curr->owner) &&
+            ((process_t *)curr->owner)->pid == pid) {
+            match = true;
+        }
+        if (match) {
+            if (prev != NULL) {
+                prev->next = next;
+            } else {
+                driver_head = next;
+            }
+            driver_destroy_node(curr);
+            removed++;
+        } else {
+            prev = curr;
+        }
+        curr = next;
+    }
+    return (removed > 0) ? removed : -2;
+}
+
 void driver_unregister_by_owner(void *owner_proc) {
     if (!owner_proc) return;
     driver_t *curr = driver_head;
@@ -255,13 +355,50 @@ uint32_t driver_count_user(void) {
     return count;
 }
 
+uint32_t driver_count_owner_pids(void) {
+    uint32_t count = 0;
+    uint32_t cap = 0;
+    uint32_t *pids = NULL;
+    driver_t *curr = driver_head;
+    while (curr != NULL) {
+        if ((curr->flags & DRIVER_FLAG_USER) &&
+            curr->owner != NULL &&
+            process_is_valid((process_t *)curr->owner)) {
+            uint32_t pid = ((process_t *)curr->owner)->pid;
+            bool seen = false;
+            for (uint32_t i = 0; i < count; i++) {
+                if (pids[i] == pid) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                if (count >= cap) {
+                    uint32_t ncap = cap ? cap * 2u : 8u;
+                    uint32_t *np = (uint32_t *)krealloc(pids, (size_t)ncap * sizeof(uint32_t));
+                    if (np) {
+                        pids = np;
+                        cap = ncap;
+                    }
+                }
+                if (count < cap) {
+                    pids[count++] = pid;
+                }
+            }
+        }
+        curr = curr->next;
+    }
+    if (pids) kfree(pids);
+    return count;
+}
+
 void driver_print_list(void) {
     if (driver_head == NULL) {
-        printf("  No drivers currently loaded.\n");
+        printf("  No drivers currently running.\n");
         return;
     }
 
-    printf("  NAME           TYPE     ORIGIN / STATUS       HOOKS   DESCRIPTION\n");
+    printf("  PID    NAME           PROCESS              HOOKS   DESCRIPTION\n");
     printf("  -----------------------------------------------------------------------------------\n");
 
     driver_t *curr = driver_head;
@@ -278,27 +415,26 @@ void driver_print_list(void) {
             hooks[hpos] = '\0';
         }
 
-        const char *type_str = (curr->flags & DRIVER_FLAG_KERNEL) ? "KERNEL" : "USER";
+        char pid_buf[16];
         char *origin_buf = NULL;
         if (curr->flags & DRIVER_FLAG_KERNEL) {
-            origin_buf = driver_strdup_local("Built-in Core");
+            snprintf(pid_buf, sizeof(pid_buf), "CORE");
+            origin_buf = driver_strdup_local("Kernel");
         } else if (curr->owner != NULL && process_is_valid((process_t *)curr->owner)) {
             process_t *p = (process_t *)curr->owner;
+            snprintf(pid_buf, sizeof(pid_buf), "%u", p->pid);
             const char *base = p->name ? strrchr(p->name, '/') : NULL;
             base = base ? base + 1 : (p->name ? p->name : "app");
-            size_t ocap = strlen(base) + 24u;
-            origin_buf = (char *)kmalloc(ocap);
-            if (origin_buf) {
-                snprintf(origin_buf, ocap, "PID %u (%s)", p->pid, base);
-            }
+            origin_buf = driver_strdup_local(base);
         } else {
+            snprintf(pid_buf, sizeof(pid_buf), "-");
             origin_buf = driver_strdup_local("Resident Process");
         }
 
         printf("  ");
+        print_padded(pid_buf, 7);
         print_padded(curr->name, 15);
-        print_padded(type_str, 9);
-        print_padded(origin_buf ? origin_buf : "", 22);
+        print_padded(origin_buf ? origin_buf : "", 21);
         print_padded(hooks ? hooks : "-", 8);
         printf("%s\n", curr->description ? curr->description : "");
         if (origin_buf) kfree(origin_buf);
@@ -337,12 +473,10 @@ void driver_dispatch_tick(void) {
     while (curr != NULL) {
         if (curr->on_tick != NULL &&
             (s_keys_down_count > 0 || (curr->flags & DRIVER_FLAG_CONTINUOUS_TICK))) {
-            process_t *prev_mapped, *prev_current;
-            bool switched = false;
-            if (driver_enter_owner_ctx(curr, &prev_mapped, &prev_current, &switched)) {
-                curr->on_tick();
-                driver_leave_owner_ctx(prev_mapped, prev_current, switched);
-            }
+            driver_call_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.kind = DRV_CB_TICK;
+            (void)driver_invoke_in_owner(curr, &ctx);
         }
         curr = curr->next;
     }
@@ -386,12 +520,13 @@ bool driver_dispatch_key(uint8_t scancode, bool is_break) {
     driver_t *curr = driver_head;
     while (curr != NULL) {
         if (curr->on_key != NULL) {
-            process_t *prev_mapped, *prev_current;
-            bool switched = false;
-            if (driver_enter_owner_ctx(curr, &prev_mapped, &prev_current, &switched)) {
-                bool consumed = curr->on_key(scancode, is_break);
-                driver_leave_owner_ctx(prev_mapped, prev_current, switched);
-                if (consumed) return true;
+            driver_call_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.kind = DRV_CB_KEY;
+            ctx.scancode = scancode;
+            ctx.is_break = is_break;
+            if (driver_invoke_in_owner(curr, &ctx) && ctx.key_consumed) {
+                return true;
             }
         }
         curr = curr->next;
@@ -403,12 +538,15 @@ int driver_dispatch_command(const char *cmd, int argc, char **argv) {
     driver_t *curr = driver_head;
     while (curr != NULL) {
         if (curr->on_command != NULL) {
-            process_t *prev_mapped, *prev_current;
-            bool switched = false;
-            if (driver_enter_owner_ctx(curr, &prev_mapped, &prev_current, &switched)) {
-                int res = curr->on_command(cmd, argc, argv);
-                driver_leave_owner_ctx(prev_mapped, prev_current, switched);
-                if (res == 0) return 0;
+            driver_call_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.kind = DRV_CB_COMMAND;
+            ctx.cmd = cmd;
+            ctx.argc = argc;
+            ctx.argv = argv;
+            ctx.cmd_res = -1;
+            if (driver_invoke_in_owner(curr, &ctx) && ctx.cmd_res == 0) {
+                return 0;
             }
         }
         curr = curr->next;
@@ -432,11 +570,13 @@ char driver_dispatch_char_output(char c) {
     char res = c;
     while (curr != NULL) {
         if (curr->on_char_output != NULL) {
-            process_t *prev_mapped, *prev_current;
-            bool switched = false;
-            if (driver_enter_owner_ctx(curr, &prev_mapped, &prev_current, &switched)) {
-                res = curr->on_char_output(res);
-                driver_leave_owner_ctx(prev_mapped, prev_current, switched);
+            driver_call_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.kind = DRV_CB_CHAR_OUT;
+            ctx.ch_in = res;
+            ctx.ch_out = res;
+            if (driver_invoke_in_owner(curr, &ctx)) {
+                res = ctx.ch_out;
             }
         }
         curr = curr->next;

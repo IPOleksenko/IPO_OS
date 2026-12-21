@@ -21,6 +21,7 @@
 #include <kernel/smp.h>
 #include <kernel/device.h>
 #include <kernel/driver.h>
+#include <kernel/kmod.h>
 #include <kernel/irq.h>
 #include <kernel/input_ext.h>
 #include <kernel/ext.h>
@@ -146,6 +147,7 @@ void kmain(ipo_paddr_t handover_paddr) {
         audio_service_pending();
         rtc_poll();
         async_scheduler_tick();
+        kmod_dispatch_tick();
         driver_dispatch_tick();
         ipo_chan_poll_all();
         virtio_input_poll();

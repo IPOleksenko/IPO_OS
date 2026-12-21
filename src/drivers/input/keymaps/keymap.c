@@ -1,5 +1,6 @@
 #include <driver/input/keymap/keymap.h>
 #include <kernel/driver.h>
+#include <kernel/kmod.h>
 #include <kernel/input_ext.h>
 #include <memory/kmalloc.h>
 #include <kernel/process.h>
@@ -199,6 +200,7 @@ static void keymap_clear_key_state_internal(void) {
     right_ctrl_pressed = false;
     layout_switch_triggered = false;
     input_ext_clear_key_state();
+    kmod_clear_key_state();
     driver_clear_key_state();
 }
 

@@ -9,6 +9,7 @@
 #include <wm.h>
 #include <stdio.h>
 #include <kernel/driver.h>
+#include <kernel/kmod.h>
 #include <kernel/input_ext.h>
 #include <kernel/irq.h>
 #include <kernel/smp.h>
@@ -447,7 +448,7 @@ void keyboard_poll(void) {
                     IPO_HOTKEY_MODE_INCLUDE_CTRL_C);
 
                 if (!app_hotkey_override) {
-                    if (driver_dispatch_key(sc_low, is_break)) {
+                    if (kmod_dispatch_key(sc_low, is_break) || driver_dispatch_key(sc_low, is_break)) {
                         continue;
                     }
 

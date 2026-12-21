@@ -1146,7 +1146,12 @@ static ipo_uarg_t syscall_builtin_driver_register(ipo_uarg_t num, ipo_uarg_t arg
         (drv->ioctl && !syscall_user_buf_ok((const void *)(uintptr_t)drv->ioctl, 1u))) {
         return IPO_SYSCALL_ENOSYS;
     }
-    int res = driver_register(drv);
+    driver_t kdrv;
+    memcpy(&kdrv, drv, sizeof(kdrv));
+    kdrv.flags = (drv->flags & ~DRIVER_FLAG_KERNEL) | DRIVER_FLAG_USER | DRIVER_FLAG_ACTIVE;
+    kdrv.owner = NULL;
+    kdrv.next = NULL;
+    int res = driver_register(&kdrv);
     return (uint32_t)res;
 }
 
@@ -1158,6 +1163,13 @@ static ipo_uarg_t syscall_builtin_driver_unregister(ipo_uarg_t num, ipo_uarg_t a
     const char *name = (const char *)(uintptr_t)argv[0];
     if (!name || !syscall_user_str_ok(name)) {
         return IPO_SYSCALL_ENOSYS;
+    }
+    driver_t *d = driver_find(name);
+    if (!d) {
+        return (uint32_t)-2;
+    }
+    if (d->flags & DRIVER_FLAG_KERNEL) {
+        return (uint32_t)-3;
     }
     int res = driver_unregister(name);
     return (uint32_t)res;
@@ -5296,6 +5308,7 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
     }
     if (curr && !curr->is_wm_app && !curr->wants_graphics &&
         !(curr->hotkey_mode & IPO_HOTKEY_MODE_INCLUDE_CTRL_C) &&
+        !driver_in_callback() &&
         process_in_process_context()) {
         process_t *fg_sc = process_get_foreground();
         bool same_ws = !process_is_batch_active() || !process_get_separate_windows() ||
@@ -5351,7 +5364,7 @@ uint64_t syscall_dispatch(ipo_uarg_t num,
     }
     if (fs_locked) ipo_fs_unlock();
     process_signal_deliver_pending();
-    if (curr && !curr->is_running && process_in_process_context()) {
+    if (curr && !curr->is_running && !driver_in_callback() && process_in_process_context()) {
         process_yield_kernel();
     }
     return result;
