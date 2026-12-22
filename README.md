@@ -68,13 +68,16 @@ Runs `build/disks/disk.img` in 64-bit QEMU (`qemu-system-x86_64`, `CPU ?= qemu64
 make run
 ```
 
-You can also run with explicit paths to a full BIOS ROM image or Boot Firmware image (`BOOT_FIRMWARE` takes precedence if both are specified):
+You can pass separate `BIOS` and/or `BOOT_FIRMWARE` images to `make run`:
 ```bash
-# Launch with a full BIOS ROM image:
+# Run with BIOS:
 make run BIOS=path/to/bios.bin
 
-# Launch with explicit Boot Firmware:
+# Run with Boot Firmware:
 make run BOOT_FIRMWARE=path/to/boot_firmware.bin
+
+# Run with both Boot Firmware and BIOS (loaded as separate files):
+make run BOOT_FIRMWARE=path/to/boot_firmware.bin BIOS=path/to/bios.bin
 ```
 
 #### `make` — Same as `make all`

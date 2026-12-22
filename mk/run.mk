@@ -7,20 +7,12 @@ ifneq ($(BOOT_FIRMWARE),)
 		echo "ERROR: Boot Firmware binary '$(BOOT_FIRMWARE)' not found!" >&2; \
 		exit 1; \
 	fi
-	@echo "================================================================="
-	@echo "[IPO_OS] Launching QEMU with Boot Firmware: $(BOOT_FIRMWARE)"
-ifneq ($(BIOS),)
-	@echo "[IPO_OS] BIOS is ignored because BOOT_FIRMWARE is set."
 endif
-	@echo "================================================================="
-else ifneq ($(BIOS),)
+ifneq ($(BIOS),)
 	@if [ ! -f "$(BIOS)" ]; then \
 		echo "ERROR: BIOS binary '$(BIOS)' not found!" >&2; \
 		exit 1; \
 	fi
-	@echo "================================================================="
-	@echo "[IPO_OS] Launching QEMU with BIOS: $(BIOS)"
-	@echo "================================================================="
 endif
 ifeq ($(NET_MODE),tap)
 	@$(MAKE) setup-tap || { \
@@ -32,6 +24,25 @@ endif
 	@if [ "$(AUDIODEV)" = "auto" ] && [ "$(QEMU_AUDIODEV)" != "pa" ]; then \
 		echo "[audio] PulseAudio unavailable; falling back to AUDIODEV=$(QEMU_AUDIODEV)."; \
 	fi
+ifneq ($(BOOT_FIRMWARE),)
+ifneq ($(BIOS),)
+	@bios_file="$(BIOS)"; tmp_bios=""; \
+	trap 'if [ -n "$$tmp_bios" ]; then rm -f "$$tmp_bios"; fi' EXIT; \
+	bios_size=$$(stat -c %s "$$bios_file"); \
+	if [ "$$bios_size" -eq 262144 ]; then \
+		tmp_bios=$$(mktemp /tmp/ipo-bios-bank.XXXXXX.bin); \
+		dd if="$$bios_file" of="$$tmp_bios" bs=1 skip=196608 count=57344 status=none; \
+		bios_file="$$tmp_bios"; \
+	elif [ "$$bios_size" -gt 57344 ]; then \
+		echo "ERROR: BIOS file '$$bios_file' ($$bios_size B) must be <= 57344 B or a 262144 B ROM image." >&2; \
+		exit 1; \
+	fi; \
+	$(QEMU) $(QEMU_FLAGS) -device loader,file="$$bios_file",addr=0xFFFF0000,force-raw=on
+else
 	$(QEMU) $(QEMU_FLAGS)
+endif
+else
+	$(QEMU) $(QEMU_FLAGS)
+endif
 
 .PHONY: setup-tap run
