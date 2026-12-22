@@ -1,5 +1,6 @@
 #include "audio_hw.h"
 #include <driver/pci.h>
+#include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
 #include <memory/address_space.h>
@@ -141,12 +142,15 @@ typedef struct {
 
 typedef struct {
     bool initialized;
+    bool dead;
     pci_device_t pdev;
     volatile vsnd_common_t *common;
     volatile uint8_t *notify_base;
+    uint32_t notify_len;
     uint32_t notify_mult;
     volatile uint8_t *isr;
     volatile vsnd_cfg_t *dev_cfg;
+    spinlock_t ctrl_lock;
 
     vsnd_queue_t ctrlq;
     vsnd_queue_t eventq;
@@ -160,6 +164,7 @@ typedef struct {
     uint32_t out_stream_id;
     uint8_t out_rate_enum;
     uint32_t out_rate_hz;
+    uint32_t tx_slot_count;
     int16_t *out_ring;
     vsnd_pcm_xfer_t *tx_hdrs;
     vsnd_pcm_status_t *tx_stats;
@@ -174,6 +179,7 @@ typedef struct {
     uint32_t in_stream_id;
     uint8_t in_rate_enum;
     uint32_t in_rate_hz;
+    uint32_t rx_slot_count;
     int16_t *in_ring;
     vsnd_pcm_xfer_t *rx_hdrs;
     vsnd_pcm_status_t *rx_stats;
@@ -184,15 +190,30 @@ typedef struct {
 
 static vsnd_state_t s_vsnd = {0};
 
-static void *vsnd_map_cap(const pci_device_t *pdev, uint8_t cap_off) {
+static void vsnd_free_pages(void *ptr, size_t bytes) {
+    if (!ptr) return;
+    size_t aligned = (bytes + 4095u) & ~(size_t)4095u;
+    for (size_t off = 0u; off < aligned; off += 4096u) {
+        memory_page_free((uint8_t *)ptr + off);
+    }
+}
+
+static void *vsnd_map_cap(const pci_device_t *pdev, uint8_t cap_off, uint32_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (cap_off > 0xECu) return NULL;
     uint8_t bar_idx = pci_read_byte(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 4u));
     if (bar_idx >= pdev->bar_count || pci_bar_is_io(pdev, bar_idx)) return NULL;
     uint64_t base = pci_get_bar_addr(pdev, bar_idx);
+    uint64_t bar_sz = pci_get_bar_size(pdev, bar_idx);
     if (base == 0ULL) return NULL;
     uint32_t off = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 8u));
     uint32_t len = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 12u));
+    if (bar_sz != 0ULL && ((uint64_t)off >= bar_sz || (uint64_t)len > bar_sz - (uint64_t)off)) return NULL;
+    if (base > UINT64_MAX - (uint64_t)off) return NULL;
     if (len == 0u) len = 4096u;
-    return pci_map_bar(base + (uint64_t)off, len);
+    void *ptr = pci_map_bar(base + (uint64_t)off, len);
+    if (ptr && out_len) *out_len = len;
+    return ptr;
 }
 
 static void vsnd_pcm_info_from_raw(vsnd_pcm_info_t *info, const uint8_t *raw, size_t wire_len) {
@@ -227,8 +248,11 @@ static bool vsnd_setup_queue(uint16_t qidx, vsnd_queue_t *q, bool alloc_now) {
     s_vsnd.common->queue_select = qidx;
     __sync_synchronize();
     uint16_t qsz = s_vsnd.common->queue_size;
-    if (qsz == 0u) return false;
+    if (qsz < 2u || (qsz & (uint16_t)(qsz - 1u)) != 0u) return false;
     if (!alloc_now) return true;
+
+    uint64_t n_off = (uint64_t)s_vsnd.common->queue_notify_off * (uint64_t)s_vsnd.notify_mult;
+    if (n_off + 2ULL > (uint64_t)s_vsnd.notify_len) return false;
 
     uint32_t desc_bytes  = (uint32_t)qsz * (uint32_t)sizeof(vsnd_desc_t);
     uint32_t avail_bytes = 6u + (uint32_t)qsz * 2u;
@@ -236,8 +260,13 @@ static bool vsnd_setup_queue(uint16_t qidx, vsnd_queue_t *q, bool alloc_now) {
     uint32_t used_bytes  = 6u + (uint32_t)qsz * (uint32_t)sizeof(vsnd_used_elem_t);
     uint32_t total       = (used_off + used_bytes + 4095u) & ~4095u;
 
-    void *mem = memory_map_alloc(total, 4096u);
+    void *mem = memory_pages_alloc_contiguous(total, 4096u);
     if (!mem) return false;
+    uint64_t pbase = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)mem, false);
+    if (pbase == 0u) {
+        vsnd_free_pages(mem, total);
+        return false;
+    }
     memset(mem, 0, total);
 
     q->ring_mem = mem;
@@ -245,11 +274,7 @@ static bool vsnd_setup_queue(uint16_t qidx, vsnd_queue_t *q, bool alloc_now) {
     q->desc  = (vsnd_desc_t *)mem;
     q->avail = (vsnd_avail_t *)((uint8_t *)mem + desc_bytes);
     q->used  = (vsnd_used_t *)((uint8_t *)mem + used_off);
-    q->notify_ptr = (volatile uint16_t *)(s_vsnd.notify_base +
-                        (uint32_t)s_vsnd.common->queue_notify_off * s_vsnd.notify_mult);
-
-    uint64_t pbase = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)mem, false);
-    if (pbase == 0u) return false;
+    q->notify_ptr = (volatile uint16_t *)(s_vsnd.notify_base + (size_t)n_off);
     s_vsnd.common->queue_msix_vector = 0xFFFFu;
     s_vsnd.common->queue_desc_lo   = (uint32_t)pbase;
     s_vsnd.common->queue_desc_hi   = (uint32_t)(pbase >> 32);
@@ -267,35 +292,58 @@ static bool vsnd_setup_queue(uint16_t qidx, vsnd_queue_t *q, bool alloc_now) {
 }
 
 static bool vsnd_ctrl_exec(const void *req, uint32_t req_len, void *resp, uint32_t resp_len) {
-    if (!s_vsnd.ctrlq.ring_mem || req_len == 0u || resp_len < 4u) return false;
+    if (s_vsnd.dead || !s_vsnd.ctrlq.ring_mem || !s_vsnd.ctrlq.notify_ptr || req_len == 0u || resp_len < 4u) return false;
     size_t req_aligned = ((size_t)req_len + 63u) & ~(size_t)63u;
-    if (req_aligned > SIZE_MAX - (size_t)resp_len) return false;
-    size_t total_need = ((req_aligned + (size_t)resp_len + 4095u) & ~(size_t)4095u);
+    if (req_aligned < req_len || req_aligned > SIZE_MAX - (size_t)resp_len) return false;
+    size_t total_need = req_aligned + (size_t)resp_len;
+    if (total_need > SIZE_MAX - 4095u) return false;
+    total_need = (total_need + 4095u) & ~(size_t)4095u;
+
+    spin_lock_nopreempt(&s_vsnd.ctrl_lock);
+    if (s_vsnd.dead) {
+        spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+        return false;
+    }
     if (!s_vsnd.ctrl_buf || total_need > s_vsnd.ctrl_buf_cap) {
-        uint8_t *nb = (uint8_t *)memory_map_alloc(total_need, 4096u);
-        if (!nb) return false;
+        uint8_t *nb = (uint8_t *)memory_pages_alloc_contiguous(total_need, 4096u);
+        if (!nb) {
+            spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+            return false;
+        }
+        if (s_vsnd.ctrl_buf) {
+            vsnd_free_pages(s_vsnd.ctrl_buf, s_vsnd.ctrl_buf_cap);
+        }
         s_vsnd.ctrl_buf = nb;
         s_vsnd.ctrl_buf_cap = total_need;
     }
     uint8_t *req_dma  = s_vsnd.ctrl_buf;
     uint8_t *resp_dma = s_vsnd.ctrl_buf + req_aligned;
+    uint64_t req_pa  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)req_dma, false);
+    uint64_t resp_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)resp_dma, false);
+    if (req_pa == 0ULL || resp_pa == 0ULL) {
+        spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+        return false;
+    }
     memcpy(req_dma, req, req_len);
     memset(resp_dma, 0, resp_len);
 
     vsnd_queue_t *q = &s_vsnd.ctrlq;
-    if (q->qsz < 2u) return false;
-    q->desc[0].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)req_dma, false);
+    if (q->qsz < 2u) {
+        spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+        return false;
+    }
+    q->desc[0].addr  = req_pa;
     q->desc[0].len   = req_len;
     q->desc[0].flags = 1u; /* NEXT */
     q->desc[0].next  = 1u;
 
-    q->desc[1].addr  = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)resp_dma, false);
+    q->desc[1].addr  = resp_pa;
     q->desc[1].len   = resp_len;
     q->desc[1].flags = 2u; /* WRITE */
     q->desc[1].next  = 0u;
 
     uint16_t aidx = q->avail->idx;
-    q->avail->ring[aidx % q->qsz] = 0u;
+    q->avail->ring[aidx & (uint16_t)(q->qsz - 1u)] = 0u;
     __sync_synchronize();
     q->avail->idx = (uint16_t)(aidx + 1u);
     __sync_synchronize();
@@ -303,25 +351,32 @@ static bool vsnd_ctrl_exec(const void *req, uint32_t req_len, void *resp, uint32
 
     uint32_t t0 = timer_millis();
     while (q->used->idx == q->last_used) {
-        if (timer_millis() - t0 > 500u) return false;
+        if (timer_elapsed_ms(t0) > 500u) {
+            /* Quarantine controller so timed-out DMA buffer isn't overwritten in flight */
+            s_vsnd.dead = true;
+            spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+            return false;
+        }
         __sync_synchronize();
         __asm__ volatile("pause");
     }
     q->last_used = q->used->idx;
     if (resp && resp_len > 0u) memcpy(resp, resp_dma, resp_len);
-    return (*(const uint32_t *)resp_dma) == VSND_S_OK;
+    bool ok = (*(const uint32_t *)resp_dma) == VSND_S_OK;
+    spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
+    return ok;
 }
 
 static void vsnd_reap_tx(void) {
     vsnd_queue_t *q = &s_vsnd.txq;
-    if (!q->ring_mem) return;
+    if (!q->ring_mem || !s_vsnd.tx_inflight || s_vsnd.tx_slot_count == 0u) return;
     __sync_synchronize();
     while (q->last_used != q->used->idx) {
-        uint16_t us = (uint16_t)(q->last_used % q->qsz);
+        uint16_t us = (uint16_t)(q->last_used & (uint16_t)(q->qsz - 1u));
         uint32_t head = q->used->ring[us].id;
         q->last_used++;
         uint32_t slot = head / 3u;
-        if ((head % 3u) == 0u && slot < VSND_PERIOD_SLOTS && s_vsnd.tx_inflight[slot]) {
+        if ((head % 3u) == 0u && slot < s_vsnd.tx_slot_count && s_vsnd.tx_inflight[slot]) {
             s_vsnd.tx_inflight[slot] = false;
             s_vsnd.tx_completed += VSND_PERIOD_FRAMES;
         }
@@ -329,14 +384,14 @@ static void vsnd_reap_tx(void) {
 }
 
 static void vsnd_submit_ready_tx(void) {
-    if (!s_vsnd.tx_running || !s_vsnd.txq.ring_mem) return;
+    if (s_vsnd.dead || !s_vsnd.tx_running || !s_vsnd.txq.ring_mem || !s_vsnd.tx_inflight || s_vsnd.tx_slot_count == 0u) return;
     vsnd_reap_tx();
     vsnd_queue_t *q = &s_vsnd.txq;
     bool pushed = false;
 
     while (s_vsnd.tx_submitted + VSND_PERIOD_FRAMES <= s_vsnd.tx_mixed_end &&
-           (s_vsnd.tx_submitted - s_vsnd.tx_completed) < VSND_RING_FRAMES) {
-        uint32_t slot = (uint32_t)((s_vsnd.tx_submitted / VSND_PERIOD_FRAMES) & (VSND_PERIOD_SLOTS - 1u));
+           (s_vsnd.tx_submitted - s_vsnd.tx_completed) < (uint64_t)s_vsnd.tx_slot_count * VSND_PERIOD_FRAMES) {
+        uint32_t slot = (uint32_t)((s_vsnd.tx_submitted / VSND_PERIOD_FRAMES) % s_vsnd.tx_slot_count);
         if (s_vsnd.tx_inflight[slot]) break;
 
         uint16_t d0 = (uint16_t)(slot * 3u);
@@ -362,7 +417,7 @@ static void vsnd_submit_ready_tx(void) {
         q->desc[d0 + 2u].next  = 0u;
 
         uint16_t aidx = q->avail->idx;
-        q->avail->ring[aidx % q->qsz] = d0;
+        q->avail->ring[aidx & (uint16_t)(q->qsz - 1u)] = d0;
         __sync_synchronize();
         q->avail->idx = (uint16_t)(aidx + 1u);
         s_vsnd.tx_inflight[slot] = true;
@@ -396,13 +451,21 @@ static uint32_t vsnd_get_hw_frame(void) {
 }
 
 static bool vsnd_start(void) {
-    if (!s_vsnd.initialized || !s_vsnd.has_out) return false;
+    if (!s_vsnd.initialized || s_vsnd.dead || !s_vsnd.has_out || s_vsnd.tx_slot_count == 0u) return false;
     if (s_vsnd.tx_running) return true;
+
+    if (!s_vsnd.tx_inflight || s_vsnd.tx_inflight_cap < s_vsnd.tx_slot_count) {
+        bool *ni = (bool *)krealloc(s_vsnd.tx_inflight, (size_t)s_vsnd.tx_slot_count * sizeof(bool));
+        if (!ni) return false;
+        s_vsnd.tx_inflight = ni;
+        s_vsnd.tx_inflight_cap = s_vsnd.tx_slot_count;
+    }
+    memset(s_vsnd.tx_inflight, 0, s_vsnd.tx_inflight_cap * sizeof(bool));
 
     vsnd_pcm_set_params_t sp = {
         .code = VSND_R_PCM_SET_PARAMS,
         .stream_id = s_vsnd.out_stream_id,
-        .buffer_bytes = VSND_RING_FRAMES * 4u,
+        .buffer_bytes = s_vsnd.tx_slot_count * VSND_PERIOD_BYTES,
         .period_bytes = VSND_PERIOD_BYTES,
         .features = 0u,
         .channels = 2u,
@@ -414,21 +477,22 @@ static bool vsnd_start(void) {
     if (!vsnd_ctrl_exec(&sp, sizeof(sp), &st, sizeof(st))) return false;
 
     vsnd_pcm_hdr_t cmd = { .code = VSND_R_PCM_PREPARE, .stream_id = s_vsnd.out_stream_id };
-    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) return false;
+    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) {
+        cmd.code = VSND_R_PCM_RELEASE;
+        (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
+        return false;
+    }
 
     cmd.code = VSND_R_PCM_START;
-    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) return false;
+    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) {
+        cmd.code = VSND_R_PCM_RELEASE;
+        (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
+        return false;
+    }
 
     s_vsnd.tx_mixed_end = 0ULL;
     s_vsnd.tx_submitted = 0ULL;
     s_vsnd.tx_completed = 0ULL;
-    if (!s_vsnd.tx_inflight || s_vsnd.tx_inflight_cap < VSND_PERIOD_SLOTS) {
-        bool *ni = (bool *)krealloc(s_vsnd.tx_inflight, VSND_PERIOD_SLOTS * sizeof(bool));
-        if (!ni) return false;
-        s_vsnd.tx_inflight = ni;
-        s_vsnd.tx_inflight_cap = VSND_PERIOD_SLOTS;
-    }
-    memset(s_vsnd.tx_inflight, 0, s_vsnd.tx_inflight_cap * sizeof(bool));
     s_vsnd.tx_running = true;
     return true;
 }
@@ -493,13 +557,16 @@ static void vsnd_submit_rx_slot(uint32_t slot) {
 }
 
 static bool vsnd_capture_start(void) {
-    if (!s_vsnd.initialized || !s_vsnd.has_in || !s_vsnd.rxq.ring_mem) return false;
+    if (!s_vsnd.initialized || s_vsnd.dead || !s_vsnd.has_in || !s_vsnd.rxq.ring_mem ||
+        !s_vsnd.rxq.notify_ptr || s_vsnd.rx_slot_count == 0u) return false;
     if (s_vsnd.rx_running) return true;
+
+    s_vsnd.rxq.last_used = s_vsnd.rxq.used->idx;
 
     vsnd_pcm_set_params_t sp = {
         .code = VSND_R_PCM_SET_PARAMS,
         .stream_id = s_vsnd.in_stream_id,
-        .buffer_bytes = VSND_RING_FRAMES * 4u,
+        .buffer_bytes = s_vsnd.rx_slot_count * VSND_PERIOD_BYTES,
         .period_bytes = VSND_PERIOD_BYTES,
         .features = 0u,
         .channels = 2u,
@@ -510,11 +577,20 @@ static bool vsnd_capture_start(void) {
     uint32_t st = 0u;
     if (!vsnd_ctrl_exec(&sp, sizeof(sp), &st, sizeof(st))) return false;
     vsnd_pcm_hdr_t cmd = { .code = VSND_R_PCM_PREPARE, .stream_id = s_vsnd.in_stream_id };
-    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) return false;
+    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) {
+        cmd.code = VSND_R_PCM_RELEASE;
+        (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
+        return false;
+    }
     cmd.code = VSND_R_PCM_START;
-    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) return false;
+    if (!vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st))) {
+        cmd.code = VSND_R_PCM_RELEASE;
+        (void)vsnd_ctrl_exec(&cmd, sizeof(cmd), &st, sizeof(st));
+        return false;
+    }
 
-    for (uint32_t i = 0u; i < 4u; i++) {
+    uint32_t prequeue = (s_vsnd.rx_slot_count < 4u) ? s_vsnd.rx_slot_count : 4u;
+    for (uint32_t i = 0u; i < prequeue; i++) {
         vsnd_submit_rx_slot(i);
     }
     __sync_synchronize();
@@ -535,16 +611,21 @@ static void vsnd_capture_stop(void) {
 }
 
 static uint32_t vsnd_capture_poll_s16(int16_t *out_stereo, uint32_t max_frames) {
-    if (!s_vsnd.initialized || !s_vsnd.rx_running || !out_stereo || max_frames == 0u) return 0u;
+    if (!s_vsnd.initialized || s_vsnd.dead || !s_vsnd.rx_running || !out_stereo || max_frames == 0u) return 0u;
     vsnd_queue_t *q = &s_vsnd.rxq;
     __sync_synchronize();
     if (q->last_used == q->used->idx) return 0u;
 
-    uint16_t us = (uint16_t)(q->last_used % q->qsz);
+    uint16_t us = (uint16_t)(q->last_used & (uint16_t)(q->qsz - 1u));
     uint32_t head = q->used->ring[us].id;
     uint32_t slot = head / 3u;
-    if (slot >= VSND_PERIOD_SLOTS) {
+    if ((head % 3u) != 0u || slot >= s_vsnd.rx_slot_count || s_vsnd.rx_stats[slot].status != VSND_S_OK) {
         q->last_used++;
+        if (slot < s_vsnd.rx_slot_count) {
+            vsnd_submit_rx_slot(slot);
+            __sync_synchronize();
+            *q->notify_ptr = 3u;
+        }
         return 0u;
     }
 
@@ -606,13 +687,19 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
 
     pci_enable_bus_mastering(found);
     memset(&s_vsnd, 0, sizeof(s_vsnd));
+    spinlock_init(&s_vsnd.ctrl_lock);
     s_vsnd.pdev = *found;
+    s_vsnd.pdev.bar = NULL;
+    s_vsnd.pdev.bar_cap = 0u;
+    s_vsnd.pdev.bar_count = 0u;
+    s_vsnd.pdev.vendor_name = NULL;
+    s_vsnd.pdev.device_name = NULL;
 
     uint8_t *visited_caps = NULL;
     size_t visited_cnt = 0u;
     size_t visited_cap = 0u;
     uint8_t cap = (uint8_t)(pci_read_byte(found->bus, found->slot, found->func, 0x34u) & 0xFCu);
-    while (cap >= 0x40u) {
+    while (cap >= 0x40u && cap <= 0xECu) {
         bool seen = false;
         for (size_t vi = 0u; vi < visited_cnt; vi++) {
             if (visited_caps[vi] == cap) { seen = true; break; }
@@ -627,14 +714,20 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
         if (id == 0x09u && clen >= 16u) {
             uint8_t ctype = pci_read_byte(found->bus, found->slot, found->func, (uint8_t)(cap + 3u));
             if (ctype == 1u && !s_vsnd.common) {
-                s_vsnd.common = (volatile vsnd_common_t *)vsnd_map_cap(found, cap);
-            } else if (ctype == 2u && !s_vsnd.notify_base && clen >= 20u) {
-                s_vsnd.notify_base = (volatile uint8_t *)vsnd_map_cap(found, cap);
+                uint32_t cl = 0u;
+                s_vsnd.common = (volatile vsnd_common_t *)vsnd_map_cap(found, cap, &cl);
+                if (cl < sizeof(vsnd_common_t)) s_vsnd.common = NULL;
+            } else if (ctype == 2u && !s_vsnd.notify_base && clen >= 20u && cap <= 0xE8u) {
+                s_vsnd.notify_base = (volatile uint8_t *)vsnd_map_cap(found, cap, &s_vsnd.notify_len);
                 s_vsnd.notify_mult = pci_read_dword(found->bus, found->slot, found->func, (uint8_t)(cap + 16u));
             } else if (ctype == 3u && !s_vsnd.isr) {
-                s_vsnd.isr = (volatile uint8_t *)vsnd_map_cap(found, cap);
+                uint32_t il = 0u;
+                s_vsnd.isr = (volatile uint8_t *)vsnd_map_cap(found, cap, &il);
+                if (il == 0u) s_vsnd.isr = NULL;
             } else if (ctype == 4u && !s_vsnd.dev_cfg) {
-                s_vsnd.dev_cfg = (volatile vsnd_cfg_t *)vsnd_map_cap(found, cap);
+                uint32_t dl = 0u;
+                s_vsnd.dev_cfg = (volatile vsnd_cfg_t *)vsnd_map_cap(found, cap, &dl);
+                if (dl < sizeof(vsnd_cfg_t)) s_vsnd.dev_cfg = NULL;
             }
         }
         cap = next;
@@ -647,7 +740,14 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
     }
 
     s_vsnd.common->device_status = 0u;
-    __sync_synchronize();
+    uint32_t rt0 = timer_millis();
+    while (s_vsnd.common->device_status != 0u && timer_elapsed_ms(rt0) < 200u) {
+        __asm__ volatile("pause");
+    }
+    if (s_vsnd.common->device_status != 0u) {
+        memset(&s_vsnd, 0, sizeof(s_vsnd));
+        return NULL;
+    }
     s_vsnd.common->device_status = 1u | 2u;
     __sync_synchronize();
 
@@ -657,8 +757,13 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
     s_vsnd.common->driver_feature = 0u;
     s_vsnd.common->device_feature_select = 1u;
     uint32_t f_hi = s_vsnd.common->device_feature;
+    if ((f_hi & 1u) == 0u) {
+        s_vsnd.common->device_status = 0x80u;
+        memset(&s_vsnd, 0, sizeof(s_vsnd));
+        return NULL;
+    }
     s_vsnd.common->driver_feature_select = 1u;
-    s_vsnd.common->driver_feature = f_hi & 1u;
+    s_vsnd.common->driver_feature = 1u;
     __sync_synchronize();
     s_vsnd.common->device_status = 1u | 2u | 8u;
     __sync_synchronize();
@@ -668,13 +773,16 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
         return NULL;
     }
 
-    s_vsnd.ctrl_buf = (uint8_t *)memory_map_alloc(4096u, 4096u);
+    s_vsnd.ctrl_buf = (uint8_t *)memory_pages_alloc_contiguous(4096u, 4096u);
     s_vsnd.ctrl_buf_cap = s_vsnd.ctrl_buf ? 4096u : 0u;
-    s_vsnd.out_ring = (int16_t *)memory_map_alloc(VSND_RING_FRAMES * 4u, 4096u);
-    s_vsnd.tx_hdrs  = (vsnd_pcm_xfer_t *)memory_map_alloc(4096u, 4096u);
-    s_vsnd.tx_stats = (vsnd_pcm_status_t *)((uint8_t *)s_vsnd.tx_hdrs + 1024u);
+    s_vsnd.out_ring = (int16_t *)memory_pages_alloc_contiguous(VSND_RING_FRAMES * 4u, 4096u);
+    s_vsnd.tx_hdrs  = (vsnd_pcm_xfer_t *)memory_page_alloc();
+    s_vsnd.tx_stats = s_vsnd.tx_hdrs ? (vsnd_pcm_status_t *)((uint8_t *)s_vsnd.tx_hdrs + 1024u) : NULL;
     if (!s_vsnd.ctrl_buf || !s_vsnd.out_ring || !s_vsnd.tx_hdrs) {
         s_vsnd.common->device_status = 0u;
+        vsnd_free_pages(s_vsnd.ctrl_buf, s_vsnd.ctrl_buf_cap);
+        vsnd_free_pages(s_vsnd.out_ring, VSND_RING_FRAMES * 4u);
+        if (s_vsnd.tx_hdrs) memory_page_free(s_vsnd.tx_hdrs);
         memset(&s_vsnd, 0, sizeof(s_vsnd));
         return NULL;
     }
@@ -684,17 +792,35 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
         !vsnd_setup_queue(1u, &s_vsnd.eventq, true) ||
         !vsnd_setup_queue(2u, &s_vsnd.txq, true)) {
         s_vsnd.common->device_status = 0u;
+        vsnd_free_pages(s_vsnd.ctrl_buf, s_vsnd.ctrl_buf_cap);
+        vsnd_free_pages(s_vsnd.out_ring, VSND_RING_FRAMES * 4u);
+        memory_page_free(s_vsnd.tx_hdrs);
         memset(&s_vsnd, 0, sizeof(s_vsnd));
         return NULL;
     }
-    (void)vsnd_setup_queue(3u, &s_vsnd.rxq, true);
+    s_vsnd.tx_slot_count = (uint32_t)(s_vsnd.txq.qsz / 3u);
+    if (s_vsnd.tx_slot_count > VSND_PERIOD_SLOTS) s_vsnd.tx_slot_count = VSND_PERIOD_SLOTS;
+    if (s_vsnd.tx_slot_count == 0u) {
+        s_vsnd.common->device_status = 0u;
+        vsnd_free_pages(s_vsnd.ctrl_buf, s_vsnd.ctrl_buf_cap);
+        vsnd_free_pages(s_vsnd.out_ring, VSND_RING_FRAMES * 4u);
+        memory_page_free(s_vsnd.tx_hdrs);
+        memset(&s_vsnd, 0, sizeof(s_vsnd));
+        return NULL;
+    }
+    if (vsnd_setup_queue(3u, &s_vsnd.rxq, true)) {
+        s_vsnd.rx_slot_count = (uint32_t)(s_vsnd.rxq.qsz / 3u);
+        if (s_vsnd.rx_slot_count > VSND_PERIOD_SLOTS) s_vsnd.rx_slot_count = VSND_PERIOD_SLOTS;
+    }
 
     __sync_synchronize();
     s_vsnd.common->device_status = 1u | 2u | 8u | 4u; /* DRIVER_OK */
     __sync_synchronize();
 
     uint32_t stream_cnt = s_vsnd.dev_cfg->streams;
-    if (stream_cnt == 0u) {
+    if (stream_cnt == 0u ||
+        stream_cnt > (UINT32_MAX - 4u) / VSND_PCM_INFO_WIRE_BYTES ||
+        (size_t)stream_cnt > (SIZE_MAX - 4u) / VSND_PCM_INFO_WIRE_BYTES) {
         s_vsnd.common->device_status = 0u;
         memset(&s_vsnd, 0, sizeof(s_vsnd));
         return NULL;
@@ -752,10 +878,14 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
     }
 
     if (s_vsnd.has_in) {
-        s_vsnd.in_ring  = (int16_t *)memory_map_alloc(VSND_RING_FRAMES * 4u, 4096u);
-        s_vsnd.rx_hdrs  = (vsnd_pcm_xfer_t *)memory_map_alloc(4096u, 4096u);
-        s_vsnd.rx_stats = (vsnd_pcm_status_t *)((uint8_t *)s_vsnd.rx_hdrs + 1024u);
+        s_vsnd.in_ring  = (int16_t *)memory_pages_alloc_contiguous(VSND_RING_FRAMES * 4u, 4096u);
+        s_vsnd.rx_hdrs  = (vsnd_pcm_xfer_t *)memory_page_alloc();
+        s_vsnd.rx_stats = s_vsnd.rx_hdrs ? (vsnd_pcm_status_t *)((uint8_t *)s_vsnd.rx_hdrs + 1024u) : NULL;
         if (!s_vsnd.in_ring || !s_vsnd.rx_hdrs) {
+            vsnd_free_pages(s_vsnd.in_ring, VSND_RING_FRAMES * 4u);
+            if (s_vsnd.rx_hdrs) memory_page_free(s_vsnd.rx_hdrs);
+            s_vsnd.in_ring = NULL;
+            s_vsnd.rx_hdrs = NULL;
             s_vsnd.has_in = false;
         }
     }

@@ -122,7 +122,11 @@ ap_enter_lm64:
     mov cr0, eax
 
 ap_call_main32:
+    mov eax, cr0
+    test al, 0x04
+    jnz .skip_fninit
     fninit
+.skip_fninit:
     mov esp, ebx
     and esp, 0xFFFFFFF0
     sub esp, 12

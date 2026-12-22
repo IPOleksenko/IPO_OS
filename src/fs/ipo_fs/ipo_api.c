@@ -178,7 +178,15 @@ static void ipo_format_log_progress(ipo_format_progress_t *prog, const char *sta
 static bool zero_blocks(uint64_t start_block, uint64_t num_blocks,
                         ipo_format_progress_t *prog, const char *stage) {
     if (num_blocks == 0ULL) return storage_pool_flush();
-    uint64_t max_buf_blocks = 8192ULL; /* up to 4 MiB temporary staging buffer when RAM allows */
+    /* Scale temporary staging buffer from available heap RAM (at least 1 block, capped at num_blocks). */
+    uint64_t max_buf_blocks = 1024ULL;
+    kmalloc_stats_t ks;
+    memset(&ks, 0, sizeof(ks));
+    kmalloc_get_stats(&ks);
+    if (ks.free_bytes > (16u * 1024u * 1024u)) {
+        uint64_t dyn = ((uint64_t)ks.free_bytes / 16ULL) / IPO_FS_BLOCK_SIZE;
+        if (dyn > max_buf_blocks) max_buf_blocks = dyn;
+    }
     uint64_t chunk_blocks = (num_blocks < max_buf_blocks) ? num_blocks : max_buf_blocks;
     uint8_t *zero_chunk = NULL;
     while (chunk_blocks >= 1ULL) {
@@ -213,12 +221,17 @@ static bool zero_blocks(uint64_t start_block, uint64_t num_blocks,
 bool ipo_fs_format(uint64_t disk_start_lba, uint64_t total_blocks, uint64_t total_inodes) {
     if (total_blocks < 10) { printf("ipo_fs_format: too few blocks\n"); return false; }
     if (total_inodes == 0) total_inodes = 1;
+    if (total_inodes > 0xFFFFFFFFULL ||
+        total_inodes > (UINT64_MAX - IPO_FS_BLOCK_SIZE) / sizeof(struct ipo_inode)) {
+        printf("ipo_fs_format: inode count overflow\n");
+        return false;
+    }
 
     uint64_t inode_table_blocks = (total_inodes * sizeof(struct ipo_inode) + IPO_FS_BLOCK_SIZE - 1) / IPO_FS_BLOCK_SIZE;
     uint64_t inode_bitmap_blocks = (total_inodes + IPO_FS_BLOCK_SIZE * 8 - 1) / (IPO_FS_BLOCK_SIZE * 8);
     uint64_t block_bitmap_blocks = 1;
     uint64_t data_blocks = 0;
-    for (int iter = 0; iter < 8; iter++) {
+    for (;;) {
         uint64_t meta_blocks = 1 + inode_bitmap_blocks + block_bitmap_blocks + inode_table_blocks;
         if (total_blocks <= meta_blocks) {
             printf("ipo_fs_format: not enough data blocks computed\n");
@@ -333,11 +346,11 @@ rollback:
     fs_start_lba = prev_lba;
     fs_mounted = prev_mounted;
     cached_chunk_valid = prev_cached;
+    ipo_fs_block_cache_invalidate();
     return false;
 }
 
 bool ipo_fs_mount(uint64_t disk_start_lba) {
-    fs_start_lba = disk_start_lba;
     uint8_t *buf = (uint8_t *)kmalloc(IPO_FS_BLOCK_SIZE);
     if (!buf) {
         ipo_fs_set_last_error(IPO_FS_ERR_IO);
@@ -349,19 +362,33 @@ bool ipo_fs_mount(uint64_t disk_start_lba) {
         ipo_fs_set_last_error(IPO_FS_ERR_IO);
         return false;
     }
-    memcpy(&sb, buf, sizeof(sb));
+    struct ipo_superblock tmp_sb;
+    memcpy(&tmp_sb, buf, sizeof(tmp_sb));
     kfree(buf);
-    if (memcmp(&sb.magic, IPO_FS_MAGIC_STR, sizeof(IPO_FS_MAGIC_STR) - 1u) != 0) {
-        serial_printf("[mount] magic mismatch at lba %llu (read '%.8s')\n", disk_start_lba, (const char *)&sb.magic);
+    if (memcmp(&tmp_sb.magic, IPO_FS_MAGIC_STR, sizeof(IPO_FS_MAGIC_STR) - 1u) != 0) {
+        serial_printf("[mount] magic mismatch at lba %llu (read '%.8s')\n", disk_start_lba, (const char *)&tmp_sb.magic);
         ipo_fs_set_last_error(IPO_FS_ERR_CORRUPT);
         return false;
     }
-    if (sb.block_size != IPO_FS_BLOCK_SIZE) {
-        serial_printf("[mount] block size mismatch: %u\n", sb.block_size);
+    if (tmp_sb.block_size != IPO_FS_BLOCK_SIZE) {
+        serial_printf("[mount] block size mismatch: %u\n", tmp_sb.block_size);
+        ipo_fs_set_last_error(IPO_FS_ERR_CORRUPT);
+        return false;
+    }
+    if (tmp_sb.fs_size_blocks < 10ULL ||
+        tmp_sb.inode_bitmap_start < 1ULL ||
+        tmp_sb.block_bitmap_start <= tmp_sb.inode_bitmap_start ||
+        tmp_sb.inode_table_start <= tmp_sb.block_bitmap_start ||
+        tmp_sb.data_blocks_start <= tmp_sb.inode_table_start ||
+        tmp_sb.data_blocks_start >= tmp_sb.fs_size_blocks ||
+        tmp_sb.dynamic_inodes_count > tmp_sb.inode_count) {
+        serial_printf("[mount] invalid superblock geometry at lba %llu\n", disk_start_lba);
         ipo_fs_set_last_error(IPO_FS_ERR_CORRUPT);
         return false;
     }
 
+    fs_start_lba = disk_start_lba;
+    sb = tmp_sb;
     fs_mounted = true;
     cached_chunk_valid = false;
     ipo_fs_block_cache_invalidate();
@@ -369,9 +396,12 @@ bool ipo_fs_mount(uint64_t disk_start_lba) {
 
     /* Backfill primary_inodes and dynamic flag for volumes formatted before dynamic chunks */
     if (sb.primary_inodes == 0 && sb.inode_count > 0) {
-        sb.primary_inodes = (uint32_t)(sb.inode_count - sb.dynamic_inodes_count);
-        sb.flags |= IPO_FS_FLAG_DYNAMIC_INODES;
-        ipo_fs_write_superblock();
+        uint64_t prim = sb.inode_count - sb.dynamic_inodes_count;
+        if (prim <= 0xFFFFFFFFULL) {
+            sb.primary_inodes = (uint32_t)prim;
+            sb.flags |= IPO_FS_FLAG_DYNAMIC_INODES;
+            (void)ipo_fs_write_superblock();
+        }
     }
 
     serial_printf("[mount] success at lba %llu: inodes=%llu (primary=%u dyn_chunks=%llu) table=%llu\n",
@@ -792,7 +822,8 @@ static bool ipo_fs_delete_locked(const char *path) {
         kfree(name);
         return false;
     }
-    if (de.type == IPO_INODE_TYPE_DIR && !ipo_fs_dir_is_empty(&target_inode)) {
+    bool is_dir = ((target_inode.mode & IPO_INODE_TYPE_DIR) != 0);
+    if (is_dir && !ipo_fs_dir_is_empty(&target_inode)) {
         kfree(name);
         return false;
     }
@@ -801,7 +832,7 @@ static bool ipo_fs_delete_locked(const char *path) {
         return false;
     }
     kfree(name);
-    if (de.type != IPO_INODE_TYPE_DIR && target_inode.links_count > 1u) {
+    if (!is_dir && target_inode.links_count > 1u) {
         target_inode.links_count--;
         write_inode(target_ino, &target_inode);
         return true;
@@ -859,8 +890,7 @@ static bool ipo_fs_write_text_locked(const char *path, const char *text, bool ap
         written = inode_write_bytes(fds[fd].inode, &inode, text, (uint32_t)len_sz, offset);
         if (len_sz > 0 && written < (int)len_sz) {
             ipo_fs_set_last_error(IPO_FS_ERR_NO_SPACE);
-        }
-        if (!append && written >= 0) {
+        } else if (!append && written == (int)len_sz) {
             inode_truncate_blocks(fds[fd].inode, &inode, (uint64_t)written);
         }
     }
@@ -877,16 +907,37 @@ bool ipo_fs_write_text(const char *path, const char *text, bool append) {
     return res;
 }
 
+static bool find_dotdot_entry(struct ipo_inode *din, uint64_t *out_off, struct ipo_dir_entry *out_hdr) {
+    uint64_t offset = 0;
+    char nm[3];
+    while (offset < din->size) {
+        struct ipo_dir_entry hdr;
+        if (inode_read_bytes(din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
+        if (hdr.rec_len < sizeof(hdr) || hdr.rec_len > din->size - offset) break;
+        if (hdr.name_len == 2u && hdr.name_len <= hdr.rec_len - sizeof(hdr) &&
+            inode_read_bytes(din, nm, 2u, offset + sizeof(hdr)) == 2 &&
+            nm[0] == '.' && nm[1] == '.') {
+            if (out_off) *out_off = offset;
+            if (out_hdr) *out_hdr = hdr;
+            return true;
+        }
+        offset += hdr.rec_len;
+    }
+    return false;
+}
+
 static bool is_descendant(uint64_t ancestor, uint64_t node) {
     if (ancestor == 0 || node == 0) return false;
     uint64_t cur = node;
-    while (cur != 1 && cur != 0) {
+    uint64_t steps = 0;
+    uint64_t limit = sb.inode_count ? sb.inode_count : 1ULL;
+    while (cur != 1 && cur != 0 && steps++ <= limit) {
         if (cur == ancestor) return true;
         struct ipo_inode din;
         if (!read_inode(cur, &din)) break;
         if ((din.mode & IPO_INODE_TYPE_DIR) == 0) break;
         struct ipo_dir_entry dotdot_hdr;
-        if (inode_read_bytes(&din, &dotdot_hdr, sizeof(dotdot_hdr), 20) != (int)sizeof(dotdot_hdr)) break;
+        if (!find_dotdot_entry(&din, NULL, &dotdot_hdr)) break;
         uint64_t parent = dir_entry_get_inode(&dotdot_hdr);
         if (parent == cur) break;
         cur = parent;
@@ -937,7 +988,8 @@ static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
         goto cleanup;
     }
 
-    if (de.type == IPO_INODE_TYPE_DIR &&
+    bool src_is_dir = ((tin.mode & IPO_INODE_TYPE_DIR) != 0);
+    if (src_is_dir &&
         (de_inode == new_parent || is_descendant(de_inode, new_parent))) {
         printf("ipo_fs_rename: cannot move directory into its own descendant\n");
         goto cleanup;
@@ -963,7 +1015,7 @@ static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
             printf("ipo_fs_rename: destination is protected %s\n", newpath);
             goto cleanup;
         }
-        if (de.type == IPO_INODE_TYPE_DIR) {
+        if (src_is_dir) {
             if ((dst_in.mode & IPO_INODE_TYPE_DIR) == 0 || !ipo_fs_dir_is_empty(&dst_in)) {
                 printf("ipo_fs_rename: destination dir non-empty or not a dir %s\n", newpath);
                 goto cleanup;
@@ -990,13 +1042,14 @@ static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
     }
 
     bool updated_dotdot = false;
-    if (de.type == IPO_INODE_TYPE_DIR && new_parent != old_parent) {
+    uint64_t dotdot_off = 0;
+    if (src_is_dir && new_parent != old_parent) {
         struct ipo_inode moved;
         if (read_inode(de_inode, &moved)) {
             struct ipo_dir_entry dotdot_hdr;
-            if (inode_read_bytes(&moved, &dotdot_hdr, sizeof(dotdot_hdr), 20) == (int)sizeof(dotdot_hdr)) {
+            if (find_dotdot_entry(&moved, &dotdot_off, &dotdot_hdr)) {
                 dir_entry_set_inode(&dotdot_hdr, new_parent);
-                if (inode_write_bytes(de_inode, &moved, &dotdot_hdr, sizeof(dotdot_hdr), 20) == (int)sizeof(dotdot_hdr)) {
+                if (inode_write_bytes(de_inode, &moved, &dotdot_hdr, sizeof(dotdot_hdr), dotdot_off) == (int)sizeof(dotdot_hdr)) {
                     updated_dotdot = true;
                 }
             }
@@ -1004,17 +1057,17 @@ static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
     }
 
     if (!dir_remove_entry(old_parent, oldname)) {
-        dir_remove_entry(new_parent, newname);
+        (void)dir_remove_entry(new_parent, newname);
         if (replaced_dst) {
-            dir_add_entry(new_parent, newname, dst_ino, dst_type);
+            (void)dir_add_entry(new_parent, newname, dst_ino, dst_type);
         }
         if (updated_dotdot) {
             struct ipo_inode moved;
             if (read_inode(de_inode, &moved)) {
                 struct ipo_dir_entry dotdot_hdr;
-                if (inode_read_bytes(&moved, &dotdot_hdr, sizeof(dotdot_hdr), 20) == (int)sizeof(dotdot_hdr)) {
+                if (inode_read_bytes(&moved, &dotdot_hdr, sizeof(dotdot_hdr), dotdot_off) == (int)sizeof(dotdot_hdr)) {
                     dir_entry_set_inode(&dotdot_hdr, old_parent);
-                    inode_write_bytes(de_inode, &moved, &dotdot_hdr, sizeof(dotdot_hdr), 20);
+                    (void)inode_write_bytes(de_inode, &moved, &dotdot_hdr, sizeof(dotdot_hdr), dotdot_off);
                 }
             }
         }
@@ -1023,7 +1076,8 @@ static bool ipo_fs_rename_locked(const char *oldpath, const char *newpath) {
     }
 
     if (replaced_dst) {
-        if (dst_type != IPO_INODE_TYPE_DIR && dst_in.links_count > 1u) {
+        bool dst_is_dir = ((dst_in.mode & IPO_INODE_TYPE_DIR) != 0);
+        if (!dst_is_dir && dst_in.links_count > 1u) {
             dst_in.links_count--;
             write_inode(dst_ino, &dst_in);
         } else {
@@ -1063,11 +1117,13 @@ static int ipo_fs_list_dir_locked(const char *path, char *out, int out_size) {
     while (offset < din.size) {
         struct ipo_dir_entry hdr;
         if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
-        if (hdr.rec_len < sizeof(hdr)) break;
+        if (hdr.rec_len < sizeof(hdr) || hdr.rec_len > din.size - offset) break;
 
         uint64_t entry_ino = dir_entry_get_inode(&hdr);
         if (entry_ino != 0 && hdr.name_len > 0) {
-            if (pos + (int)hdr.name_len + 3 >= out_size) break;
+            if (hdr.name_len > hdr.rec_len - sizeof(hdr)) break;
+            if ((uint32_t)hdr.name_len > (uint32_t)(out_size - pos) ||
+                (uint32_t)(out_size - pos) <= (uint32_t)hdr.name_len + 3u) break;
             if (inode_read_bytes(&din, out + pos, hdr.name_len, offset + sizeof(hdr)) != (int)hdr.name_len) break;
             pos += (int)hdr.name_len;
             if (hdr.type == IPO_INODE_TYPE_DIR) out[pos++] = '/';
@@ -1119,19 +1175,24 @@ void ipo_fs_wipe_storage(void) {
                 }
             }
 
-            uint64_t end_lba = bdev->total_sectors < 8192 ? bdev->total_sectors : 8192;
+            uint64_t end_lba = bdev->total_sectors;
             for (uint64_t lba = 4096; lba < end_lba; lba += 8) {
                 uint16_t count = (end_lba - lba < 8) ? (uint16_t)(end_lba - lba) : 8;
-                block_dev_write(bdev, lba, count, zero_buf);
+                if (!block_dev_write(bdev, lba, count, zero_buf)) {
+                    printf("  Warning: write failed on '%s' at LBA %llu\n", bdev->name ? bdev->name : "disk", lba);
+                    break;
+                }
             }
         } else {
-            printf("  Wiping data storage '%s' (%u sectors, full data wipe)...\n",
-                   bdev->name ? bdev->name : "disk", (uint32_t)bdev->total_sectors);
+            printf("  Wiping data storage '%s' (%llu sectors, full data wipe)...\n",
+                   bdev->name ? bdev->name : "disk", bdev->total_sectors);
 
-            uint64_t sectors_to_wipe = bdev->total_sectors < 4096 ? bdev->total_sectors : 4096;
-            for (uint64_t lba = 0; lba < sectors_to_wipe; lba += 8) {
-                uint16_t count = (sectors_to_wipe - lba < 8) ? (uint16_t)(sectors_to_wipe - lba) : 8;
-                block_dev_write(bdev, lba, count, zero_buf);
+            for (uint64_t lba = 0; lba < bdev->total_sectors; lba += 8) {
+                uint16_t count = (bdev->total_sectors - lba < 8) ? (uint16_t)(bdev->total_sectors - lba) : 8;
+                if (!block_dev_write(bdev, lba, count, zero_buf)) {
+                    printf("  Warning: write failed on '%s' at LBA %llu\n", bdev->name ? bdev->name : "disk", lba);
+                    break;
+                }
             }
         }
 

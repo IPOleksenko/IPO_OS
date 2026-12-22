@@ -57,12 +57,15 @@ static bool irq_ensure_line_cap_locked(uint8_t irq) {
     size_t old_cap = s_irq_line_cap;
     size_t new_cap = (old_cap > 0u) ? old_cap : 16u;
     while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2u) { new_cap = need; break; }
         new_cap *= 2u;
     }
-    uint32_t *nc = (uint32_t *)krealloc((void *)s_irq_counts, new_cap * sizeof(uint32_t));
+    size_t alloc_bytes = 0u;
+    if (!ipo_size_mul_ok(new_cap, sizeof(uint32_t), &alloc_bytes)) return false;
+    uint32_t *nc = (uint32_t *)krealloc((void *)s_irq_counts, alloc_bytes);
     if (!nc) return false;
     s_irq_counts = (volatile uint32_t *)nc;
-    uint32_t *nr = (uint32_t *)krealloc(s_irq_enable_refs, new_cap * sizeof(uint32_t));
+    uint32_t *nr = (uint32_t *)krealloc(s_irq_enable_refs, alloc_bytes);
     if (!nr) return false;
     s_irq_enable_refs = nr;
     for (size_t i = old_cap; i < new_cap; i++) {
@@ -166,8 +169,11 @@ static bool irq_ensure_slot(void **arr_ptr, uint32_t *cap_ptr, size_t elem_size,
             return true;
         }
     }
+    if (cap > UINT32_MAX / 2u) return false;
     uint32_t new_cap = cap ? (cap * 2u) : 8u;
-    void *nb = krealloc(*arr_ptr, new_cap * elem_size);
+    size_t alloc_bytes = 0u;
+    if (!ipo_size_mul_ok((size_t)new_cap, elem_size, &alloc_bytes)) return false;
+    void *nb = krealloc(*arr_ptr, alloc_bytes);
     if (!nb) return false;
     memset((uint8_t *)nb + cap * elem_size, 0, (new_cap - cap) * elem_size);
     *arr_ptr = nb;
@@ -192,11 +198,6 @@ void irq_common_dispatch(uint32_t irq) {
                 return;
             }
         }
-
-        if (irq >= 8u) {
-            outb(PIC2_CMD, 0x20u);
-        }
-        outb(PIC1_CMD, 0x20u);
     }
 
     ipo_reg_t flags = spin_lock_irqsave(&s_irq_lock);
@@ -245,6 +246,14 @@ void irq_common_dispatch(uint32_t irq) {
         if (best_handle == UINT32_MAX) break;
     }
     spin_unlock_irqrestore(&s_irq_lock, flags);
+
+    /* Send PIC EOI AFTER handlers complete so level-triggered shared IRQs don't re-fire prematurely */
+    if (irq < 16u) {
+        if (irq >= 8u) {
+            outb(PIC2_CMD, 0x20u);
+        }
+        outb(PIC1_CMD, 0x20u);
+    }
 
     if (irq == 1u && process_is_batch_active() && process_in_process_context() &&
         !smp_is_preempt_disabled() &&

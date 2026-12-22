@@ -81,7 +81,9 @@ static size_t s_kmap_pt_cap = 0u;
 static volatile bool s_kmap_ready = false;
 
 static inline bool kmap_needed_for(ipo_paddr_t paddr) {
-    if (!s_kmap_ready || paddr < 0x00100000ULL) return false;
+    if (!s_kmap_ready) return false;
+    if (paddr >= 0x100000000ULL) return true;
+    if (paddr < 0x00100000ULL) return false;
     return (arch_mmu_get_root() & PAGE_MASK_64) != (s_kernel_root_paddr & PAGE_MASK_64);
 }
 

@@ -30,7 +30,6 @@
 #include <driver/storage/block_dev.h>
 #include <storage/storage_pool.h>
 #include <driver/storage/partition.h>
-#include <storage/storage_pool.h>
 #include <kernel/kmod.h>
 #include <kernel/cpu_info.h>
 #include <driver/virtio_gpu.h>
@@ -1310,8 +1309,6 @@ static const char *normalize_positive_decimal(const char *text, bool *out_zero) 
 }
 
 static void builtin_resolution(int argc, char **argv) {
-    int width;
-    int height;
     const char *vw_str = NULL;
     const char *vh_str = NULL;
     if (argc == 1) {
@@ -1836,6 +1833,14 @@ static void builtin_cp(int argc, char **argv) {
         }
     }
 
+    if (strcmp(src, dst) == 0) {
+        ipo_fs_unlock();
+        printf("cp: '%s' and '%s' are the same file\n", argv[1], argv[2]);
+        kfree(src);
+        kfree(dst);
+        return;
+    }
+
     int src_fd = ipo_fs_open(src);
     if (src_fd < 0) {
         ipo_fs_unlock();
@@ -2099,13 +2104,14 @@ static void fs_count_blocks(uint32_t *out_used, uint32_t *out_total) {
 
     /* data_blocks_start is the first LBA of data area;
        total data blocks = fs_size_blocks - data_blocks_start */
-    uint32_t data_start = (uint32_t)sb.data_blocks_start;
-    uint32_t total = (sb.fs_size_blocks > data_start)
-                     ? (uint32_t)(sb.fs_size_blocks - data_start) : 0;
-    *out_total = total;
-    if (total == 0) return;
+    uint64_t data_start = sb.data_blocks_start;
+    uint64_t total = (sb.fs_size_blocks > data_start)
+                     ? (sb.fs_size_blocks - data_start) : 0ULL;
+    *out_total = (total > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)total;
+    if (total == 0ULL) return;
 
-    *out_used = bitmap_count_set(sb.block_bitmap_start, total);
+    uint32_t used = bitmap_count_set(sb.block_bitmap_start, *out_total);
+    *out_used = used;
 }
 
 static void fs_count_inodes(uint32_t *out_used, uint32_t *out_total) {
@@ -2133,13 +2139,13 @@ static void builtin_df(void) {
     uint64_t total_ino = 0, used_ino = 0, free_ino = 0, dyn_chunks = 0;
     ipo_fs_get_inode_stats(&total_ino, &used_ino, &free_ino, &dyn_chunks);
 
-    uint32_t blk_free = (blk_total >= blk_used) ? blk_total - blk_used : 0;
+    uint64_t blk_free = (blk_total >= blk_used) ? (uint64_t)(blk_total - blk_used) : 0ULL;
 
-    uint32_t bs   = sb.block_size;           /* bytes per block */
-    uint32_t used_kb = (blk_used  * bs) / 1024;
-    uint32_t free_kb = (blk_free  * bs) / 1024;
-    uint32_t total_kb = (blk_total * bs) / 1024;
-    uint32_t used_pct = blk_total ? (blk_used * 100u) / blk_total : 0;
+    uint64_t bs       = (uint64_t)sb.block_size;
+    uint64_t used_kb  = ((uint64_t)blk_used  * bs) / 1024ULL;
+    uint64_t free_kb  = (blk_free            * bs) / 1024ULL;
+    uint64_t total_kb = ((uint64_t)blk_total * bs) / 1024ULL;
+    uint32_t used_pct = blk_total ? (uint32_t)(((uint64_t)blk_used * 100ULL) / (uint64_t)blk_total) : 0u;
 
     uint64_t pool_cap = storage_pool_get_capacity();
     if (pool_cap == 0) pool_cap = ata_get_pool_capacity();
@@ -2147,15 +2153,18 @@ static void builtin_df(void) {
     for (block_device_t *d = block_dev_get_list(); d; d = d->next) dev_cnt++;
     if (dev_cnt == 0) dev_cnt = ata_get_device_count();
     uint64_t dyn_ino_cnt = sb.dynamic_inodes_count;
+    uint64_t part_start = fs_start_lba;
+    uint64_t part_blocks = sb.fs_size_blocks;
     ipo_fs_unlock();
 
     printf("Storage Pool : %u block drive(s), %llu sectors pool capacity\n",
            dev_cnt, (unsigned long long)pool_cap);
-    printf("Block size   : %u bytes\n", bs);
-    printf("Blocks       : %u total, %u used, %u free\n",
-           blk_total, blk_used, blk_free);
-    printf("Space        : %u KiB total, %u KiB used, %u KiB free  (%u%% used)\n",
-           total_kb, used_kb, free_kb, used_pct);
+    printf("Block size   : %llu bytes\n", (unsigned long long)bs);
+    printf("Blocks       : %u total, %u used, %llu free\n",
+           blk_total, blk_used, (unsigned long long)blk_free);
+    printf("Space        : %llu KiB total, %llu KiB used, %llu KiB free  (%u%% used)\n",
+           (unsigned long long)total_kb, (unsigned long long)used_kb,
+           (unsigned long long)free_kb, used_pct);
     printf("Inodes       : %llu total, %llu used, %llu free",
            total_ino, used_ino, free_ino);
     if (dyn_chunks > 0) {
@@ -2164,8 +2173,9 @@ static void builtin_df(void) {
     } else {
         printf("\n");
     }
-    printf("Partition    : Start LBA %u, Total %u blocks (%u KiB)\n",
-           (uint32_t)fs_start_lba, (uint32_t)sb.fs_size_blocks, (uint32_t)((sb.fs_size_blocks * bs) / 1024));
+    printf("Partition    : Start LBA %llu, Total %llu blocks (%llu KiB)\n",
+           (unsigned long long)part_start, (unsigned long long)part_blocks,
+           (unsigned long long)((part_blocks * bs) / 1024ULL));
 }
 
 static void builtin_keymap(int argc, char **argv) {
@@ -3787,6 +3797,9 @@ void terminal_poll_serial_commands(void) {
             serial_wm_prompt_shown = false;
         } else if (ch >= 0x20 || ch == '\t') {
             if (s_serial_cmd_buf == NULL || s_serial_cmd_len + 2u > s_serial_cmd_cap) {
+                if (s_serial_cmd_cap > SIZE_MAX / 2u) {
+                    continue;
+                }
                 size_t new_cap = (s_serial_cmd_cap == 0) ? 256u : s_serial_cmd_cap * 2u;
                 char *new_buf = (char *)kmalloc(new_cap);
                 if (new_buf != NULL) {

@@ -336,15 +336,23 @@ static ipo_uarg_t syscall_builtin_call(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     }
 
     uint32_t syscall_num = argv[0];
+    if (syscall_num == IPO_SYSCALL_CALL) {
+        return IPO_SYSCALL_ENOSYS;
+    }
     ipo_syscall_handler_t fn = ipo_get_syscall_handler(syscall_num);
 
     if (fn == NULL) {
         return IPO_SYSCALL_ENOSYS;
     }
 
-    return fn(syscall_num,
-              argc > 0u ? argc - 1u : 0u,
-              argc > 1u ? &argv[1] : NULL);
+    bool need_fs_lock = ((syscall_num >= IPO_SYSCALL_FS_CREATE && syscall_num <= IPO_SYSCALL_FS_LSEEK64) ||
+                         syscall_num == IPO_SYSCALL_FS_STATVFS) && !ipo_fs_is_locked();
+    if (need_fs_lock) ipo_fs_lock();
+    ipo_uarg_t res = fn(syscall_num,
+                        argc > 0u ? argc - 1u : 0u,
+                        argc > 1u ? &argv[1] : NULL);
+    if (need_fs_lock) ipo_fs_unlock();
+    return res;
 }
 
 static bool syscall_user_buf_ok(const void *ptr, ipo_size_t length) {
@@ -2387,6 +2395,7 @@ static ipo_uarg_t syscall_builtin_exit(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg
     }
     process_t *proc = process_get_current();
     if (proc != NULL) {
+        process_thread_main_exit(proc);
         audio_cleanup_streams_for_owner(proc);
         wm_destroy_windows_for_pid(proc->pid);
         __atomic_store_n(&proc->is_running, 0u, __ATOMIC_RELEASE);

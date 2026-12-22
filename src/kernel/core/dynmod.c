@@ -154,8 +154,11 @@ static dynmod_entry_t *alloc_patch_slot_locked(void) {
         }
     }
     if (slot == s_patch_cap) {
+        if (s_patch_cap > UINT32_MAX / 2u) return NULL;
         uint32_t ncap = s_patch_cap ? (s_patch_cap * 2u) : 16u;
-        dynmod_entry_t *narr = (dynmod_entry_t *)krealloc(s_patches, (size_t)ncap * sizeof(dynmod_entry_t));
+        size_t alloc_bytes = 0u;
+        if (!ipo_size_mul_ok((size_t)ncap, sizeof(dynmod_entry_t), &alloc_bytes)) return NULL;
+        dynmod_entry_t *narr = (dynmod_entry_t *)krealloc(s_patches, alloc_bytes);
         if (!narr) return NULL;
         memset(&narr[s_patch_cap], 0, (size_t)(ncap - s_patch_cap) * sizeof(dynmod_entry_t));
         s_patches = narr;
@@ -164,7 +167,9 @@ static dynmod_entry_t *alloc_patch_slot_locked(void) {
     dynmod_entry_t *e = &s_patches[slot];
     memset(e, 0, sizeof(*e));
     e->active = true;
+    if (s_next_patch_id == 0u) s_next_patch_id = 1u;
     e->id = s_next_patch_id++;
+    if (s_next_patch_id == 0u) s_next_patch_id = 1u;
     return e;
 }
 

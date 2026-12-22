@@ -8,12 +8,21 @@ bool is_valid_filename(const char *name) {
     return true;
 }
 
+static inline bool dir_entry_hdr_valid(const struct ipo_dir_entry *hdr, uint64_t dir_size, uint64_t offset) {
+    if (!hdr || offset > dir_size) return false;
+    uint64_t rem = dir_size - offset;
+    if (hdr->rec_len < sizeof(*hdr) || (uint64_t)hdr->rec_len > rem) return false;
+    if ((uint64_t)hdr->name_len > (uint64_t)hdr->rec_len - sizeof(*hdr)) return false;
+    return true;
+}
+
 int dir_find_entry(uint64_t dir_inode_no, const char *name, struct ipo_dir_entry *out_entry, uint64_t *out_offset) {
     struct ipo_inode din;
     if (!read_inode(dir_inode_no, &din)) return -1;
     if ((din.mode & IPO_INODE_TYPE_DIR) == 0 || !name) return -1;
 
     size_t target_len = strlen(name);
+    if (target_len > (size_t)UINT32_MAX) return -1;
     if (din.size == 0) return -1;
 
     size_t win_cap = (din.size < 65536ULL) ? (size_t)din.size : 65536u;
@@ -47,10 +56,10 @@ int dir_find_entry(uint64_t dir_inode_no, const char *name, struct ipo_dir_entry
         } else {
             if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
         }
-        if (hdr.rec_len < sizeof(hdr)) break;
+        if (!dir_entry_hdr_valid(&hdr, din.size, offset)) break;
 
         uint64_t entry_ino = dir_entry_get_inode(&hdr);
-        if (entry_ino != 0 && hdr.name_len == target_len) {
+        if (entry_ino != 0 && hdr.name_len == (uint32_t)target_len) {
             uint64_t name_off = offset + sizeof(hdr);
             if (win_buf && name_off >= win_off && name_off <= win_off + win_len &&
                 (uint64_t)target_len <= (win_off + win_len) - name_off) {
@@ -90,17 +99,18 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
     if (dir_find_entry(dir_inode_no, name, NULL, NULL) == 0) return false;
 
     size_t name_len = strlen(name);
-    if (name_len > (size_t)0xFFFFFFFFu - sizeof(struct ipo_dir_entry) - 4u) return false;
-    uint32_t needed_rec_len = (uint32_t)((sizeof(struct ipo_dir_entry) + name_len + 1 + 3) & ~3);
+    if (name_len > (size_t)UINT32_MAX - sizeof(struct ipo_dir_entry) - 4u) return false;
+    uint32_t needed_rec_len = (uint32_t)((sizeof(struct ipo_dir_entry) + name_len + 1u + 3u) & ~3u);
 
+    uint64_t old_size = din.size;
     uint64_t offset = 0;
     uint64_t target_offset = din.size;
     uint32_t actual_rec_len = needed_rec_len;
 
     while (offset < din.size) {
         struct ipo_dir_entry hdr;
-        if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) break;
-        if (hdr.rec_len < sizeof(hdr)) break;
+        if (inode_read_bytes(&din, &hdr, sizeof(hdr), offset) != (int)sizeof(hdr)) return false;
+        if (!dir_entry_hdr_valid(&hdr, din.size, offset)) return false;
         if (dir_entry_get_inode(&hdr) == 0 && hdr.rec_len >= needed_rec_len) {
             target_offset = offset;
             actual_rec_len = hdr.rec_len;
@@ -108,6 +118,8 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
         }
         offset += hdr.rec_len;
     }
+
+    if (target_offset > UINT64_MAX - (uint64_t)actual_rec_len) return false;
 
     struct ipo_dir_entry hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -117,21 +129,37 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
     hdr.type = type;
 
     if (inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset) != (int)sizeof(hdr)) {
+        if (din.size != old_size) {
+            din.size = old_size;
+            (void)write_inode(dir_inode_no, &din);
+        }
         return false;
     }
-    if (inode_write_bytes(dir_inode_no, &din, name, (uint32_t)(name_len + 1), target_offset + sizeof(hdr)) != (int)(name_len + 1)) {
+    if (inode_write_bytes(dir_inode_no, &din, name, (uint32_t)(name_len + 1u), target_offset + sizeof(hdr)) != (int)(name_len + 1u)) {
         dir_entry_set_inode(&hdr, 0);
-        inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset);
+        (void)inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset);
+        if (din.size != old_size) {
+            din.size = old_size;
+            (void)write_inode(dir_inode_no, &din);
+        }
         return false;
     }
 
-    uint32_t used_bytes = (uint32_t)(sizeof(hdr) + name_len + 1);
+    uint32_t used_bytes = (uint32_t)(sizeof(hdr) + name_len + 1u);
     if (actual_rec_len > used_bytes) {
         uint32_t pad_len = actual_rec_len - used_bytes;
         const uint8_t *zeros = (const uint8_t *)"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-        while (pad_len > 0) {
+        while (pad_len > 0u) {
             uint32_t step = pad_len < 16u ? pad_len : 16u;
-            inode_write_bytes(dir_inode_no, &din, zeros, step, target_offset + used_bytes);
+            if (inode_write_bytes(dir_inode_no, &din, zeros, step, target_offset + used_bytes) != (int)step) {
+                dir_entry_set_inode(&hdr, 0);
+                (void)inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset);
+                if (din.size != old_size) {
+                    din.size = old_size;
+                    (void)write_inode(dir_inode_no, &din);
+                }
+                return false;
+            }
             used_bytes += step;
             pad_len -= step;
         }
@@ -139,7 +167,13 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
 
     if (target_offset + actual_rec_len > din.size) {
         din.size = target_offset + actual_rec_len;
-        if (!write_inode(dir_inode_no, &din)) return false;
+        if (!write_inode(dir_inode_no, &din)) {
+            dir_entry_set_inode(&hdr, 0);
+            (void)inode_write_bytes(dir_inode_no, &din, &hdr, sizeof(hdr), target_offset);
+            din.size = old_size;
+            (void)write_inode(dir_inode_no, &din);
+            return false;
+        }
     }
     return true;
 }
@@ -147,14 +181,16 @@ bool dir_add_entry(uint64_t dir_inode_no, const char *name, uint64_t inode_no, u
 bool dir_remove_entry(uint64_t dir_inode_no, const char *name) {
     uint64_t offset;
     struct ipo_dir_entry hdr;
+    if (!name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
     if (dir_find_entry(dir_inode_no, name, &hdr, &offset) != 0) return false;
 
     uint64_t target_ino = dir_entry_get_inode(&hdr);
     struct ipo_inode target_inode;
-    if (read_inode(target_ino, &target_inode)) {
-        if (target_inode.mode & IPO_INODE_FLAG_PROTECTED) return false;
+    /* Fail closed if target inode cannot be read so protected entries are never unlinked */
+    if (!read_inode(target_ino, &target_inode)) {
+        return false;
     }
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    if ((target_inode.mode & IPO_INODE_FLAG_PROTECTED) != 0u) return false;
 
     dir_entry_set_inode(&hdr, 0);
     struct ipo_inode din;

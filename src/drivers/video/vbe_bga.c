@@ -1,5 +1,6 @@
 #include <driver/vbe_bga.h>
 #include <driver/pci.h>
+#include <kernel/smp.h>
 #include <memory/address_space.h>
 #include <ioport.h>
 #include <vga.h>
@@ -20,28 +21,31 @@ static vbe_bga_info_t g_bga_info = {
 static uint32_t s_bga_vram_bytes = 0u;
 static uint32_t s_bga_bpp_mask = 0u;
 static bool     s_bga_wc_enabled = false;
+static spinlock_t s_bga_lock = {0};
 
 static inline void bga_write_register(uint16_t index, uint16_t value) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_bga_lock);
     outw(VBE_DISPI_IOPORT_INDEX, index);
     outw(VBE_DISPI_IOPORT_DATA, value);
+    spin_unlock_irqrestore(&s_bga_lock, flags);
 }
 
 static inline uint16_t bga_read_register(uint16_t index) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_bga_lock);
     outw(VBE_DISPI_IOPORT_INDEX, index);
-    return inw(VBE_DISPI_IOPORT_DATA);
+    uint16_t val = inw(VBE_DISPI_IOPORT_DATA);
+    spin_unlock_irqrestore(&s_bga_lock, flags);
+    return val;
 }
 
 bool vbe_bga_probe(vbe_bga_info_t *out_info) {
-    /* Probe PCI display adapter (0x1234:0x1111, or VirtIO-VGA 0x1AF4:0x1050) for LFB BAR0 */
+    /* Probe only Bochs/QEMU BGA (0x1234:0x1111) or VirtIO-VGA (0x1AF4:0x1050) for LFB BAR0 */
     pci_device_t dev;
     bool pci_found = pci_find_device(BGA_PCI_VENDOR_ID, BGA_PCI_DEVICE_ID, &dev);
     if (!pci_found) {
         pci_device_t vdev;
         if (pci_find_device(0x1AF4u, 0x1050u, &vdev) &&
             vdev.class_code == 0x03u && vdev.subclass == 0x00u) {
-            dev = vdev;
-            pci_found = true;
-        } else if (pci_find_class(0x03u, 0x00u, &vdev)) {
             dev = vdev;
             pci_found = true;
         }
@@ -60,16 +64,17 @@ bool vbe_bga_probe(vbe_bga_info_t *out_info) {
         return false;
     }
 
+    uint64_t bar0_sz = 0ULL;
     if (pci_found) {
-        /* Enable I/O space (bit 0), memory space (bit 1), and bus mastering (bit 2) */
-        uint16_t cmd = pci_read_word(dev.bus, dev.slot, dev.func, 0x04);
-        cmd |= 0x07;
-        pci_write_word(dev.bus, dev.slot, dev.func, 0x04, cmd);
-
-        if ((dev.bar0 & 1u) == 0) {
-            uint32_t bar0 = dev.bar0 & ~0x0Fu;
-            if (bar0 >= 0x01000000u && bar0 < 0xFF000000u) {
-                g_bga_info.lfb_addr = bar0;
+        pci_enable_bus_mastering(&dev);
+        if (!pci_bar_is_io(&dev, 0u)) {
+            uint64_t bar0 = pci_get_bar_addr(&dev, 0u);
+            bar0_sz = pci_get_bar_size(&dev, 0u);
+            if (bar0 != 0ULL) {
+                void *mapped = pci_map_bar(bar0, bar0_sz ? (size_t)bar0_sz : (16u * 1024u * 1024u));
+                if (mapped) {
+                    g_bga_info.lfb_addr = (ipo_paddr_t)bar0;
+                }
             }
         }
     }
@@ -81,6 +86,9 @@ bool vbe_bga_probe(vbe_bga_info_t *out_info) {
 
     uint16_t vram_64k = bga_read_register(VBE_DISPI_INDEX_VIDEO_MEMORY_64K);
     s_bga_vram_bytes = (vram_64k > 0u) ? ((uint32_t)vram_64k * 65536u) : (16u * 1024u * 1024u);
+    if (bar0_sz > 0ULL && bar0_sz < (uint64_t)s_bga_vram_bytes) {
+        s_bga_vram_bytes = (uint32_t)bar0_sz;
+    }
     /* DISPI ID >= 0xB0C2 (ID2+) guarantees 15/16/24/32 bpp LFB support; ID0/ID1 support 8/15/16/24 */
     s_bga_bpp_mask = (1u << 0); /* 8 bpp */
     if (id >= VBE_DISPI_ID1) s_bga_bpp_mask |= (1u << 1) | (1u << 2) | (1u << 3);
@@ -197,8 +205,11 @@ bool vbe_bga_set_mode(int width, int height, int bpp) {
     /* Save standard VGA text state before mode switch */
     vga_save_text_state();
 
-    uint16_t req_w16 = (width > 0xFFFF) ? 0xFFFFu : (uint16_t)width;
-    uint16_t req_h16 = (height > 0xFFFF) ? 0xFFFFu : (uint16_t)height;
+    if (width > 0xFFFF || height > 0xFFFF) {
+        return false;
+    }
+    uint16_t req_w16 = (uint16_t)width;
+    uint16_t req_h16 = (uint16_t)height;
     bga_program_mode_regs(req_w16, req_h16, (uint16_t)bpp);
 
     uint16_t actual_width = bga_read_register(VBE_DISPI_INDEX_XRES);
@@ -262,7 +273,9 @@ void vbe_bga_restore_text_mode(void) {
 }
 
 void *vbe_bga_get_framebuffer(void) {
-    return (void *)(ipo_vaddr_t)vbe_bga_get_lfb_address();
+    ipo_paddr_t pa = vbe_bga_get_lfb_address();
+    if (pa == 0ULL) return NULL;
+    return pci_map_bar((uint64_t)pa, s_bga_vram_bytes ? (size_t)s_bga_vram_bytes : (16u * 1024u * 1024u));
 }
 
 int vbe_bga_get_width(void)  { return g_bga_info.width; }

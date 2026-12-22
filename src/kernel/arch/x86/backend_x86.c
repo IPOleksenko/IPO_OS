@@ -60,6 +60,7 @@ static int prepare_boot_radix_tables(uint32_t levels, ipo_boot_handover_t *hando
     if (!handover || levels < 3u) return -1;
 
     uint32_t upper_tables = (levels > 3u) ? (levels - 3u) : 0u;
+    if (upper_tables > (0x80000u - BOOT_PT_BASE_PADDR) / BOOT_PT_PAGE_SIZE - 5u) return -1;
     uint32_t total_pages = upper_tables + 1u + 4u;
     memset((void *)(uintptr_t)BOOT_PT_BASE_PADDR, 0, (size_t)(total_pages * BOOT_PT_PAGE_SIZE));
 

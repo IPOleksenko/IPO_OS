@@ -106,11 +106,20 @@ static inline void ac97_nabm_wr32(uint16_t reg, uint32_t val) {
 
 static void ac97_reset_channel(uint16_t base) {
     ac97_nabm_wr8((uint16_t)(base + AC97_CH_CR), 0x02u);
-    for (int i = 0; i < 20000; i++) {
-        if ((ac97_nabm_rd8((uint16_t)(base + AC97_CH_CR)) & 0x02u) == 0u) break;
-        io_wait();
+    uint32_t t0 = timer_millis();
+    while ((ac97_nabm_rd8((uint16_t)(base + AC97_CH_CR)) & 0x02u) != 0u &&
+           timer_elapsed_ms(t0) < 50u) {
+        __asm__ volatile("pause");
     }
     ac97_nabm_wr16((uint16_t)(base + AC97_CH_SR), 0x1Cu);
+}
+
+static void ac97_wait_halt(uint16_t base) {
+    uint32_t t0 = timer_millis();
+    while ((ac97_nabm_rd16((uint16_t)(base + AC97_CH_SR)) & 0x01u) == 0u &&
+           timer_elapsed_ms(t0) < 50u) {
+        __asm__ volatile("pause");
+    }
 }
 
 static void ac97_irq_handler(uint8_t irq, void *ctx) {
@@ -139,13 +148,14 @@ static int16_t *ac97_get_dma_ring(void) {
 
 static uint32_t ac97_get_hw_frame(void) {
     if (!s_ac97.initialized || !s_ac97.po_running) return 0u;
-    uint8_t civ1, civ2;
-    uint16_t picb;
-    do {
+    uint8_t civ1 = 0u, civ2 = 1u;
+    uint16_t picb = 0u;
+    for (uint32_t tries = 0u; tries < 64u; tries++) {
         civ1 = ac97_nabm_rd8(AC97_NABM_PO_BASE + AC97_CH_CIV) & 31u;
         picb = ac97_nabm_rd16(AC97_NABM_PO_BASE + AC97_CH_PICB);
         civ2 = ac97_nabm_rd8(AC97_NABM_PO_BASE + AC97_CH_CIV) & 31u;
-    } while (civ1 != civ2);
+        if (civ1 == civ2) break;
+    }
     uint32_t max_samp = AC97_PERIOD_FRAMES * 2u;
     if ((uint32_t)picb > max_samp) picb = (uint16_t)max_samp;
     uint32_t done = (max_samp - (uint32_t)picb) >> 1;
@@ -168,6 +178,7 @@ static bool ac97_start(void) {
 static void ac97_stop(void) {
     if (!s_ac97.initialized || !s_ac97.po_running) return;
     ac97_nabm_wr8(AC97_NABM_PO_BASE + AC97_CH_CR, 0x00u);
+    ac97_wait_halt(AC97_NABM_PO_BASE);
     ac97_nabm_wr16(AC97_NABM_PO_BASE + AC97_CH_SR, 0x1Cu);
     s_ac97.po_running = false;
 }
@@ -217,6 +228,7 @@ static bool ac97_capture_start(void) {
 static void ac97_capture_stop(void) {
     if (!s_ac97.initialized || !s_ac97.pi_running) return;
     ac97_nabm_wr8(AC97_NABM_PI_BASE + AC97_CH_CR, 0x00u);
+    ac97_wait_halt(AC97_NABM_PI_BASE);
     ac97_nabm_wr16(AC97_NABM_PI_BASE + AC97_CH_SR, 0x1Cu);
     s_ac97.pi_running = false;
 }
@@ -227,13 +239,14 @@ static uint32_t ac97_capture_poll_s16(int16_t *out_stereo, uint32_t max_frames) 
     if (st & 0x1Cu) {
         ac97_nabm_wr16(AC97_NABM_PI_BASE + AC97_CH_SR, (uint16_t)(st & 0x1Cu));
     }
-    uint8_t civ1, civ2;
-    uint16_t picb;
-    do {
+    uint8_t civ1 = 0u, civ2 = 1u;
+    uint16_t picb = 0u;
+    for (uint32_t tries = 0u; tries < 64u; tries++) {
         civ1 = ac97_nabm_rd8(AC97_NABM_PI_BASE + AC97_CH_CIV) & 31u;
         picb = ac97_nabm_rd16(AC97_NABM_PI_BASE + AC97_CH_PICB);
         civ2 = ac97_nabm_rd8(AC97_NABM_PI_BASE + AC97_CH_CIV) & 31u;
-    } while (civ1 != civ2);
+        if (civ1 == civ2) break;
+    }
     uint32_t max_samp = AC97_PERIOD_FRAMES * 2u;
     if ((uint32_t)picb > max_samp) picb = (uint16_t)max_samp;
     uint32_t done = (max_samp - (uint32_t)picb) >> 1;
@@ -300,12 +313,18 @@ const audio_hw_ops_t *ac97_probe(void) {
     pci_enable_bus_mastering(found);
     memset(&s_ac97, 0, sizeof(s_ac97));
     s_ac97.pdev = *found;
+    s_ac97.pdev.bar = NULL;
+    s_ac97.pdev.bar_cap = 0u;
+    s_ac97.pdev.bar_count = 0u;
+    s_ac97.pdev.vendor_name = NULL;
+    s_ac97.pdev.device_name = NULL;
 
     s_ac97.nam_is_io = pci_bar_is_io(found, 0u);
     if (s_ac97.nam_is_io) {
         s_ac97.nam_io = (uint16_t)b0;
     } else {
-        s_ac97.nam_mmio = (volatile uint8_t *)pci_map_bar(b0, 4096u);
+        uint64_t b0_sz = pci_get_bar_size(found, 0u);
+        s_ac97.nam_mmio = (volatile uint8_t *)pci_map_bar(b0, (b0_sz >= 0x100ULL) ? (size_t)b0_sz : 4096u);
         if (!s_ac97.nam_mmio) return NULL;
     }
 
@@ -313,7 +332,8 @@ const audio_hw_ops_t *ac97_probe(void) {
     if (s_ac97.nabm_is_io) {
         s_ac97.nabm_io = (uint16_t)b1;
     } else {
-        s_ac97.nabm_mmio = (volatile uint8_t *)pci_map_bar(b1, 4096u);
+        uint64_t b1_sz = pci_get_bar_size(found, 1u);
+        s_ac97.nabm_mmio = (volatile uint8_t *)pci_map_bar(b1, (b1_sz >= 0x40ULL) ? (size_t)b1_sz : 4096u);
         if (!s_ac97.nabm_mmio) return NULL;
     }
 
@@ -321,13 +341,17 @@ const audio_hw_ops_t *ac97_probe(void) {
     ac97_nabm_wr32(AC97_NABM_GLOB_CNT, 0x00000002u);
     uint32_t t0 = timer_millis();
     while ((ac97_nabm_rd32(AC97_NABM_GLOB_STA) & 0x0100u) == 0u) {
-        if (timer_millis() - t0 > 100u) break;
-        io_wait();
+        if (timer_elapsed_ms(t0) > 200u) {
+            memset(&s_ac97, 0, sizeof(s_ac97));
+            return NULL;
+        }
+        __asm__ volatile("pause");
     }
 
     /* Reset and unmute AC97 mixer */
     ac97_nam_wr16(AC97_NAM_RESET, 0x0000u);
-    io_wait();
+    uint32_t r0 = timer_millis();
+    while (timer_elapsed_ms(r0) < 10u) __asm__ volatile("pause");
     ac97_nam_wr16(AC97_NAM_MASTER_VOL, 0x0000u);
     ac97_nam_wr16(AC97_NAM_AUX_VOL, 0x0000u);
     ac97_nam_wr16(AC97_NAM_MONO_VOL, 0x0000u);
@@ -348,11 +372,21 @@ const audio_hw_ops_t *ac97_probe(void) {
         if (rd_adc >= 8000u && rd_adc <= 48000u) adc_rate = rd_adc;
     }
 
-    s_ac97.po_bdl  = (ac97_bdl_entry_t *)memory_map_alloc(4096u, 4096u);
-    s_ac97.po_ring = (int16_t *)memory_map_alloc(AC97_RING_FRAMES * 4u, 4096u);
-    s_ac97.pi_bdl  = (ac97_bdl_entry_t *)memory_map_alloc(4096u, 4096u);
-    s_ac97.pi_ring = (int16_t *)memory_map_alloc(AC97_RING_FRAMES * 4u, 4096u);
+    s_ac97.po_bdl  = (ac97_bdl_entry_t *)memory_page_alloc();
+    s_ac97.po_ring = (int16_t *)memory_pages_alloc_contiguous(AC97_RING_FRAMES * 4u, 4096u);
+    s_ac97.pi_bdl  = (ac97_bdl_entry_t *)memory_page_alloc();
+    s_ac97.pi_ring = (int16_t *)memory_pages_alloc_contiguous(AC97_RING_FRAMES * 4u, 4096u);
     if (!s_ac97.po_bdl || !s_ac97.po_ring || !s_ac97.pi_bdl || !s_ac97.pi_ring) {
+        if (s_ac97.po_bdl) memory_page_free(s_ac97.po_bdl);
+        if (s_ac97.pi_bdl) memory_page_free(s_ac97.pi_bdl);
+        if (s_ac97.po_ring) {
+            for (size_t off = 0u; off < AC97_RING_FRAMES * 4u; off += 4096u)
+                memory_page_free((uint8_t *)s_ac97.po_ring + off);
+        }
+        if (s_ac97.pi_ring) {
+            for (size_t off = 0u; off < AC97_RING_FRAMES * 4u; off += 4096u)
+                memory_page_free((uint8_t *)s_ac97.pi_ring + off);
+        }
         memset(&s_ac97, 0, sizeof(s_ac97));
         return NULL;
     }

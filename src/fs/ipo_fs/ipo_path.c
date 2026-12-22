@@ -52,7 +52,7 @@ char *fs_make_absolute_path(const char *path, const char *base) {
 static const char *find_next_sep(const char *p) {
     if (!p) return NULL;
     while (*p) {
-        if (p[0] == '\\' && p[1] == '/') {
+        if (p[0] == '\\' && (p[1] == '\\' || p[1] == '/')) {
             p += 2;
             continue;
         }
@@ -66,7 +66,7 @@ const char *fs_path_find_last_sep(const char *path) {
     if (!path) return NULL;
     const char *last = NULL;
     for (const char *p = path; *p != '\0'; ) {
-        if (p[0] == '\\' && p[1] == '/') {
+        if (p[0] == '\\' && (p[1] == '\\' || p[1] == '/')) {
             p += 2;
             continue;
         }
@@ -81,8 +81,8 @@ const char *fs_path_find_last_sep(const char *path) {
 static size_t unescape_component(const char *src, size_t len, char *dst) {
     size_t out_len = 0;
     for (size_t i = 0; i < len; i++) {
-        if (src[i] == '\\' && (i + 1u) < len && src[i + 1u] == '/') {
-            dst[out_len++] = '/';
+        if (src[i] == '\\' && (i + 1u) < len && (src[i + 1u] == '\\' || src[i + 1u] == '/')) {
+            dst[out_len++] = src[i + 1u];
             i++;
         } else {
             dst[out_len++] = src[i];
@@ -179,7 +179,7 @@ bool fs_canonicalize(const char *in, char *out, size_t out_size) {
         if (!*c) break;
         const char *tstart = c;
         while (*c) {
-            if (c[0] == '\\' && c[1] == '/') {
+            if (c[0] == '\\' && (c[1] == '\\' || c[1] == '/')) {
                 c += 2;
                 continue;
             }

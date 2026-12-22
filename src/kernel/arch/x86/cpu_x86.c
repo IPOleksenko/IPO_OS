@@ -412,7 +412,11 @@ void arch_cpu_enable_fpu_simd(void) {
     s_pg_levels_cached = 0xFFu;
     g_x86_is_long_mode = x86_is_long_mode_hw() ? 1u : 0u;
     ipo_reg_t cr0 = x86_read_cr0();
-    cr0 &= ~(ipo_reg_t)(X86_CR0_EM | X86_CR0_TS);
+    /* Preserve CR0.EM=1 set by entry.asm when no x87 FPU was detected (e.g. 486SX / ao486). */
+    if ((cr0 & (ipo_reg_t)X86_CR0_EM) != 0u) {
+        return;
+    }
+    cr0 &= ~(ipo_reg_t)(X86_CR0_TS);
     cr0 |= (ipo_reg_t)(X86_CR0_MP | X86_CR0_NE);
     x86_write_cr0(cr0);
 
@@ -492,14 +496,22 @@ bool arch_mmu_is_paging_enabled(void) {
 }
 
 void arch_mmu_enable_paging(ipo_paddr_t root_paddr, uint32_t paging_levels) {
-    ipo_reg_t cr4 = x86_read_cr4();
     if (paging_levels == 3u) {
+        ipo_reg_t cr4 = x86_read_cr4();
         cr4 |= (ipo_reg_t)X86_CR4_PAE;
         x86_write_cr4(cr4);
     } else if (paging_levels < 3u) {
-        cr4 |= (ipo_reg_t)X86_CR4_PSE;
-        x86_write_cr4(cr4);
+        if (x86_has_cpuid()) {
+            uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+            x86_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+            if (edx & (1u << 3)) {
+                ipo_reg_t cr4 = x86_read_cr4();
+                cr4 |= (ipo_reg_t)X86_CR4_PSE;
+                x86_write_cr4(cr4);
+            }
+        }
     } else if (paging_levels == 5u && !x86_is_long_mode_hw()) {
+        ipo_reg_t cr4 = x86_read_cr4();
         cr4 |= (ipo_reg_t)X86_CR4_LA57;
         x86_write_cr4(cr4);
     }

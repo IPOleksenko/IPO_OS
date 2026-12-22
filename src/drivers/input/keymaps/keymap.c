@@ -2,9 +2,12 @@
 #include <kernel/driver.h>
 #include <kernel/kmod.h>
 #include <kernel/input_ext.h>
+#include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <kernel/process.h>
 #include <string.h>
+
+static spinlock_t s_keystate_lock = {0};
 
 static uint64_t s_early_keys_0 = 0;
 static uint64_t s_early_keys_1 = 0;
@@ -250,28 +253,32 @@ void update_hot_key_state(uint8_t scancode) {
         goto check_layout_hotkey;
     }
 
-    key_state_ensure_capacity(scancode);
+    /* Keep E0-prefixed keys in a separate [0x100..0x17F] index range so they never alias standard keys */
+    uint32_t state_code = e0_prefix ? ((uint32_t)(scancode & 0x7Fu) + 0x100u) : (uint32_t)scancode;
+    spin_lock_nopreempt(&s_keystate_lock);
+    key_state_ensure_capacity(state_code);
 
     if (scancode < 0x80u) {
-        if (key_state && scancode < key_state_cap) {
-            key_state[scancode] = true;
-        } else {
+        if (key_state && state_code < key_state_cap) {
+            key_state[state_code] = true;
+        } else if (!e0_prefix) {
             early_key_set(scancode, true);
         }
     } else {
-        uint8_t base = scancode & 0x7Fu;
+        uint32_t base = e0_prefix ? state_code : (uint32_t)(scancode & 0x7Fu);
         if (key_state) {
             if (base < key_state_cap) {
                 key_state[base] = false;
             }
-            if (scancode < key_state_cap) {
+            if (!e0_prefix && scancode < key_state_cap) {
                 key_state[scancode] = false;
             }
-        } else {
+        } else if (!e0_prefix) {
             early_key_set(base, false);
             early_key_set(scancode, false);
         }
     }
+    spin_unlock_nopreempt(&s_keystate_lock);
 
     e0_prefix = false;
     shift_mode = keyboard_is_shift_pressed();

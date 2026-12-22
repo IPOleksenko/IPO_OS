@@ -2682,12 +2682,8 @@ static void format_struct_fields_universal(process_return_value_t *ret_val, cons
             }
             /* 64-bit integer (negative sign-extended or native 64-bit) */
             else if (rem >= 8 && (off % 8 == 0) &&
-                     #if UINTPTR_MAX > 0xFFFFFFFFU
-                     true
-                     #else
-                     ((int32_t)struct_read_u32(struct_buf + off + 4) == -1 && (int32_t)val32 < 0)
-                     #endif
-            ) {
+                     (sizeof(void *) > 4u ||
+                      ((int32_t)struct_read_u32(struct_buf + off + 4) == -1 && (int32_t)val32 < 0))) {
                 int64_t val64 = struct_read_i64(struct_buf + off);
                 field_str = format_int_dynamic(val64);
                 if (field_str) field_arg = kstrdup(field_str);
@@ -3656,6 +3652,14 @@ bool process_heap_init(process_t *proc) {
     return true;
 }
 
+static inline void process_free_user_frame(ipo_paddr_t phys) {
+    if (phys >= 0x100000000ULL) {
+        (void)memory_highmem_free_page((uint64_t)phys);
+    } else if (phys) {
+        memory_page_free((void *)(uintptr_t)phys);
+    }
+}
+
 static bool process_unmap_page_range(address_space_t *space, ipo_vaddr_t start,
                                      ipo_vaddr_t end, bool *out_unmapped) {
     if (!space || start >= end) return false;
@@ -3666,7 +3670,7 @@ static bool process_unmap_page_range(address_space_t *space, ipo_vaddr_t start,
             if (address_space_unmap_ex(space, p, false)) {
                 if (out_unmapped) *out_unmapped = true;
             }
-            memory_page_free((void *)(uintptr_t)phys);
+            process_free_user_frame(phys);
             any_freed = true;
         }
     }
@@ -3821,15 +3825,19 @@ ipo_vaddr_t process_mmap(process_t *proc, ipo_vaddr_t hint, ipo_size_t len, uint
     if (prot != IPO_PROT_NONE) {
         uint32_t pte_flags = process_mmap_pte_flags(prot);
         for (ipo_size_t off = 0u; off < aligned_len; off += 4096u) {
-            void *frame = memory_page_alloc();
-            if (!frame ||
+            ipo_paddr_t frame_pa = (ipo_paddr_t)memory_highmem_alloc_page();
+            if (!frame_pa) {
+                void *frame = memory_page_alloc();
+                frame_pa = frame ? (ipo_paddr_t)(uintptr_t)frame : 0u;
+            }
+            if (!frame_pa ||
                 !address_space_map_ex(proc->address_space, chosen + (ipo_vaddr_t)off,
-                                      (ipo_paddr_t)(uintptr_t)frame, pte_flags, false)) {
-                if (frame) memory_page_free(frame);
+                                      frame_pa, pte_flags, false)) {
+                if (frame_pa) process_free_user_frame(frame_pa);
                 for (ipo_size_t r = 0u; r < off; r += 4096u) {
                     ipo_paddr_t p = address_space_get_physical(proc->address_space, chosen + (ipo_vaddr_t)r);
                     address_space_unmap_ex(proc->address_space, chosen + (ipo_vaddr_t)r, false);
-                    if (p) memory_page_free((void *)(uintptr_t)p);
+                    if (p) process_free_user_frame(p);
                 }
                 if (off > 0u) {
                     smp_tlb_shootdown(address_space_get_root_paddr(proc->address_space) & ~(ipo_paddr_t)0xFFFu, 0u, true);
@@ -5324,7 +5332,7 @@ static uint32_t binfmt_max_header_needed(void) {
 
 /* Load raw flat binary directly at PROCESS_HEAP_START */
 static int exec_load(process_t *proc, struct ipo_inode *stat) {
-    if (!proc || !stat || stat->size == 0) {
+    if (!proc || !stat || stat->size == 0 || stat->size > 0xFFFFF000ULL) {
         return -1;
     }
 

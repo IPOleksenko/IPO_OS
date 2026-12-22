@@ -1,6 +1,7 @@
 #include <memory/memory_map.h>
 #include <memory/address_space.h>
 #include <memory/kmalloc.h>
+#include <arch/cpu_regs.h>
 #include <kernel/smp.h>
 #include <stdio.h>
 #include <string.h>
@@ -212,6 +213,43 @@ static uint64_t *s_frame_bitmap = NULL;
 static size_t s_frame_bitmap_words = 0u;
 static reusable_frame_t *s_free_frames = NULL;
 
+typedef struct {
+    uint64_t base;
+    uint64_t end;
+    uint64_t cursor;
+} highmem_span_t;
+
+static highmem_span_t *s_hm_spans = NULL;
+static uint32_t s_hm_span_count = 0u;
+static uint32_t s_hm_span_cap = 0u;
+static uint64_t *s_hm_free = NULL;
+static size_t s_hm_free_count = 0u;
+static size_t s_hm_free_cap = 0u;
+static uint64_t s_hm_total_bytes = 0ULL;
+static uint64_t s_hm_free_bytes = 0ULL;
+
+static void memory_highmem_add_span(uint64_t base, uint64_t end) {
+    if (end <= 0x100000000ULL) return;
+    if (base < 0x100000000ULL) base = 0x100000000ULL;
+    uint64_t abase = memory_align_up_u64(base, MEMORY_PAGE_SIZE);
+    uint64_t aend = memory_align_down_u64(end, MEMORY_PAGE_SIZE);
+    if (aend <= abase) return;
+    if (s_hm_span_count >= s_hm_span_cap) {
+        uint32_t nc = s_hm_span_cap ? (s_hm_span_cap * 2u) : 4u;
+        highmem_span_t *na = (highmem_span_t *)krealloc(s_hm_spans, (size_t)nc * sizeof(highmem_span_t));
+        if (!na) return;
+        s_hm_spans = na;
+        s_hm_span_cap = nc;
+    }
+    s_hm_spans[s_hm_span_count].base = abase;
+    s_hm_spans[s_hm_span_count].end = aend;
+    s_hm_spans[s_hm_span_count].cursor = abase;
+    s_hm_span_count++;
+    uint64_t sz = aend - abase;
+    s_hm_total_bytes += sz;
+    s_hm_free_bytes += sz;
+}
+
 static ipo_paddr_t memory_pointer_ceiling(void) {
     if (sizeof(void *) >= 8u) {
         return UINT64_MAX;
@@ -333,6 +371,10 @@ void memory_map_init(void) {
     region_count = 0u;
     total_usable_ram = 0u;
     s_raw_e820_count = 0u;
+    s_hm_span_count = 0u;
+    s_hm_free_count = 0u;
+    s_hm_total_bytes = 0ULL;
+    s_hm_free_bytes = 0ULL;
 
     const ipo_paddr_t max_ptr_addr = memory_pointer_ceiling();
     const ipo_paddr_t pool_floor = s_pool_floor;
@@ -389,6 +431,12 @@ void memory_map_init(void) {
                     }
                     memory_map_add_region(start, usable_len, 0u, true);
                 }
+                if (sizeof(void *) < 8u) {
+                    uint64_t end = (len > UINT64_MAX - base) ? UINT64_MAX : (base + len);
+                    if (end > 0x100000000ULL) {
+                        memory_highmem_add_span(base, end);
+                    }
+                }
             }
         }
     } else {
@@ -423,6 +471,12 @@ void memory_map_init(void) {
                       pool_used_str ? pool_used_str : "0 MiB");
         if (pool_sz_str) kfree(pool_sz_str);
         if (pool_used_str) kfree(pool_used_str);
+    }
+    if (s_hm_total_bytes > 0ULL) {
+        char *hm_str = format_size_mib_exact_dynamic(s_hm_total_bytes);
+        serial_printf("[mem]   Highmem (>4 GiB via kmap): %s across %u region(s)\n",
+                      hm_str ? hm_str : "0 MiB", s_hm_span_count);
+        if (hm_str) kfree(hm_str);
     }
 }
 
@@ -630,6 +684,7 @@ void *memory_pages_alloc_contiguous(ipo_size_t size, ipo_size_t alignment) {
 
 void *memory_page_alloc(void) {
     ipo_reg_t irq_flags = spin_lock_irqsave(&s_frame_lock);
+    bool from_freelist = false;
     void *page;
     if (s_free_frames) {
         reusable_frame_t *frame = s_free_frames;
@@ -639,6 +694,7 @@ void *memory_page_alloc(void) {
         s_free_frames = frame_va->next;
         address_space_kmap_release(0u, mapped);
         page = frame;
+        from_freelist = true;
     } else {
         page = memory_map_alloc(MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE);
     }
@@ -656,6 +712,15 @@ void *memory_page_alloc(void) {
         return NULL;
     }
     if (!memory_frame_set_allocated(frame_index, true)) {
+        if (from_freelist) {
+            reusable_frame_t *rf = (reusable_frame_t *)page;
+            bool m_rf = false;
+            reusable_frame_t *rf_va = (reusable_frame_t *)address_space_kmap_acquire(
+                (ipo_paddr_t)(uintptr_t)rf, 0u, &m_rf);
+            rf_va->next = s_free_frames;
+            address_space_kmap_release(0u, m_rf);
+            s_free_frames = rf;
+        }
         spin_unlock_irqrestore(&s_frame_lock, irq_flags);
         return NULL;
     }
@@ -695,6 +760,107 @@ bool memory_page_free(void *page) {
     s_free_frames = frame;
     memory_frame_set_allocated(frame_index, false);
     spin_unlock_irqrestore(&s_frame_lock, irq_flags);
+    return true;
+}
+
+uint64_t memory_highmem_get_total_bytes(void) {
+    return s_hm_total_bytes;
+}
+
+uint64_t memory_highmem_get_free_bytes(void) {
+    return s_hm_free_bytes;
+}
+
+uint64_t memory_highmem_alloc_page(void) {
+    if (arch_mmu_get_paging_levels() < 4u || s_hm_span_count == 0u) return 0ULL;
+    ipo_reg_t flags = spin_lock_irqsave(&s_frame_lock);
+    uint64_t paddr = 0ULL;
+    if (s_hm_free_count > 0u) {
+        paddr = s_hm_free[--s_hm_free_count];
+    } else {
+        for (uint32_t i = 0u; i < s_hm_span_count; i++) {
+            if (s_hm_spans[i].cursor + MEMORY_PAGE_SIZE <= s_hm_spans[i].end) {
+                paddr = s_hm_spans[i].cursor;
+                s_hm_spans[i].cursor += MEMORY_PAGE_SIZE;
+                break;
+            }
+        }
+    }
+    if (paddr == 0ULL) {
+        spin_unlock_irqrestore(&s_frame_lock, flags);
+        return 0ULL;
+    }
+    if (s_hm_free_bytes >= MEMORY_PAGE_SIZE) s_hm_free_bytes -= MEMORY_PAGE_SIZE;
+    bool mapped = false;
+    void *va = address_space_kmap_acquire((ipo_paddr_t)paddr, 0u, &mapped);
+    if (!mapped) {
+        /* kmap unavailable — return page unused rather than dereferencing >4 GiB directly */
+        if (s_hm_free_count < s_hm_free_cap) s_hm_free[s_hm_free_count++] = paddr;
+        else {
+            for (uint32_t i = 0u; i < s_hm_span_count; i++) {
+                if (s_hm_spans[i].cursor == paddr + MEMORY_PAGE_SIZE) {
+                    s_hm_spans[i].cursor = paddr;
+                    break;
+                }
+            }
+        }
+        s_hm_free_bytes += MEMORY_PAGE_SIZE;
+        spin_unlock_irqrestore(&s_frame_lock, flags);
+        return 0ULL;
+    }
+    memset(va, 0, MEMORY_PAGE_SIZE);
+    address_space_kmap_release(0u, true);
+    spin_unlock_irqrestore(&s_frame_lock, flags);
+    return paddr;
+}
+
+bool memory_highmem_free_page(uint64_t paddr) {
+    if (paddr < 0x100000000ULL || (paddr & (MEMORY_PAGE_SIZE - 1u)) != 0ULL) return false;
+    bool valid = false;
+    for (uint32_t i = 0u; i < s_hm_span_count; i++) {
+        if (paddr >= s_hm_spans[i].base && paddr + MEMORY_PAGE_SIZE <= s_hm_spans[i].end) {
+            valid = true;
+            break;
+        }
+    }
+    if (!valid) return false;
+
+    ipo_reg_t flags = spin_lock_irqsave(&s_frame_lock);
+    for (size_t i = 0u; i < s_hm_free_count; i++) {
+        if (s_hm_free[i] == paddr) {
+            spin_unlock_irqrestore(&s_frame_lock, flags);
+            return false;
+        }
+    }
+    if (s_hm_free_count >= s_hm_free_cap) {
+        size_t nc = s_hm_free_cap ? (s_hm_free_cap * 2u) : 64u;
+        spin_unlock_irqrestore(&s_frame_lock, flags);
+        uint64_t *nb = (uint64_t *)kmalloc(nc * sizeof(uint64_t));
+        if (!nb) return false;
+        flags = spin_lock_irqsave(&s_frame_lock);
+        if (nc > s_hm_free_cap) {
+            if (s_hm_free && s_hm_free_count > 0u) {
+                memcpy(nb, s_hm_free, s_hm_free_count * sizeof(uint64_t));
+            }
+            uint64_t *old = s_hm_free;
+            s_hm_free = nb;
+            s_hm_free_cap = nc;
+            if (old) {
+                spin_unlock_irqrestore(&s_frame_lock, flags);
+                kfree(old);
+                flags = spin_lock_irqsave(&s_frame_lock);
+            }
+        } else {
+            spin_unlock_irqrestore(&s_frame_lock, flags);
+            kfree(nb);
+            flags = spin_lock_irqsave(&s_frame_lock);
+        }
+    }
+    if (s_hm_free_count < s_hm_free_cap) {
+        s_hm_free[s_hm_free_count++] = paddr;
+        s_hm_free_bytes += MEMORY_PAGE_SIZE;
+    }
+    spin_unlock_irqrestore(&s_frame_lock, flags);
     return true;
 }
 

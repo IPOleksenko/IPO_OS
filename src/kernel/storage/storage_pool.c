@@ -1063,6 +1063,9 @@ static bool storage_pool_read_unlocked(uint64_t pool_lba, uint64_t count, void *
             uint64_t avail_in_member = mem->capacity_sectors - offset_in_member;
             uint64_t chunk = (remaining < avail_in_member) ? remaining : avail_in_member;
 
+            uint64_t max_chunk = (uint64_t)(SIZE_MAX / 512u);
+            if (max_chunk == 0ULL) return false;
+            if (chunk > max_chunk) chunk = max_chunk;
             if (!block_dev_read(mem->bdev, offset_in_member, chunk, curr_buf)) {
                 serial_printf("[storage_pool] Read failed on member '%s' at lba %llu\n",
                               mem->bdev_name, offset_in_member);

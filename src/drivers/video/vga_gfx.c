@@ -629,7 +629,7 @@ void vga_save_text_state(void) {
     }
 
     /* Save Plane 2 font (8 KiB: 256 glyphs * 32 B) */
-    uint32_t font_flags = vga_plane2_font_enter();
+    ipo_reg_t font_flags = vga_plane2_font_enter();
     volatile uint8_t *font_vram = (volatile uint8_t *)0xA0000;
     for (int i = 0; i < 8192; i++) {
         vga_dynbuf8_set(&saved_font_plane2, i, font_vram[i]);
@@ -730,10 +730,13 @@ static void vga_set_mode_13h_hardware_locked(void) {
         if (tw <= 0 || th <= 0) {
             vga_gfx_calc_wm_size_from_terminal(&tw, &th);
         }
-        if (tw > 0 && th > 0 && (size_t)tw <= SIZE_MAX / ((size_t)th * sizeof(uint32_t))) {
-            size_t need = (size_t)tw * (size_t)th;
+        size_t need = 0u;
+        size_t need_bytes = 0u;
+        if (tw > 0 && th > 0 &&
+            ipo_size_mul_ok((size_t)tw, (size_t)th, &need) &&
+            ipo_size_mul_ok(need, sizeof(uint32_t), &need_bytes)) {
             if (need > s_vgpu_shadow_cap) {
-                uint32_t *nf = (uint32_t *)krealloc(s_vgpu_shadow_fb, need * sizeof(uint32_t));
+                uint32_t *nf = (uint32_t *)krealloc(s_vgpu_shadow_fb, need_bytes);
                 if (nf) {
                     s_vgpu_shadow_fb = nf;
                     s_vgpu_shadow_cap = need;
@@ -741,7 +744,7 @@ static void vga_set_mode_13h_hardware_locked(void) {
             }
             if (s_vgpu_shadow_fb && s_vgpu_shadow_cap >= need) {
                 if (!s_vgpu_active || s_vgpu_w != tw || s_vgpu_h != th) {
-                    memset(s_vgpu_shadow_fb, 0, need * sizeof(uint32_t));
+                    memset(s_vgpu_shadow_fb, 0, need_bytes);
                     s_vgpu_w = tw;
                     s_vgpu_h = th;
                     s_vgpu_active = true;
@@ -762,17 +765,20 @@ static void vga_set_mode_13h_hardware_locked(void) {
         if (tw <= 0 || th <= 0) {
             vga_gfx_calc_wm_size_from_terminal(&tw, &th);
         }
-        if (tw > 0 && th > 0 && (size_t)tw <= SIZE_MAX / ((size_t)th * sizeof(uint32_t))) {
-            size_t need = (size_t)tw * (size_t)th;
+        size_t need = 0u;
+        size_t need_bytes = 0u;
+        if (tw > 0 && th > 0 &&
+            ipo_size_mul_ok((size_t)tw, (size_t)th, &need) &&
+            ipo_size_mul_ok(need, sizeof(uint32_t), &need_bytes)) {
             if (need > s_headless_cap) {
-                uint32_t *nf = (uint32_t *)krealloc(s_headless_fb, need * sizeof(uint32_t));
+                uint32_t *nf = (uint32_t *)krealloc(s_headless_fb, need_bytes);
                 if (nf) {
                     s_headless_fb = nf;
                     s_headless_cap = need;
                 }
             }
             if (s_headless_fb && s_headless_cap >= need) {
-                memset(s_headless_fb, 0, need * sizeof(uint32_t));
+                memset(s_headless_fb, 0, need_bytes);
                 s_headless_w = tw;
                 s_headless_h = th;
                 s_headless_active = true;
@@ -863,7 +869,9 @@ static void vga_set_mode_13h_hardware_locked(void) {
     int hw_w = vga_gfx_get_mode13h_width();
     int hw_h = vga_gfx_get_mode13h_height();
     if (hw_w > 0 && hw_h > 0 && (size_t)hw_w <= SIZE_MAX / (size_t)hw_h) {
-        memset((void *)(uintptr_t)VGA_VRAM_ADDR, 0, (size_t)hw_w * (size_t)hw_h);
+        size_t total = (size_t)hw_w * (size_t)hw_h;
+        volatile uint8_t *vram = (volatile uint8_t *)(uintptr_t)VGA_VRAM_ADDR;
+        for (size_t zi = 0u; zi < total; zi++) vram[zi] = 0u;
     }
     is_gfx = true;
     mouse_set_bounds_from_display();
@@ -886,7 +894,9 @@ static void vga_set_mode_text_hardware_locked(void) {
         bool active_visible = has_saved_text_vram ? saved_cursor_visible : vga_is_cursor_visible();
         if (has_saved_text_vram) {
             volatile uint16_t *text_vram = VGA_MEMORY;
-            size_t text_count = saved_text_vram.count ? saved_text_vram.count : ((size_t)VGA_WIDTH * (size_t)VGA_HEIGHT);
+            size_t hw_cells = (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT;
+            size_t text_count = saved_text_vram.count ? saved_text_vram.count : hw_cells;
+            if (text_count > hw_cells) text_count = hw_cells;
             for (size_t i = 0; i < text_count; i++) {
                 uint16_t entry = vga_dynbuf16_get(&saved_text_vram, i, 0x0720);
                 if ((entry & 0xFF) == VGA_CURSOR_GLYPH_SLOT) {
@@ -899,6 +909,7 @@ static void vga_set_mode_text_hardware_locked(void) {
         s_headless_active = false;
         is_gfx = false;
         has_saved_text_vram = false;
+        vga_probe_text_hardware();
         vga_set_cursor(active_cursor);
         if (active_visible) {
             vga_show_cursor();
@@ -909,6 +920,7 @@ static void vga_set_mode_text_hardware_locked(void) {
         if (!s_user_locked_resolution && !process_is_batch_active() && !wm_session_active()) {
             vga_gfx_reset_requested_to_terminal();
         }
+        mouse_set_bounds_from_display();
         return;
     }
     s_vgpu_active = false;
@@ -974,7 +986,7 @@ static void vga_set_mode_text_hardware_locked(void) {
     }
 
     /* Plane 2 font */
-    uint32_t font_flags = vga_plane2_font_enter();
+    ipo_reg_t font_flags = vga_plane2_font_enter();
     volatile uint8_t *dest = (volatile uint8_t *)0xA0000;
     size_t font_count = saved_font_plane2.count;
     for (size_t i = 0; i < font_count; i++) {
@@ -986,11 +998,6 @@ static void vga_set_mode_text_hardware_locked(void) {
     vga_font_reapply_active();
     dynamic_keymap_reapply_fonts();
 
-    /* Flush stale 8042 bytes */
-    for (int d = 0; d < 16 && (inb(0x64) & 0x01); d++) {
-        (void)inb(0x60);
-    }
-
     vga_probe_text_hardware();
 
     ipo_reg_t out_flags = putchar_acquire_lock();
@@ -999,14 +1006,14 @@ static void vga_set_mode_text_hardware_locked(void) {
 
     if (has_saved_text_vram) {
         volatile uint16_t *text_vram = VGA_MEMORY;
-        size_t text_count = saved_text_vram.count ? saved_text_vram.count : ((size_t)VGA_WIDTH * (size_t)VGA_HEIGHT);
+        size_t hw_cells = (size_t)VGA_WIDTH * (size_t)VGA_HEIGHT;
+        size_t text_count = saved_text_vram.count ? saved_text_vram.count : hw_cells;
+        if (text_count > hw_cells) text_count = hw_cells;
         for (size_t i = 0; i < text_count; i++) {
             uint16_t entry = vga_dynbuf16_get(&saved_text_vram, i, 0x0720);
-            uint8_t bg = (uint8_t)((entry >> 12) & 0x07);
             uint8_t ch = (uint8_t)(entry & 0xFF);
-            if (bg == 2 || ((ch == ' ' || ch == 0x00) && bg != 0)) {
-                entry = (entry & 0x0FFF) | 0x0000;
-                if (ch == 0x00) entry = 0x0720;
+            if (ch == 0x00) {
+                entry = 0x0720;
             } else if (ch == VGA_CURSOR_GLYPH_SLOT) {
                 entry = (entry & 0xFF00) | ' ';
             }
@@ -1263,12 +1270,17 @@ bool vga_gfx_set_resolution(const udt_val_t *w_udt, const udt_val_t *h_udt, udt_
 
     /* Hardware interface encoding check */
     uint32_t enc_w = 0u, enc_h = 0u;
-    udt_hw_status_t st_w = (proto_bits == 16u)
-        ? udt_hw_encode_u16(w_udt, (uint16_t *)&enc_w)
-        : udt_hw_encode_u32(w_udt, &enc_w);
-    udt_hw_status_t st_h = (proto_bits == 16u)
-        ? udt_hw_encode_u16(h_udt, (uint16_t *)&enc_h)
-        : udt_hw_encode_u32(h_udt, &enc_h);
+    udt_hw_status_t st_w, st_h;
+    if (proto_bits == 16u) {
+        uint16_t w16 = 0u, h16 = 0u;
+        st_w = udt_hw_encode_u16(w_udt, &w16);
+        st_h = udt_hw_encode_u16(h_udt, &h16);
+        enc_w = (uint32_t)w16;
+        enc_h = (uint32_t)h16;
+    } else {
+        st_w = udt_hw_encode_u32(w_udt, &enc_w);
+        st_h = udt_hw_encode_u32(h_udt, &enc_h);
+    }
 
     if (st_w != UDT_HW_OK || st_h != UDT_HW_OK || enc_w == 0u || enc_h == 0u) {
         if (out_res) out_res->status = (st_w != UDT_HW_OK) ? st_w : st_h;
@@ -1607,15 +1619,28 @@ static void vga_scale_8bpp(volatile uint8_t *dst_buf,
 
     if (__sync_lock_test_and_set(&s_scale_lock, 1) == 0) {
         if ((size_t)dst_w > s_x_lut_cap) {
-            uint32_t *nlut = (uint32_t *)krealloc(s_x_lut, (size_t)dst_w * sizeof(uint32_t));
-            if (nlut) {
-                s_x_lut = nlut;
-                s_x_lut_cap = (size_t)dst_w;
-                s_x_lut_dst_w = 0;
+            size_t new_cap = s_x_lut_cap ? s_x_lut_cap : 256u;
+            while (new_cap < (size_t)dst_w) {
+                if (new_cap > SIZE_MAX / 2u) { new_cap = (size_t)dst_w; break; }
+                new_cap *= 2u;
+            }
+            size_t bytes = 0u;
+            if (ipo_size_mul_ok(new_cap, sizeof(uint32_t), &bytes)) {
+                uint32_t *nlut = (uint32_t *)krealloc(s_x_lut, bytes);
+                if (nlut) {
+                    s_x_lut = nlut;
+                    s_x_lut_cap = new_cap;
+                    s_x_lut_dst_w = 0;
+                }
             }
         }
         if ((size_t)dst_w > s_row_cap) {
-            size_t alloc_w = ((size_t)dst_w + 15u) & ~(size_t)15u;
+            size_t alloc_w = s_row_cap ? s_row_cap : 256u;
+            while (alloc_w < (size_t)dst_w) {
+                if (alloc_w > SIZE_MAX / 2u) { alloc_w = (size_t)dst_w; break; }
+                alloc_w *= 2u;
+            }
+            if (alloc_w <= SIZE_MAX - 15u) alloc_w = (alloc_w + 15u) & ~(size_t)15u;
             uint8_t *nrow = (uint8_t *)krealloc(s_row_buf, alloc_w);
             if (nrow) {
                 s_row_buf = nrow;
@@ -1665,11 +1690,11 @@ static void vga_scale_8bpp(volatile uint8_t *dst_buf,
     }
 
     for (int y = 0; y < dst_h; y++) {
-        int sy = (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h);
+        int sy = (int)(((uint64_t)(uint32_t)y * (uint64_t)(uint32_t)src_h) / (uint64_t)(uint32_t)dst_h);
         volatile uint8_t *dst = dst_buf + (size_t)y * (size_t)dst_w;
         const uint8_t *src = src_buf + (size_t)sy * (size_t)src_w;
         for (int x = 0; x < dst_w; x++) {
-            dst[x] = src[((uint32_t)x * (uint32_t)src_w) / (uint32_t)dst_w];
+            dst[x] = src[((uint64_t)(uint32_t)x * (uint64_t)(uint32_t)src_w) / (uint64_t)(uint32_t)dst_w];
         }
     }
 }
@@ -1702,7 +1727,7 @@ static void vga_gfx_blit_8bpp_target(volatile uint8_t *dst_fb,
     int target_x = (dst_w - copy_width) / 2;
     int target_y = (dst_h - copy_height) / 2;
 
-    memset((void *)dst_fb, 0, total);
+    for (size_t zi = 0u; zi < total; zi++) dst_fb[zi] = 0u;
     for (int y = 0; y < copy_height; y++) {
         vga_mmio_write_row(dst_fb + (size_t)(target_y + y) * (size_t)dst_w + target_x,
                            buf + (size_t)(source_y + y) * (size_t)source_width + source_x,
@@ -1795,15 +1820,18 @@ bool vga_gfx_set_mode_ex(int width, int height, int bpp) {
     requested_gfx_bpp = bpp;
     s_resolution_configured = true;
     bool notify_wm = false;
+    bool ok = true;
     if ((vga_is_graphics_mode() || vbe_bga_is_enabled()) && process_is_foreground()) {
         vga_set_mode_13h_hardware();
+        ok = vbe_bga_is_enabled() || s_vgpu_active || s_headless_active ||
+             (width == vga_gfx_get_mode13h_width() && height == vga_gfx_get_mode13h_height());
         notify_wm = wm_session_active();
     }
     vga_gfx_unlock();
     if (notify_wm) {
         wm_on_resolution_changed();
     }
-    return true;
+    return ok;
 }
 
 static void vga_gfx_blit_8bpp_rect_target(volatile uint8_t *dst_fb,
@@ -1822,10 +1850,11 @@ static void vga_gfx_blit_8bpp_rect_target(volatile uint8_t *dst_fb,
         src_w <= 0 || src_h <= 0) {
         return;
     }
-    if (src_x < 0) { src_w += src_x; src_x = 0; }
-    if (src_y < 0) { src_h += src_y; src_y = 0; }
-    if (src_x + src_w > source_width) src_w = source_width - src_x;
-    if (src_y + src_h > source_height) src_h = source_height - src_y;
+    if (src_x < 0) { if (src_w <= -src_x) return; src_w += src_x; src_x = 0; }
+    if (src_y < 0) { if (src_h <= -src_y) return; src_h += src_y; src_y = 0; }
+    if (src_x >= source_width || src_y >= source_height) return;
+    if (src_w > source_width - src_x) src_w = source_width - src_x;
+    if (src_h > source_height - src_y) src_h = source_height - src_y;
     if (src_w <= 0 || src_h <= 0) return;
 
     if (source_width == dst_w && source_height == dst_h) {
@@ -1843,10 +1872,12 @@ static void vga_gfx_blit_8bpp_rect_target(volatile uint8_t *dst_fb,
         return;
     }
 
-    int dx0 = (int)(((uint32_t)src_x * (uint32_t)dst_w) / (uint32_t)source_width);
-    int dx1 = (int)(((uint32_t)(src_x + src_w) * (uint32_t)dst_w + (uint32_t)source_width - 1u) / (uint32_t)source_width);
-    int dy0 = (int)(((uint32_t)src_y * (uint32_t)dst_h) / (uint32_t)source_height);
-    int dy1 = (int)(((uint32_t)(src_y + src_h) * (uint32_t)dst_h + (uint32_t)source_height - 1u) / (uint32_t)source_height);
+    uint64_t sx1_64 = (uint64_t)(uint32_t)src_x + (uint64_t)(uint32_t)src_w;
+    uint64_t sy1_64 = (uint64_t)(uint32_t)src_y + (uint64_t)(uint32_t)src_h;
+    int dx0 = (int)(((uint64_t)(uint32_t)src_x * (uint64_t)(uint32_t)dst_w) / (uint64_t)(uint32_t)source_width);
+    int dx1 = (int)((sx1_64 * (uint64_t)(uint32_t)dst_w + (uint64_t)(uint32_t)source_width - 1ULL) / (uint64_t)(uint32_t)source_width);
+    int dy0 = (int)(((uint64_t)(uint32_t)src_y * (uint64_t)(uint32_t)dst_h) / (uint64_t)(uint32_t)source_height);
+    int dy1 = (int)((sy1_64 * (uint64_t)(uint32_t)dst_h + (uint64_t)(uint32_t)source_height - 1ULL) / (uint64_t)(uint32_t)source_height);
     if (dx0 < 0) dx0 = 0;
     if (dy0 < 0) dy0 = 0;
     if (dx1 > dst_w) dx1 = dst_w;
@@ -1870,20 +1901,20 @@ static void vga_gfx_blit_8bpp_rect_target(volatile uint8_t *dst_fb,
         }
     }
     for (int y = dy0; y < dy1; y++) {
-        int sy = (int)(((uint32_t)y * (uint32_t)source_height) / (uint32_t)dst_h);
+        int sy = (int)(((uint64_t)(uint32_t)y * (uint64_t)(uint32_t)source_height) / (uint64_t)(uint32_t)dst_h);
         if (sy >= source_height) sy = source_height - 1;
         const uint8_t *srow = buf + (size_t)sy * (size_t)source_width;
         volatile uint8_t *drow = dst_fb + (size_t)y * (size_t)dst_w + (size_t)dx0;
         if (s_row_scratch && need_bytes <= s_row_scratch_cap) {
             for (int i = 0; i < dw_span; i++) {
-                int sx = (int)(((uint32_t)(dx0 + i) * (uint32_t)source_width) / (uint32_t)dst_w);
+                int sx = (int)(((uint64_t)(uint32_t)(dx0 + i) * (uint64_t)(uint32_t)source_width) / (uint64_t)(uint32_t)dst_w);
                 if (sx >= source_width) sx = source_width - 1;
                 s_row_scratch[i] = srow[sx];
             }
             vga_mmio_write_row(drow, s_row_scratch, need_bytes);
         } else {
             for (int i = 0; i < dw_span; i++) {
-                int sx = (int)(((uint32_t)(dx0 + i) * (uint32_t)source_width) / (uint32_t)dst_w);
+                int sx = (int)(((uint64_t)(uint32_t)(dx0 + i) * (uint64_t)(uint32_t)source_width) / (uint64_t)(uint32_t)dst_w);
                 if (sx >= source_width) sx = source_width - 1;
                 drow[i] = srow[sx];
             }
@@ -1897,6 +1928,7 @@ static void vga_gfx_blit_8bpp_to_truecolor(volatile void *dst_fb, int dst_w, int
                                           bool scale_to_display,
                                           int dx0, int dy0, int dx1, int dy1) {
     const uint32_t *pal = vga_gfx_get_palette_xrgb8888();
+    if (!pal) return;
     static uint32_t *s_xrgb_row = NULL;
     static size_t s_xrgb_row_cap = 0u;
     static uint32_t *s_xlut = NULL;
@@ -1904,7 +1936,10 @@ static void vga_gfx_blit_8bpp_to_truecolor(volatile void *dst_fb, int dst_w, int
     static int s_xlut_dw = 0, s_xlut_sw = 0;
 
     if (!scale_to_display && (src_w != dst_w || src_h != dst_h)) {
-        memset((void *)dst_fb, 0, (size_t)dst_h * (size_t)hw_pitch);
+        size_t clr_bytes = 0u;
+        if (!ipo_size_mul_ok((size_t)dst_h, (size_t)hw_pitch, &clr_bytes)) return;
+        volatile uint8_t *zb = (volatile uint8_t *)dst_fb;
+        for (size_t zi = 0u; zi < clr_bytes; zi++) zb[zi] = 0u;
         int cw = dst_w < src_w ? dst_w : src_w;
         int ch = dst_h < src_h ? dst_h : src_h;
         if (cw <= 0 || ch <= 0) return;
@@ -2034,10 +2069,12 @@ void vga_gfx_blit_hardware_rect(const uint8_t *buf,
         return;
     }
 
-    int dx0 = (int)(((uint32_t)src_x * (uint32_t)dst_w) / (uint32_t)source_width);
-    int dx1 = (int)(((uint32_t)(src_x + src_w) * (uint32_t)dst_w + (uint32_t)source_width - 1u) / (uint32_t)source_width);
-    int dy0 = (int)(((uint32_t)src_y * (uint32_t)dst_h) / (uint32_t)source_height);
-    int dy1 = (int)(((uint32_t)(src_y + src_h) * (uint32_t)dst_h + (uint32_t)source_height - 1u) / (uint32_t)source_height);
+    uint64_t sx1_64 = (uint64_t)(uint32_t)src_x + (uint64_t)(uint32_t)src_w;
+    uint64_t sy1_64 = (uint64_t)(uint32_t)src_y + (uint64_t)(uint32_t)src_h;
+    int dx0 = (int)(((uint64_t)(uint32_t)src_x * (uint64_t)(uint32_t)dst_w) / (uint64_t)(uint32_t)source_width);
+    int dx1 = (int)((sx1_64 * (uint64_t)(uint32_t)dst_w + (uint64_t)(uint32_t)source_width - 1ULL) / (uint64_t)(uint32_t)source_width);
+    int dy0 = (int)(((uint64_t)(uint32_t)src_y * (uint64_t)(uint32_t)dst_h) / (uint64_t)(uint32_t)source_height);
+    int dy1 = (int)((sy1_64 * (uint64_t)(uint32_t)dst_h + (uint64_t)(uint32_t)source_height - 1ULL) / (uint64_t)(uint32_t)source_height);
     if (dx0 < 0) dx0 = 0;
     if (dy0 < 0) dy0 = 0;
     if (dx1 > dst_w) dx1 = dst_w;
@@ -2112,7 +2149,7 @@ void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
                                 int src_y,
                                 int src_w,
                                 int src_h) {
-    if (!buf || source_width <= 0 || source_height <= 0 || stride_pixels <= 0 ||
+    if (!buf || source_width <= 0 || source_height <= 0 || stride_pixels < source_width ||
         src_w <= 0 || src_h <= 0) {
         return;
     }
@@ -2136,7 +2173,11 @@ void vga_gfx_blit_xrgb8888_rect(const uint32_t *buf,
     }
 
     if (source_width == dst_w && source_height == dst_h) {
-        size_t full_px = (size_t)dst_w * (size_t)dst_h;
+        size_t full_px = 0u;
+        if (!ipo_size_mul_ok((size_t)dst_w, (size_t)dst_h, &full_px)) {
+            vga_gfx_unlock();
+            return;
+        }
         bool use_shadow = kgrow_array((void **)&s_hw_shadow32, &s_hw_shadow32_cap,
                                       full_px, sizeof(uint32_t), full_px) &&
                           kgrow_array((void **)&s_hw_shadow_row_ok, &s_hw_shadow_row_cap,
@@ -2308,9 +2349,12 @@ static inline void vga_gfx_yield_if_due(void) {
     }
     if (process_is_batch_active()) {
         uint32_t now = timer_millis();
-        if ((uint32_t)(now - s_last_yield_ms) >= 10u) {
-            s_last_yield_ms = now;
-            process_yield();
+        uint32_t prev = __atomic_load_n(&s_last_yield_ms, __ATOMIC_RELAXED);
+        if ((uint32_t)(now - prev) >= 10u) {
+            if (__atomic_compare_exchange_n(&s_last_yield_ms, &prev, now, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                process_yield();
+            }
         }
     }
 }

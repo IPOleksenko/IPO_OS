@@ -17,6 +17,7 @@ void keyboard_poll(void);
 /* Capture pending i8042 hardware bytes into the PS/2 ring buffer (IRQ-safe). */
 void keyboard_capture_ps2_hw(void);
 void keyboard_inject_hw_byte(uint8_t scancode);
+void keyboard_inject_hw_pair(uint8_t prefix, uint8_t scancode);
 
 bool keyboard_consume_ctrl_c_preempt(void);
 

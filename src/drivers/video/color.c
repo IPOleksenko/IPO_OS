@@ -1,4 +1,5 @@
 #include <driver/color.h>
+#include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <types.h>
 #include <string.h>
@@ -45,6 +46,8 @@ static double color_clamp01(double x) {
 }
 
 static double color_floor(double x) {
+    /* IEEE-754 doubles >= 2^52 are already exact integers; avoid UB casting out-of-range to int64_t */
+    if (!(x > -4503599627370496.0 && x < 4503599627370496.0)) return x;
     int64_t i = (int64_t)x;
     return ((double)i > x) ? (double)(i - 1) : (double)i;
 }
@@ -116,15 +119,13 @@ static double color_pow(double a, double b) {
     return color_exp(b * color_log(a));
 }
 
-static volatile int s_color_lut_lock = 0;
+static spinlock_t s_color_lut_lock = {0};
 
 static void ensure_color_luts(void) {
     if (__atomic_load_n(&s_color_luts_ready, __ATOMIC_ACQUIRE)) return;
-    while (__atomic_test_and_set(&s_color_lut_lock, __ATOMIC_ACQUIRE)) {
-        __asm__ volatile("pause" ::: "memory");
-    }
+    ipo_reg_t flags = spin_lock_irqsave(&s_color_lut_lock);
     if (s_color_luts_ready) {
-        __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&s_color_lut_lock, flags);
         return;
     }
     if (!s_srgb8_to_lin_lut) s_srgb8_to_lin_lut = (double *)kmalloc(256u * sizeof(double));
@@ -132,7 +133,7 @@ static void ensure_color_luts(void) {
     if (!s_lin12_to_srgb8_lut) s_lin12_to_srgb8_lut = (uint8_t *)kmalloc(4096u * sizeof(uint8_t));
     if (!s_lin12_to_srgb10_lut) s_lin12_to_srgb10_lut = (uint16_t *)kmalloc(4096u * sizeof(uint16_t));
     if (!s_srgb8_to_lin_lut || !s_srgb10_to_lin_lut || !s_lin12_to_srgb8_lut || !s_lin12_to_srgb10_lut) {
-        __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&s_color_lut_lock, flags);
         return;
     }
     for (int i = 0; i < 256; i++) {
@@ -154,7 +155,7 @@ static void ensure_color_luts(void) {
         s_lin12_to_srgb10_lut[i] = (uint16_t)q10;
     }
     __atomic_store_n(&s_color_luts_ready, true, __ATOMIC_RELEASE);
-    __atomic_clear(&s_color_lut_lock, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&s_color_lut_lock, flags);
 }
 
 uint16_t ipo_f64_to_f16(double v) {
@@ -635,7 +636,10 @@ bool ipo_color_format_add_channel(ipo_pixel_format_t *fmt, const ipo_channel_des
         return false;
     }
     if (!fmt->channels_owned) {
-        uint32_t init_cap = (fmt->num_channels + 1u > 4u) ? (fmt->num_channels + 4u) : 4u;
+        if (fmt->num_channels == UINT32_MAX) return false;
+        uint32_t init_cap = (fmt->num_channels + 1u > 4u)
+            ? ((fmt->num_channels <= UINT32_MAX - 4u) ? (fmt->num_channels + 4u) : (fmt->num_channels + 1u))
+            : 4u;
         size_t alloc_bytes = 0u;
         if (!ipo_size_mul_ok((size_t)init_cap, sizeof(ipo_channel_desc_t), &alloc_bytes)) return false;
         ipo_channel_desc_t *nb = (ipo_channel_desc_t *)kmalloc(alloc_bytes);
@@ -647,6 +651,7 @@ bool ipo_color_format_add_channel(ipo_pixel_format_t *fmt, const ipo_channel_des
         fmt->channels_cap = init_cap;
         fmt->channels_owned = 1u;
     } else if (fmt->num_channels >= fmt->channels_cap) {
+        if (fmt->num_channels == UINT32_MAX) return false;
         uint32_t new_cap = fmt->channels_cap ? (fmt->channels_cap * 2u) : 4u;
         if (new_cap <= fmt->num_channels) new_cap = fmt->num_channels + 1u;
         size_t alloc_bytes = 0u;
@@ -657,6 +662,7 @@ bool ipo_color_format_add_channel(ipo_pixel_format_t *fmt, const ipo_channel_des
         fmt->channels_cap = new_cap;
     }
     fmt->channels[fmt->num_channels++] = *ch;
+    fmt->format_id = IPO_COLOR_FMT_CUSTOM;
     if (ch->role == IPO_CH_ROLE_A) {
         fmt->has_alpha = 1u;
         fmt->caps_flags |= IPO_COLOR_CAP_ALPHA;
@@ -772,11 +778,14 @@ static uint64_t read_bits_le(const uint8_t *p, uint32_t bit_off, uint32_t width)
     uint32_t shift = bit_off & 7u;
     uint64_t acc = 0ULL;
     uint32_t need_bytes = (shift + width + 7u) >> 3;
-    if (need_bytes > 8u) need_bytes = 8u;
-    for (uint32_t i = 0u; i < need_bytes; i++) {
+    uint32_t lo_bytes = (need_bytes > 8u) ? 8u : need_bytes;
+    for (uint32_t i = 0u; i < lo_bytes; i++) {
         acc |= ((uint64_t)p[byte_off + i]) << (i * 8u);
     }
     acc >>= shift;
+    if (need_bytes > 8u && shift > 0u) {
+        acc |= ((uint64_t)p[byte_off + 8u]) << (64u - shift);
+    }
     if (width < 64u) acc &= ((1ULL << width) - 1ULL);
     return acc;
 }
@@ -814,20 +823,22 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
     if (linear_srgb) {
         switch (fmt->format_id) {
             case IPO_COLOR_FMT_RGBA64F:
-                out = *(const ipo_rgba64f_t *)pixel_ptr;
+                memcpy(&out, pixel_ptr, sizeof(out));
                 if (fmt->alpha_mode == IPO_ALPHA_PREMULTIPLIED && out.a > 1e-12 && out.a < 1.0) {
                     double inv_a = 1.0 / out.a;
                     out.r *= inv_a; out.g *= inv_a; out.b *= inv_a;
                 }
                 return out;
             case IPO_COLOR_FMT_RGB64F: {
-                const double *d = (const double *)pixel_ptr;
+                double d[3];
+                memcpy(d, pixel_ptr, sizeof(d));
                 out.r = d[0]; out.g = d[1]; out.b = d[2]; out.a = 1.0;
                 return out;
             }
             case IPO_COLOR_FMT_RGBA32F: {
-                const ipo_rgba32f_t *f = (const ipo_rgba32f_t *)pixel_ptr;
-                out.r = (double)f->r; out.g = (double)f->g; out.b = (double)f->b; out.a = (double)f->a;
+                ipo_rgba32f_t f;
+                memcpy(&f, pixel_ptr, sizeof(f));
+                out.r = (double)f.r; out.g = (double)f.g; out.b = (double)f.b; out.a = (double)f.a;
                 if (fmt->alpha_mode == IPO_ALPHA_PREMULTIPLIED && out.a > 1e-12 && out.a < 1.0) {
                     double inv_a = 1.0 / out.a;
                     out.r *= inv_a; out.g *= inv_a; out.b *= inv_a;
@@ -835,16 +846,18 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
                 return out;
             }
             case IPO_COLOR_FMT_RGB32F: {
-                const float *f = (const float *)pixel_ptr;
+                float f[3];
+                memcpy(f, pixel_ptr, sizeof(f));
                 out.r = (double)f[0]; out.g = (double)f[1]; out.b = (double)f[2]; out.a = 1.0;
                 return out;
             }
             case IPO_COLOR_FMT_RGBA16F: {
-                const ipo_rgba16f_t *h = (const ipo_rgba16f_t *)pixel_ptr;
-                out.r = ipo_f16_to_f64(h->r);
-                out.g = ipo_f16_to_f64(h->g);
-                out.b = ipo_f16_to_f64(h->b);
-                out.a = ipo_f16_to_f64(h->a);
+                ipo_rgba16f_t h;
+                memcpy(&h, pixel_ptr, sizeof(h));
+                out.r = ipo_f16_to_f64(h.r);
+                out.g = ipo_f16_to_f64(h.g);
+                out.b = ipo_f16_to_f64(h.b);
+                out.a = ipo_f16_to_f64(h.a);
                 if (fmt->alpha_mode == IPO_ALPHA_PREMULTIPLIED && out.a > 1e-12 && out.a < 1.0) {
                     double inv_a = 1.0 / out.a;
                     out.r *= inv_a; out.g *= inv_a; out.b *= inv_a;
@@ -860,7 +873,8 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
         switch (fmt->format_id) {
             case IPO_COLOR_FMT_XRGB8888:
             case IPO_COLOR_FMT_ARGB8888: {
-                uint32_t px = *(const uint32_t *)pixel_ptr;
+                uint32_t px;
+                memcpy(&px, pixel_ptr, sizeof(px));
                 out.r = s_srgb8_to_lin_lut[(px >> 16) & 0xFFu];
                 out.g = s_srgb8_to_lin_lut[(px >> 8) & 0xFFu];
                 out.b = s_srgb8_to_lin_lut[px & 0xFFu];
@@ -868,7 +882,8 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
                 return out;
             }
             case IPO_COLOR_FMT_RGBA8888: {
-                uint32_t px = *(const uint32_t *)pixel_ptr;
+                uint32_t px;
+                memcpy(&px, pixel_ptr, sizeof(px));
                 out.r = s_srgb8_to_lin_lut[px & 0xFFu];
                 out.g = s_srgb8_to_lin_lut[(px >> 8) & 0xFFu];
                 out.b = s_srgb8_to_lin_lut[(px >> 16) & 0xFFu];
@@ -876,7 +891,8 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
                 return out;
             }
             case IPO_COLOR_FMT_RGB10A2: {
-                uint32_t px = *(const uint32_t *)pixel_ptr;
+                uint32_t px;
+                memcpy(&px, pixel_ptr, sizeof(px));
                 out.r = s_srgb10_to_lin_lut[px & 0x3FFu];
                 out.g = s_srgb10_to_lin_lut[(px >> 10) & 0x3FFu];
                 out.b = s_srgb10_to_lin_lut[(px >> 20) & 0x3FFu];
@@ -889,7 +905,8 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
                 out.b = s_srgb8_to_lin_lut[p[0]];
                 return out;
             case IPO_COLOR_FMT_RGB565: {
-                uint16_t px = *(const uint16_t *)pixel_ptr;
+                uint16_t px;
+                memcpy(&px, pixel_ptr, sizeof(px));
                 uint32_t r5 = (px >> 11) & 0x1Fu;
                 uint32_t g6 = (px >> 5) & 0x3Fu;
                 uint32_t b5 = px & 0x1Fu;
@@ -899,7 +916,8 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
                 return out;
             }
             case IPO_COLOR_FMT_RGB555: {
-                uint16_t px = *(const uint16_t *)pixel_ptr;
+                uint16_t px;
+                memcpy(&px, pixel_ptr, sizeof(px));
                 uint32_t r5 = (px >> 10) & 0x1Fu;
                 uint32_t g5 = (px >> 5) & 0x1Fu;
                 uint32_t b5 = px & 0x1Fu;
@@ -925,24 +943,63 @@ ipo_rgba64f_t ipo_color_unpack_rgba64f(const ipo_pixel_format_t *fmt, const void
         }
     }
 
+    if (fmt->format_id == IPO_COLOR_FMT_INDEX8) {
+        uint8_t idx = *p;
+        if (palette_xrgb8888) {
+            uint32_t c = palette_xrgb8888[idx];
+            out.r = (double)((c >> 16) & 0xFFu) / 255.0;
+            out.g = (double)((c >> 8) & 0xFFu) / 255.0;
+            out.b = (double)(c & 0xFFu) / 255.0;
+        } else {
+            out.r = out.g = out.b = (double)idx / 255.0;
+        }
+        return ipo_rgba64f_to_linear(out, fmt);
+    }
+
     for (uint32_t i = 0u; i < fmt->num_channels; i++) {
         const ipo_channel_desc_t *ch = &fmt->channels[i];
         double val = 0.0;
         if (ch->num_type == IPO_NUM_F64 || ch->num_type == IPO_NUM_F_EXT) {
-            uint64_t raw = read_bits_le(p, ch->bit_offset, 64u);
-            val = bits_to_f64(raw);
+            if (ch->bit_width >= 64u) {
+                uint64_t raw = read_bits_le(p, ch->bit_offset, 64u);
+                val = bits_to_f64(raw);
+            }
         } else if (ch->num_type == IPO_NUM_F32) {
-            uint32_t raw = (uint32_t)read_bits_le(p, ch->bit_offset, 32u);
-            val = (double)bits_to_f32(raw);
+            if (ch->bit_width >= 32u) {
+                uint32_t raw = (uint32_t)read_bits_le(p, ch->bit_offset, 32u);
+                val = (double)bits_to_f32(raw);
+            }
         } else if (ch->num_type == IPO_NUM_F16) {
-            uint16_t raw = (uint16_t)read_bits_le(p, ch->bit_offset, 16u);
-            val = ipo_f16_to_f64(raw);
+            if (ch->bit_width >= 16u) {
+                uint16_t raw = (uint16_t)read_bits_le(p, ch->bit_offset, 16u);
+                val = ipo_f16_to_f64(raw);
+            }
+        } else if (ch->num_type == IPO_NUM_SNORM || ch->num_type == IPO_NUM_SINT) {
+            uint32_t w = (ch->bit_width > 53u) ? 53u : ch->bit_width;
+            uint32_t boff = (ch->bit_width > 53u) ? (ch->bit_offset + (ch->bit_width - 53u)) : ch->bit_offset;
+            uint64_t raw = read_bits_le(p, boff, w);
+            if (w > 1u) {
+                uint64_t sign_bit = 1ULL << (w - 1u);
+                int64_t sval = (raw & sign_bit) ? (int64_t)(raw | (~0ULL << w)) : (int64_t)raw;
+                int64_t max_pos = (int64_t)(sign_bit - 1ULL);
+                if (ch->num_type == IPO_NUM_SNORM) {
+                    val = (double)sval / (double)(max_pos ? max_pos : 1);
+                    if (val < -1.0) val = -1.0;
+                    if (val > 1.0) val = 1.0;
+                } else {
+                    val = (double)sval;
+                }
+            }
         } else {
             uint32_t w = (ch->bit_width > 53u) ? 53u : ch->bit_width;
             uint32_t boff = (ch->bit_width > 53u) ? (ch->bit_offset + (ch->bit_width - 53u)) : ch->bit_offset;
             uint64_t raw = read_bits_le(p, boff, w);
-            uint64_t maxv = (w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);
-            val = (double)raw / (double)(maxv ? maxv : 1ULL);
+            if (ch->num_type == IPO_NUM_UINT) {
+                val = (double)raw;
+            } else {
+                uint64_t maxv = (w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);
+                val = (double)raw / (double)(maxv ? maxv : 1ULL);
+            }
         }
 
         switch (ch->role) {
@@ -1080,11 +1137,23 @@ void ipo_color_pack_rgba64f(const ipo_pixel_format_t *fmt, void *pixel_ptr, ipo_
             default: v = encoded.r; break;
         }
         if (ch->num_type == IPO_NUM_F64 || ch->num_type == IPO_NUM_F_EXT) {
-            write_bits_le(p, ch->bit_offset, 64u, f64_to_bits(v));
+            if (ch->bit_width >= 64u) write_bits_le(p, ch->bit_offset, 64u, f64_to_bits(v));
         } else if (ch->num_type == IPO_NUM_F32) {
-            write_bits_le(p, ch->bit_offset, 32u, (uint64_t)f32_to_bits((float)v));
+            if (ch->bit_width >= 32u) write_bits_le(p, ch->bit_offset, 32u, (uint64_t)f32_to_bits((float)v));
         } else if (ch->num_type == IPO_NUM_F16) {
-            write_bits_le(p, ch->bit_offset, 16u, (uint64_t)ipo_f64_to_f16(v));
+            if (ch->bit_width >= 16u) write_bits_le(p, ch->bit_offset, 16u, (uint64_t)ipo_f64_to_f16(v));
+        } else if (ch->num_type == IPO_NUM_SNORM || ch->num_type == IPO_NUM_SINT) {
+            uint32_t w = (ch->bit_width > 53u) ? 53u : ch->bit_width;
+            if (w > 1u) {
+                int64_t max_pos = (int64_t)((1ULL << (w - 1u)) - 1ULL);
+                double sv = (ch->num_type == IPO_NUM_SNORM)
+                    ? ((v < -1.0 ? -1.0 : (v > 1.0 ? 1.0 : v)) * (double)max_pos)
+                    : v;
+                if (sv > (double)max_pos) sv = (double)max_pos;
+                if (sv < (double)(-max_pos - 1)) sv = (double)(-max_pos - 1);
+                int64_t q = (int64_t)(sv + (sv >= 0.0 ? 0.5 : -0.5));
+                write_bits_le(p, ch->bit_offset, w, (uint64_t)q);
+            }
         } else {
             uint32_t w = (ch->bit_width > 53u) ? 53u : ch->bit_width;
             uint64_t maxv = (w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);
@@ -1113,6 +1182,7 @@ void ipo_color_convert_scanline(const ipo_pixel_format_t *src_fmt, const void *s
     if (!src_fmt || !dst_fmt || !src_row || !dst_row || pixel_count == 0u) return;
     ensure_color_luts();
 
+    size_t copy_bytes = 0u;
     if (src_fmt->format_id != IPO_COLOR_FMT_CUSTOM &&
         src_fmt->format_id == dst_fmt->format_id &&
         src_fmt->bpp == dst_fmt->bpp &&
@@ -1120,9 +1190,11 @@ void ipo_color_convert_scanline(const ipo_pixel_format_t *src_fmt, const void *s
         src_fmt->transfer_fn == dst_fmt->transfer_fn &&
         src_fmt->color_space == dst_fmt->color_space &&
         src_fmt->hdr_max_nits == dst_fmt->hdr_max_nits &&
+        src_fmt->endianness == dst_fmt->endianness &&
         tonemap == IPO_TONEMAP_NONE &&
-        src_fmt->bytes_per_pixel > 0u) {
-        memcpy(dst_row, src_row, (size_t)pixel_count * (size_t)src_fmt->bytes_per_pixel);
+        src_fmt->bytes_per_pixel > 0u &&
+        ipo_size_mul_ok((size_t)pixel_count, (size_t)src_fmt->bytes_per_pixel, &copy_bytes)) {
+        memcpy(dst_row, src_row, copy_bytes);
         return;
     }
 
@@ -1130,7 +1202,9 @@ void ipo_color_convert_scanline(const ipo_pixel_format_t *src_fmt, const void *s
     if (tonemap == IPO_TONEMAP_NONE &&
         (dst_fmt->format_id == IPO_COLOR_FMT_XRGB8888 || dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888) &&
         dst_fmt->transfer_fn == IPO_TF_SRGB && dst_fmt->color_space == IPO_CS_SRGB &&
-        src_fmt->transfer_fn == IPO_TF_SRGB && src_fmt->color_space == IPO_CS_SRGB) {
+        src_fmt->transfer_fn == IPO_TF_SRGB && src_fmt->color_space == IPO_CS_SRGB &&
+        src_fmt->alpha_mode != IPO_ALPHA_PREMULTIPLIED &&
+        dst_fmt->alpha_mode != IPO_ALPHA_PREMULTIPLIED) {
         bool dst_a = (dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888);
         uint32_t *d = (uint32_t *)dst_row;
         if (src_fmt->format_id == IPO_COLOR_FMT_ARGB8888 || src_fmt->format_id == IPO_COLOR_FMT_XRGB8888) {
@@ -1254,8 +1328,11 @@ void ipo_color_convert_scanline(const ipo_pixel_format_t *src_fmt, const void *s
     }
 
     /* Fast path: INDEX8 -> XRGB8888 */
-    if (src_fmt->format_id == IPO_COLOR_FMT_INDEX8 &&
+    if (tonemap == IPO_TONEMAP_NONE &&
+        src_fmt->format_id == IPO_COLOR_FMT_INDEX8 &&
+        src_fmt->transfer_fn == IPO_TF_SRGB && src_fmt->color_space == IPO_CS_SRGB &&
         (dst_fmt->format_id == IPO_COLOR_FMT_XRGB8888 || dst_fmt->format_id == IPO_COLOR_FMT_ARGB8888) &&
+        dst_fmt->transfer_fn == IPO_TF_SRGB && dst_fmt->color_space == IPO_CS_SRGB &&
         palette_xrgb8888) {
         const uint8_t *s = (const uint8_t *)src_row;
         uint32_t *d = (uint32_t *)dst_row;

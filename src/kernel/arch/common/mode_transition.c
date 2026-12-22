@@ -45,7 +45,5 @@ int mode_transition_execute(const cpu_hw_facts_t *facts,
         return -4;
     }
 
-    /* Mode switch does not return on success */
-    backend->enter_and_verify(target_mode, handover, entry_paddr);
-    return -5;
+    return backend->enter_and_verify(target_mode, handover, entry_paddr);
 }

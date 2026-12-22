@@ -8,6 +8,10 @@
 #include <driver/storage/ahci.h>
 #include <driver/storage/virtio_blk.h>
 #include <driver/storage/nvme.h>
+#include <driver/usb/usb_xhci.h>
+#include <driver/usb/usb_ehci.h>
+#include <driver/usb/usb_uhci.h>
+#include <driver/usb/usb_ohci.h>
 #include <file_system/ipo_fs.h>
 #include <kernel/process.h>
 #include <syscall.h>
@@ -28,7 +32,6 @@
 #include <kernel/dynmod.h>
 #include <driver/storage/block_dev.h>
 #include <storage/storage_pool.h>
-#include <kernel/kmod.h>
 #include <kernel/utf.h>
 #include <kernel/cpu_info.h>
 #include <vga_gfx.h>
@@ -105,6 +108,10 @@ void kmain(ipo_paddr_t handover_paddr) {
     ahci_init();
     virtio_blk_init();
     nvme_init();
+    usb_xhci_init();
+    usb_ehci_init();
+    usb_uhci_init();
+    usb_ohci_init();
 
     storage_pool_init();
 
@@ -151,10 +158,14 @@ void kmain(ipo_paddr_t handover_paddr) {
         driver_dispatch_tick();
         ipo_chan_poll_all();
         virtio_input_poll();
+        usb_xhci_poll();
         smp_poll_local_tasks();
         terminal_console();
+        __asm__ volatile("cli" ::: "memory");
         if (!keyboard_has_pending_input()) {
             __asm__ volatile("sti; hlt" ::: "memory");
+        } else {
+            __asm__ volatile("sti" ::: "memory");
         }
     }
 }

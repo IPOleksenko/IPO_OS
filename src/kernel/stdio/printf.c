@@ -263,13 +263,13 @@ int stdio_vformat(void (*emit)(void *ctx, char ch), void *ctx, const char *forma
             }
 
             case 'p': {
-                uint32_t val = (uint32_t)(uintptr_t)va_arg(args, void *);
-                int total_len = 2 + fmt_u64_len((uint64_t)val, 16u);
+                uint64_t val = (uint64_t)(uintptr_t)va_arg(args, void *);
+                int total_len = 2 + fmt_u64_len(val, 16u);
                 int pad = (width > total_len) ? (width - total_len) : 0;
                 if (!left_align) fmt_repeat(emit, ctx, ' ', pad, &count);
                 fmt_emit(emit, ctx, '0', &count);
                 fmt_emit(emit, ctx, 'x', &count);
-                fmt_u64_emit(emit, ctx, (uint64_t)val, 16u, 0, &count);
+                fmt_u64_emit(emit, ctx, val, 16u, 0, &count);
                 if (left_align) fmt_repeat(emit, ctx, ' ', pad, &count);
                 break;
             }
@@ -331,8 +331,8 @@ static void printf_emit_buf(void *ctx, char ch) {
         return;
     }
     if (b->len >= b->cap) {
-        size_t new_cap = (b->cap == 0u) ? 128u : (b->cap * 2u);
-        char *grown = (char *)krealloc(b->data, new_cap);
+        size_t new_cap = (b->cap == 0u) ? 128u : ((b->cap <= SIZE_MAX / 2u) ? (b->cap * 2u) : 0u);
+        char *grown = new_cap ? (char *)krealloc(b->data, new_cap) : NULL;
         if (!grown) {
             if (b->data && b->len > 0u) {
                 putchar_write(b->data, (ipo_size_t)b->len);

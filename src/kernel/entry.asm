@@ -30,12 +30,33 @@ _start:
     mov esp, 0x500000
     xor ebp, ebp
 
-    ; Clear CR0.EM/TS and set MP/NE for FPU
+    ; Probe x87 FPU presence before enabling MP/NE (set EM=1 on FPU-less 486SX)
     mov eax, cr0
     and eax, ~((1 << 2) | (1 << 3))
-    or  eax, (1 << 1) | (1 << 5)
+    or  eax, (1 << 1)
     mov cr0, eax
+    sub esp, 4
+    mov word [esp], 0x5A5A
     fninit
+    fnstsw [esp]
+    cmp byte [esp], 0
+    jne .no_x87
+    fnstcw [esp]
+    mov ax, [esp]
+    and ax, 0x103F
+    cmp ax, 0x003F
+    jne .no_x87
+    mov eax, cr0
+    or  eax, (1 << 5)           ; CR0.NE = 1 when x87 FPU is present
+    mov cr0, eax
+    jmp .fpu_done
+.no_x87:
+    mov eax, cr0
+    and eax, ~(1 << 1)          ; clear MP
+    or  eax, (1 << 2)           ; set EM
+    mov cr0, eax
+.fpu_done:
+    add esp, 4
 
     ; Zero kernel BSS
     xor eax, eax
@@ -96,6 +117,8 @@ x86_execute_hw_switch:
     jae .skip_cs_desc
     test ecx, ecx
     jz .skip_cs_desc
+    cmp ecx, 0x08
+    je .skip_cs_desc
     mov [entry_gdt + ecx + 0], eax
     mov [entry_gdt + ecx + 4], edx
     lgdt [entry_gdt_desc]
@@ -169,7 +192,11 @@ x86_execute_hw_switch:
     mov eax, cr3
     mov [edi + 8], eax
     mov dword [edi + 12], 0
+    mov eax, [esi + 32]
+    or  eax, [esi + 40]
+    jz .readback_no_cr4
     mov eax, cr4
+.readback_no_cr4:
     mov [edi + 16], eax
     mov dword [edi + 20], 0
     mov dword [edi + 24], 0
@@ -188,16 +215,14 @@ x86_execute_hw_switch:
 
 .verify_wide:
     mov ax, [esi + 52]
-    mov [.tx_far_ptr + 4], ax
-    jmp far dword [.tx_far_ptr]
-
-align 4
-.tx_far_ptr:
-    dd .in_wide
-    dw 0x38
+    sub esp, 8
+    mov dword [esp], .in_wide
+    mov [esp + 4], ax
+    jmp far dword [esp]
 
 [BITS 64]
 .in_wide:
+    add rsp, 8
     mov edi, edi
     test rdi, rdi
     jz .exit_wide

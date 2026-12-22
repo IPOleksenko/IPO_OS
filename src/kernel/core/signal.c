@@ -578,13 +578,9 @@ ipo_uarg_t process_signal_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
     process_t *current = process_get_current();
     if (!current) return (ipo_uarg_t)-1;
 
-    size_t args_cnt = (argc > 8u) ? (size_t)argc : 8u;
-    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
-    if (!args) return (ipo_uarg_t)-1;
-    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
-    ipo_uarg_t res = signal_dispatch_impl(current, num, argc, argv, args);
-    kfree(args);
-    return res;
+    ipo_uarg_t args[8];
+    memset(args, 0, sizeof(args));
+    return signal_dispatch_impl(current, num, argc, argv, args);
 }
 
 void process_signal_deliver_pending(void) {

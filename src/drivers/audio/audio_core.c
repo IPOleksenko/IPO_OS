@@ -283,11 +283,13 @@ static audio_proc_cfg_t *ensure_proc_cfg_locked(void *owner, audio_proc_cfg_t **
  * Built-in Sound Blaster 16 ISA DMA Backend
  * ========================================================================= */
 static void sb16_dsp_write(uint8_t val) {
-    for (int i = 0; i < 100000; i++) {
+    uint32_t t0 = timer_millis();
+    while ((uint32_t)(timer_millis() - t0) < 50u) {
         if ((inb(SB16_WRITE_DATA_PORT) & 0x80u) == 0u) {
             outb(SB16_WRITE_DATA_PORT, val);
             return;
         }
+        io_wait();
     }
 }
 
@@ -311,12 +313,14 @@ static bool sb16_reset(void) {
     io_wait(); io_wait(); io_wait(); io_wait();
     outb(SB16_RESET_PORT, 0u);
 
-    for (int i = 0; i < 100000; i++) {
+    uint32_t t0 = timer_millis();
+    while ((uint32_t)(timer_millis() - t0) < 50u) {
         if (inb(SB16_READ_STATUS) & 0x80u) {
             if (inb(SB16_READ_DATA_PORT) == 0xAAu) {
                 return true;
             }
         }
+        io_wait();
     }
     return false;
 }
@@ -1651,8 +1655,15 @@ static int mix_into_hw_ring_locked(uint64_t write_frame_start, uint32_t num_fram
         return 0;
     }
 
-    uint32_t ring_mask = s_hw_ring_frames - 1u;
+    bool ring_is_pow2 = (s_hw_ring_frames > 0u && (s_hw_ring_frames & (s_hw_ring_frames - 1u)) == 0u);
+    uint32_t ring_mask = ring_is_pow2 ? (s_hw_ring_frames - 1u) : 0u;
     uint32_t dst_rate = s_hw_sample_rate ? s_hw_sample_rate : 44100u;
+    bool any_custom_fp = s_fp_config_customized;
+    for (audio_stream_t *sc = g_stream_list; sc && !any_custom_fp; sc = sc->next) {
+        if (!sc->is_playing) continue;
+        audio_stream_internal_t *sc_priv = audio_stream_priv(sc);
+        if (sc_priv && sc_priv->has_custom_fp) any_custom_fp = true;
+    }
     audio_fp_t mid = audio_fp_pcm_midpoint(&s_fp_config.mix_format);
     for (uint32_t i = 0; i < num_frames; i++) {
         s_mix_acc_l[i] = mid;
@@ -1700,7 +1711,7 @@ static int mix_into_hw_ring_locked(uint64_t write_frame_start, uint32_t num_fram
         s_mix_ctx.pos_fmt = stream_fp->pos_format;
         s_mix_ctx.mix_fmt = stream_fp->mix_format;
         s_mix_ctx.master_mix_fmt = s_fp_config.mix_format;
-        s_mix_ctx.use_fast_q24 = (!priv->has_custom_fp && !s_fp_config_customized);
+        s_mix_ctx.use_fast_q24 = (!any_custom_fp && !priv->has_custom_fp && !s_fp_config_customized);
         s_mix_ctx.whole_step = (uint64_t)s->sample_rate / (uint64_t)dst_rate;
         if (!s_mix_ctx.use_fast_q24) {
             uint32_t rem = s->sample_rate % dst_rate;
@@ -1727,9 +1738,11 @@ static int mix_into_hw_ring_locked(uint64_t write_frame_start, uint32_t num_fram
         }
     }
 
-    if (!s_fp_config_customized) {
+    if (!any_custom_fp) {
         for (uint32_t i = 0; i < num_frames; i++) {
-            uint32_t ring_idx = (uint32_t)((write_frame_start + i) & ring_mask);
+            uint32_t ring_idx = ring_is_pow2
+                ? (uint32_t)((write_frame_start + i) & ring_mask)
+                : (uint32_t)((write_frame_start + i) % s_hw_ring_frames);
             int32_t al = ((int32_t)s_mix_acc_l[i].raw + 256) >> 9;
             int32_t ar = ((int32_t)s_mix_acc_r[i].raw + 256) >> 9;
             if (al > 32767) al = 32767; else if (al < -32768) al = -32768;
@@ -1739,7 +1752,9 @@ static int mix_into_hw_ring_locked(uint64_t write_frame_start, uint32_t num_fram
         }
     } else {
         for (uint32_t i = 0; i < num_frames; i++) {
-            uint32_t ring_idx = (uint32_t)((write_frame_start + i) & ring_mask);
+            uint32_t ring_idx = ring_is_pow2
+                ? (uint32_t)((write_frame_start + i) & ring_mask)
+                : (uint32_t)((write_frame_start + i) % s_hw_ring_frames);
             dma_ring[ring_idx * 2u]      = audio_fp_to_pcm_s16(&s_fp_config.mix_format, s_mix_acc_l[i], NULL);
             dma_ring[ring_idx * 2u + 1u] = audio_fp_to_pcm_s16(&s_fp_config.mix_format, s_mix_acc_r[i], NULL);
         }
@@ -2142,10 +2157,11 @@ static void capture_service_locked(void) {
         ipo_audio_slot_t *sl = &s_audio_handles[i];
         if (!sl->used || !sl->is_capture || sl->paused || !sl->ring_buf) continue;
         uint32_t dst_rate = sl->sample_rate ? sl->sample_rate : hw_rate;
+        uint64_t rem64 = (uint64_t)sl->resamp_rem;
         for (uint32_t f = 0u; f < got; f++) {
-            sl->resamp_rem += dst_rate;
-            while (sl->resamp_rem >= hw_rate) {
-                sl->resamp_rem -= hw_rate;
+            rem64 += (uint64_t)dst_rate;
+            while (rem64 >= (uint64_t)hw_rate) {
+                rem64 -= (uint64_t)hw_rate;
                 uint64_t used_cnt = sl->written_frames - sl->read_frames;
                 if (used_cnt >= sl->ring_frames) {
                     sl->read_frames = sl->written_frames - (sl->ring_frames - 1u);
@@ -2158,6 +2174,7 @@ static void capture_service_locked(void) {
                 sl->written_frames++;
             }
         }
+        sl->resamp_rem = (uint32_t)rem64;
     }
 }
 
@@ -2264,10 +2281,14 @@ int ipo_audio_get_device_info(uint32_t device_id, ipo_audio_device_info_t *out_i
         caller_name[copy_len] = '\0';
         out_info->name = caller_name;
         out_info->name_cap = caller_cap;
-    } else if (kgrow_array((void **)&s_audio_dev_name_buf, &s_audio_dev_name_cap, nlen + 1u, sizeof(char), 64u)) {
-        memcpy(s_audio_dev_name_buf, src_name, nlen + 1u);
-        out_info->name = s_audio_dev_name_buf;
-        out_info->name_cap = (uint32_t)s_audio_dev_name_cap;
+    } else {
+        audio_lock();
+        if (kgrow_array((void **)&s_audio_dev_name_buf, &s_audio_dev_name_cap, nlen + 1u, sizeof(char), 64u)) {
+            memcpy(s_audio_dev_name_buf, src_name, nlen + 1u);
+            out_info->name = s_audio_dev_name_buf;
+            out_info->name_cap = (uint32_t)s_audio_dev_name_cap;
+        }
+        audio_unlock();
     }
     return IPO_AUDIO_OK;
 }
@@ -2492,6 +2513,9 @@ int ipo_audio_write(ipo_audio_handle_t handle, const void *pcm_data, size_t byte
 
     size_t to_copy = in_frames;
     if ((uint64_t)to_copy > free_frames) to_copy = (size_t)free_frames;
+    size_t max_ret_frames = (size_t)0x7FFFFFFFu / sl->frame_bytes;
+    if (max_ret_frames == 0u) { audio_unlock(); return IPO_AUDIO_ERR_INVALID; }
+    if (to_copy > max_ret_frames) to_copy = max_ret_frames;
     if (to_copy == 0u) {
         audio_unlock();
         return 0;

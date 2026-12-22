@@ -11,11 +11,11 @@ static uint32_t        s_next_bdev_id = 1;
 static bool            s_bdev_initialized = false;
 
 void block_dev_init(void) {
-    if (s_bdev_initialized) return;
+    if (__atomic_load_n(&s_bdev_initialized, __ATOMIC_ACQUIRE)) return;
     spinlock_init(&s_block_dev_lock);
     s_block_dev_head = NULL;
     s_next_bdev_id = 1;
-    s_bdev_initialized = true;
+    __atomic_store_n(&s_bdev_initialized, true, __ATOMIC_RELEASE);
     printf("[block_dev] Subsystem initialized.\n");
 }
 
@@ -88,7 +88,13 @@ int block_dev_register(block_device_t *bdev) {
 
     memcpy(node, bdev, sizeof(block_device_t));
     node->name = unique_name;
-    node->id = (bdev->id != 0u) ? bdev->id : (s_next_bdev_id ? s_next_bdev_id++ : 1u);
+    if (bdev->id != 0u) {
+        node->id = bdev->id;
+    } else {
+        if (s_next_bdev_id == 0u) s_next_bdev_id = 1u;
+        node->id = s_next_bdev_id++;
+        if (s_next_bdev_id == 0u) s_next_bdev_id = 1u;
+    }
     if (bdev->id >= s_next_bdev_id && bdev->id < UINT32_MAX) {
         s_next_bdev_id = bdev->id + 1u;
     }

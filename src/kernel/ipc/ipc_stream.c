@@ -499,7 +499,8 @@ static int ipc_pipe_write(uint32_t id, const uint8_t *buffer, uint32_t length,
 
         if (length > UINT32_MAX - pipe->count ||
             pipe->count + length > pipe->capacity) {
-            if (length <= UINT32_MAX - pipe->count - 4095u) {
+            if (pipe->count <= UINT32_MAX - 4095u &&
+                length <= UINT32_MAX - pipe->count - 4095u) {
                 uint32_t needed = pipe->count + length;
                 uint32_t new_cap = (needed + 4095u) & ~4095u;
                 if (new_cap > pipe->capacity) {
@@ -844,11 +845,7 @@ static ipo_uarg_t ipc_stream_syscall_dispatch(ipo_uarg_t num, ipo_uarg_t argc,
 ipo_uarg_t ipc_stream_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                       ipo_uarg_t *argv) {
     if (!ipc_stream_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    size_t args_cnt = (argc > 4u) ? (size_t)argc : 4u;
-    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
-    if (!args) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
-    ipo_uarg_t res = ipc_stream_syscall_dispatch(num, argc, argv, args);
-    kfree(args);
-    return res;
+    ipo_uarg_t args[4];
+    memset(args, 0, sizeof(args));
+    return ipc_stream_syscall_dispatch(num, argc, argv, args);
 }

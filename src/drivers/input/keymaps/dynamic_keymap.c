@@ -1,5 +1,6 @@
 #include <driver/input/keymap/dynamic_keymap.h>
 #include <driver/input/keymap/keymap.h>
+#include <kernel/smp.h>
 #include <kernel/terminal.h>
 #include <memory/kmalloc.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include <vga.h>
 
 static bool dynamic_keymap_app_mode = false;
+static spinlock_t s_keymap_lock = {0};
 
 void dynamic_keymap_set_app_mode(bool is_app) {
     dynamic_keymap_app_mode = is_app;
@@ -89,28 +91,40 @@ static void free_slot_entries(keymap_slot_t *slot) {
     slot->count = 0;
 }
 
-static const char *dup_keymap_str(const char *s) {
+static const char *dup_keymap_str(const char *s, bool *out_oom) {
+    if (out_oom) *out_oom = false;
     if (!s || s[0] == '\0') return "";
     size_t len = strlen(s);
     char *copy = (char *)kmalloc(len + 1u);
-    if (!copy) return "";
+    if (!copy) {
+        if (out_oom) *out_oom = true;
+        return NULL;
+    }
     memcpy(copy, s, len + 1u);
     return copy;
 }
 
 int dynamic_keymap_set(const char *name, const keymap_entry_t *entries, uint32_t count) {
-    if (!init_storage_if_needed()) return -1;
+    spin_lock_nopreempt(&s_keymap_lock);
+    if (!init_storage_if_needed()) {
+        spin_unlock_nopreempt(&s_keymap_lock);
+        return -1;
+    }
 
     if (name == NULL) {
         active_storage_index = 0;
         register_slot_fonts(&keymap_storage[0]);
+        spin_unlock_nopreempt(&s_keymap_lock);
         terminal_render_language_bar();
         return 0;
     }
 
     size_t name_len = strlen(name);
     char *new_name = (char *)kmalloc(name_len + 1u);
-    if (!new_name) return -1;
+    if (!new_name) {
+        spin_unlock_nopreempt(&s_keymap_lock);
+        return -1;
+    }
     memcpy(new_name, name, name_len + 1u);
 
     keymap_entry_t *new_entries = NULL;
@@ -118,18 +132,29 @@ int dynamic_keymap_set(const char *name, const keymap_entry_t *entries, uint32_t
     if (entries != NULL && count > 0) {
         if (!ipo_size_mul_ok((ipo_size_t)count, sizeof(keymap_entry_t), NULL)) {
             kfree(new_name);
+            spin_unlock_nopreempt(&s_keymap_lock);
             return -2;
         }
         new_entries = (keymap_entry_t *)kmalloc(sizeof(keymap_entry_t) * count);
         if (!new_entries) {
             kfree(new_name);
+            spin_unlock_nopreempt(&s_keymap_lock);
             return -2;
         }
+        memset(new_entries, 0, sizeof(keymap_entry_t) * count);
         new_count = count;
         for (uint32_t i = 0; i < count; i++) {
+            bool oom1 = false, oom2 = false;
             new_entries[i].scancode = entries[i].scancode;
-            new_entries[i].normal = dup_keymap_str(entries[i].normal);
-            new_entries[i].shift = dup_keymap_str(entries[i].shift);
+            new_entries[i].normal = dup_keymap_str(entries[i].normal, &oom1);
+            new_entries[i].shift = dup_keymap_str(entries[i].shift, &oom2);
+            if (oom1 || oom2) {
+                keymap_slot_t tmp = { new_name, new_entries, i + 1u, true, false };
+                free_slot_entries(&tmp);
+                kfree(new_name);
+                spin_unlock_nopreempt(&s_keymap_lock);
+                return -2;
+            }
         }
     }
 
@@ -154,6 +179,7 @@ int dynamic_keymap_set(const char *name, const keymap_entry_t *entries, uint32_t
                 keymap_slot_t tmp = { new_name, new_entries, new_count, true, false };
                 free_slot_entries(&tmp);
                 kfree(new_name);
+                spin_unlock_nopreempt(&s_keymap_lock);
                 return -1;
             }
             if (keymap_storage && keymap_storage_capacity > 0) {
@@ -180,6 +206,7 @@ int dynamic_keymap_set(const char *name, const keymap_entry_t *entries, uint32_t
     keymap_storage[slot].enabled = true;
     active_storage_index = (uint32_t)slot;
     register_slot_fonts(&keymap_storage[slot]);
+    spin_unlock_nopreempt(&s_keymap_lock);
     terminal_render_language_bar();
     return 0;
 }
@@ -223,12 +250,15 @@ const char* dynamic_keymap_get_name(void) {
 }
 
 const char* dynamic_keymap_translate_local(uint8_t scancode, bool shift) {
+    spin_lock_nopreempt(&s_keymap_lock);
     if (!init_storage_if_needed() || active_storage_index >= keymap_storage_count) {
+        spin_unlock_nopreempt(&s_keymap_lock);
         return NULL;
     }
 
     keymap_slot_t *active = &keymap_storage[active_storage_index];
     if (!active->enabled || active->entries == NULL || active->count == 0) {
+        spin_unlock_nopreempt(&s_keymap_lock);
         return NULL;
     }
 
@@ -239,17 +269,21 @@ const char* dynamic_keymap_translate_local(uint8_t scancode, bool shift) {
                 str = active->entries[i].normal;
             }
 
+            const char *res;
             if (str == NULL || str[0] == '\0' ||
                 (scancode != KEY_SPACE && strcmp(str, " ") == 0) ||
                 strcmp(str, "__DISABLED__") == 0 ||
                 strcmp(str, "none") == 0) {
-                return "";
+                res = "";
+            } else {
+                res = str;
             }
-
-            return str;
+            spin_unlock_nopreempt(&s_keymap_lock);
+            return res;
         }
     }
 
+    spin_unlock_nopreempt(&s_keymap_lock);
     return NULL;
 }
 
@@ -360,8 +394,12 @@ int dynamic_keymap_enable(const char *name_or_id) {
 }
 
 int dynamic_keymap_remove(const char *name_or_id) {
+    spin_lock_nopreempt(&s_keymap_lock);
     int slot = find_slot_by_name_or_id(name_or_id);
-    if (slot <= 0 || (uint32_t)slot >= keymap_storage_count) return -1;
+    if (slot <= 0 || (uint32_t)slot >= keymap_storage_count) {
+        spin_unlock_nopreempt(&s_keymap_lock);
+        return -1;
+    }
 
     free_slot_entries(&keymap_storage[slot]);
     if (keymap_storage[slot].name != NULL) {
@@ -381,6 +419,7 @@ int dynamic_keymap_remove(const char *name_or_id) {
         active_storage_index--;
     }
 
+    spin_unlock_nopreempt(&s_keymap_lock);
     terminal_render_language_bar();
     return 0;
 }
@@ -505,8 +544,10 @@ uint32_t dynamic_keymap_get_entries_count(uint32_t slot_idx) {
 }
 
 uint32_t dynamic_keymap_copy_entries(uint32_t slot_idx, keymap_entry_t *out_entries, uint32_t max_count) {
-    if (!init_storage_if_needed()) return 0;
-    if (slot_idx >= keymap_storage_count || !keymap_storage[slot_idx].entries || !out_entries || max_count == 0) {
+    spin_lock_nopreempt(&s_keymap_lock);
+    if (!init_storage_if_needed() || slot_idx >= keymap_storage_count ||
+        !keymap_storage[slot_idx].entries || !out_entries || max_count == 0) {
+        spin_unlock_nopreempt(&s_keymap_lock);
         return 0;
     }
     uint32_t count = keymap_storage[slot_idx].count;
@@ -514,5 +555,6 @@ uint32_t dynamic_keymap_copy_entries(uint32_t slot_idx, keymap_entry_t *out_entr
         count = max_count;
     }
     memcpy(out_entries, keymap_storage[slot_idx].entries, sizeof(keymap_entry_t) * count);
+    spin_unlock_nopreempt(&s_keymap_lock);
     return count;
 }

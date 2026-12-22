@@ -425,7 +425,8 @@ char *format_pct_dynamic(uint64_t used, uint64_t total) {
 
 static bool cmdline_push_char(char **buf, size_t *cap, size_t *pos, char ch) {
     if (*pos + 1 >= *cap) {
-        size_t new_cap = *cap * 2;
+        if (*cap > SIZE_MAX / 2u) return false;
+        size_t new_cap = *cap * 2u;
         char *ext = (char *)krealloc(*buf, new_cap);
         if (!ext) {
             return false;
@@ -446,8 +447,17 @@ static bool cmdline_push_arg(char ***argv, int *cap, int *argc, const char *buf,
     copy[len] = '\0';
 
     if (*argc + 1 >= *cap) {
+        if (*cap <= 0 || *cap > 0x3FFFFFFF) {
+            kfree(copy);
+            return false;
+        }
         int new_cap = *cap * 2;
-        char **new_argv = (char **)krealloc(*argv, (size_t)new_cap * sizeof(char *));
+        size_t alloc_bytes = 0u;
+        if (!ipo_size_mul_ok((size_t)new_cap, sizeof(char *), &alloc_bytes)) {
+            kfree(copy);
+            return false;
+        }
+        char **new_argv = (char **)krealloc(*argv, alloc_bytes);
         if (!new_argv) {
             kfree(copy);
             return false;

@@ -362,6 +362,7 @@ static void add_vaddr_predicate_local(cpu_exec_mode_desc_t *m, uint64_t min_vadd
 static void populate_mode_from_rule(exec_mode_registry_t *reg,
                                     uint32_t arch_id,
                                     const x86_mode_rule_t *r,
+                                    const cpu_hw_facts_t *facts,
                                     ipo_bitwidth_t max_pa,
                                     const ipo_mem_ops_t *mem) {
     ipo_bitwidth_t pa = (r->exec_bits <= 16u) ? 20u
@@ -374,6 +375,22 @@ static void populate_mode_from_rule(exec_mode_registry_t *reg,
         r->exec_bits, r->exec_bits, r->vaddr_bits, pa, r->exec_bits, r->paging_levels);
     if (!m) return;
 
+    /* Gate optional CR4 bits on detected CPU capabilities so pre-SSE/pre-PSE
+     * CPUs (e.g., 486, Pentium P5, K6) never #GP / triple-fault on mov cr4. */
+    uint64_t cr4_set = r->cr4_set;
+    if (facts) {
+        if (!ipo_capset_has(&facts->hw_caps, cpu_cap_find_name("hw.pse"))) {
+            cr4_set &= ~(1ULL << 4);
+        }
+        bool has_fxsr = ipo_capset_has(&facts->hw_caps, cpu_cap_find_name("hw.fxsr"));
+        if (!has_fxsr) {
+            cr4_set &= ~(1ULL << 9);
+        }
+        if (!has_fxsr || !ipo_capset_has(&facts->hw_caps, cpu_cap_find_name("hw.sse"))) {
+            cr4_set &= ~(1ULL << 10);
+        }
+    }
+
     m->hw_rank_hint = r->rank_hint;
     m->switch_plan.target_exec_bits = r->exec_bits;
     m->switch_plan.paging_levels = r->paging_levels;
@@ -382,7 +399,7 @@ static void populate_mode_from_rule(exec_mode_registry_t *reg,
     m->switch_plan.cs_desc_raw = r->cs_desc_raw;
     m->switch_plan.cr0_set_mask = r->cr0_set;
     m->switch_plan.cr0_clear_mask = r->cr0_clr;
-    m->switch_plan.cr4_set_mask = r->cr4_set;
+    m->switch_plan.cr4_set_mask = cr4_set;
     m->switch_plan.cr4_clear_mask = r->cr4_clr;
     m->switch_plan.verify_cr0_mask = r->verify_cr0_mask;
     m->switch_plan.verify_cr0_expected = r->verify_cr0_exp;
@@ -419,7 +436,7 @@ static int cpu_discovery_x86_universal_provider(const cpu_hw_facts_t *facts,
     uint32_t x86_arch = cpu_arch_register_name("x86", mem);
 
     for (ipo_size_t i = 0u; i < sizeof(s_x86_tier_rules) / sizeof(s_x86_tier_rules[0]); i++) {
-        populate_mode_from_rule(reg, x86_arch, &s_x86_tier_rules[i], facts->phys_addr_bits, mem);
+        populate_mode_from_rule(reg, x86_arch, &s_x86_tier_rules[i], facts, facts->phys_addr_bits, mem);
     }
 
     uint32_t hw_max_lvl = (facts->virt_addr_bits > 32u)
@@ -484,7 +501,7 @@ static int cpu_discovery_x86_universal_provider(const cpu_hw_facts_t *facts,
             .req_caps = (const char *const *)req_caps,
             .req_cap_count = req_cap_count
         };
-        populate_mode_from_rule(reg, x86_arch, &dyn, mode_pa, mem);
+        populate_mode_from_rule(reg, x86_arch, &dyn, facts, mode_pa, mem);
         if (req_caps && mem->free_fn) mem->free_fn(req_caps, mem->ctx);
         dyn_str_free(&mname, mem);
     }

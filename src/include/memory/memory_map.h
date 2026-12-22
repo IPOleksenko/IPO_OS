@@ -49,6 +49,11 @@ bool memory_map_is_valid_ram(ipo_paddr_t addr, ipo_size_t len);
 void *memory_page_alloc(void);
 bool memory_page_free(void *page);
 
+uint64_t memory_highmem_alloc_page(void);
+bool memory_highmem_free_page(uint64_t paddr);
+uint64_t memory_highmem_get_total_bytes(void);
+uint64_t memory_highmem_get_free_bytes(void);
+
 uint32_t memory_map_get_raw_e820_count(void);
 const e820_entry_t *memory_map_get_raw_e820_entry(uint32_t index);
 const char *memory_map_e820_type_name(uint32_t type);

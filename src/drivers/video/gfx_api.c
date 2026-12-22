@@ -64,8 +64,9 @@ int ipo_gfx_k_get_caps(ipo_gfx_caps_t *out_caps) {
         out_caps->hw_bpp_mask = vbe_bga_get_supported_bpp_mask();
         out_caps->vram_bytes = (uint64_t)vbe_bga_get_vram_bytes();
         out_caps->lfb_wc_enabled = vbe_bga_is_wc_enabled() ? 1u : 0u;
-        out_caps->max_hw_width = 1920u;
-        out_caps->max_hw_height = 1200u;
+        /* DISPI hardware supports up to 16-bit XRES/YRES bounded by VRAM */
+        out_caps->max_hw_width = 0xFFFFu;
+        out_caps->max_hw_height = 0xFFFFu;
     } else if (vgpu_disp) {
         uint32_t mw = virtio_gpu_get_max_width();
         uint32_t mh = virtio_gpu_get_max_height();
@@ -291,10 +292,22 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
 
     if (!xrgb_src) {
         if (!s_scr_xrgb || s_scr_xrgb_cap < px) {
-            uint32_t *nb = (uint32_t *)krealloc(s_scr_xrgb, px * sizeof(uint32_t));
-            if (!nb) { gfx_scr_unlock(); return -1; }
-            s_scr_xrgb = nb;
-            s_scr_xrgb_cap = px;
+            gfx_scr_unlock();
+            uint32_t *nb = (uint32_t *)kmalloc(px * sizeof(uint32_t));
+            if (!nb) return -1;
+            gfx_scr_lock();
+            if (s_scr_xrgb_cap < px) {
+                uint32_t *old = s_scr_xrgb;
+                s_scr_xrgb = nb;
+                s_scr_xrgb_cap = px;
+                gfx_scr_unlock();
+                if (old) kfree(old);
+                gfx_scr_lock();
+            } else {
+                gfx_scr_unlock();
+                kfree(nb);
+                gfx_scr_lock();
+            }
         }
 
         const uint32_t *pal32 = vga_gfx_get_palette_xrgb8888();
@@ -346,10 +359,22 @@ int ipo_gfx_k_present_screen(const ipo_gfx_surface_desc_t *surf) {
         static uint8_t *s_scr_8 = NULL;
         static size_t s_scr_8_cap = 0u;
         if (!s_scr_8 || s_scr_8_cap < px) {
-            uint8_t *nb8 = (uint8_t *)krealloc(s_scr_8, px);
-            if (!nb8) { gfx_scr_unlock(); return -1; }
-            s_scr_8 = nb8;
-            s_scr_8_cap = px;
+            gfx_scr_unlock();
+            uint8_t *nb8 = (uint8_t *)kmalloc(px);
+            if (!nb8) return -1;
+            gfx_scr_lock();
+            if (s_scr_8_cap < px) {
+                uint8_t *old8 = s_scr_8;
+                s_scr_8 = nb8;
+                s_scr_8_cap = px;
+                gfx_scr_unlock();
+                if (old8) kfree(old8);
+                gfx_scr_lock();
+            } else {
+                gfx_scr_unlock();
+                kfree(nb8);
+                gfx_scr_lock();
+            }
         }
         for (size_t i = 0; i < px; i++) {
             uint32_t c = xrgb_src[i];

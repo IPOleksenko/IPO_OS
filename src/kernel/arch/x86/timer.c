@@ -27,7 +27,26 @@ static uint64_t last_tsc_value = 0ULL;
 static uint32_t last_slice_yield_ms = 0;
 static bool s_has_cpuid = false;
 static bool s_has_tsc = false;
+static bool s_pit0_init = false;
+static uint16_t s_pit0_reload = 1193u;
+static uint16_t s_pit0_last_cnt = 0u;
+static uint8_t s_pit0_last_out = 0u;
+static uint32_t s_pit0_acc_units = 0u;
 static spinlock_t s_timer_lock = {0};
+
+static bool pit0_read_status_count(uint8_t *out_pin, uint16_t *out_cnt) {
+    /* 8254 Read-Back Command: latch status and count for Channel 0 */
+    outb(PIT_REG_COMMAND, 0xC2u);
+    uint8_t status = inb(PIT_REG_COUNTER_0);
+    uint8_t lo = inb(PIT_REG_COUNTER_0);
+    uint8_t hi = inb(PIT_REG_COUNTER_0);
+    if (status == 0xFFu && lo == 0xFFu && hi == 0xFFu) {
+        return false;
+    }
+    if (out_pin) *out_pin = (uint8_t)((status >> 7) & 1u);
+    if (out_cnt) *out_cnt = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+    return true;
+}
 
 static bool timer_probe_cpuid(void) {
 #if defined(__i386__)
@@ -72,36 +91,14 @@ static uint64_t calibrate_tsc_per_ms(void) {
     if (!s_has_cpuid || !s_has_tsc) {
         return TSC_FALLBACK_PER_MS;
     }
-    uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
-    cpuid_query(0, &max_leaf, &ebx, &ecx, &edx);
 
-    /* Check CPUID leaf 0x15 for TSC / crystal clock ratio */
-    if (max_leaf >= 0x15u) {
-        uint32_t denom = 0, numer = 0, crystal_hz = 0, res = 0;
-        cpuid_query(0x15u, &denom, &numer, &crystal_hz, &res);
-        if (denom != 0u && numer != 0u && crystal_hz != 0u) {
-            uint64_t tsc_hz = ((uint64_t)crystal_hz * (uint64_t)numer) / (uint64_t)denom;
-            if (tsc_hz >= 1000u) {
-                return tsc_hz / 1000ULL;
-            }
-        }
-    }
-
-    /* Check CPUID leaf 0x16 for base frequency in MHz */
-    if (max_leaf >= 0x16u) {
-        uint32_t base_mhz = 0, max_mhz = 0, bus_mhz = 0, res = 0;
-        cpuid_query(0x16u, &base_mhz, &max_mhz, &bus_mhz, &res);
-        base_mhz &= 0xFFFFu;
-        if (base_mhz != 0u) {
-            return (uint64_t)base_mhz * 1000ULL;
-        }
-    }
-
-    /* Fallback: calibrate against PIT channel 2 using median of 3 runs */
+    /* Measure actual TSC rate against PIT channel 2 first (median of 3 runs).
+     * CPUID 0x15/0x16 report nominal hardware frequency, which can diverge from
+     * actual TSC speed on emulators (e.g., Bochs Intel Skylake-X..Arrow Lake at 50 MIPS). */
     ipo_reg_t irq_flags = irq_save();
-
     uint8_t orig_gate = inb(PIT_CALIB_PORT61);
-    uint64_t m0 = 0ULL, m1 = 0ULL, m2 = 0ULL;
+    uint64_t samples[PIT_CALIB_TRIALS] = {0ULL, 0ULL, 0ULL};
+    uint32_t valid_count = 0u;
 
     for (uint32_t trial = 0; trial < PIT_CALIB_TRIALS; trial++) {
         /* Keep GATE2 low and speaker disabled while programming Mode 0 count */
@@ -125,24 +122,52 @@ static uint64_t calibrate_tsc_per_ms(void) {
         }
         uint64_t end_tsc = read_tsc();
 
-        uint64_t sample_ms = (end_tsc - start_tsc) / (uint64_t)PIT_CALIB_MS;
-        if (trial == 0u) m0 = sample_ms;
-        else if (trial == 1u) m1 = sample_ms;
-        else m2 = sample_ms;
+        if (max_polls > 0u && end_tsc > start_tsc) {
+            uint64_t sample_ms = (end_tsc - start_tsc) / (uint64_t)PIT_CALIB_MS;
+            if (sample_ms > 0ULL) {
+                samples[valid_count++] = sample_ms;
+            }
+        }
     }
 
     outb(PIT_CALIB_PORT61, orig_gate);
     irq_restore(irq_flags);
 
-    if (m0 > m1) { uint64_t tmp = m0; m0 = m1; m1 = tmp; }
-    if (m1 > m2) { uint64_t tmp = m1; m1 = m2; m2 = tmp; }
-    if (m0 > m1) { uint64_t tmp = m0; m0 = m1; m1 = tmp; }
-
-    uint64_t measured_per_ms = (m1 != 0ULL) ? m1 : ((m2 != 0ULL) ? m2 : m0);
-    if (measured_per_ms == 0ULL) {
-        measured_per_ms = TSC_FALLBACK_PER_MS;
+    if (valid_count > 0u) {
+        if (valid_count == 3u) {
+            if (samples[0] > samples[1]) { uint64_t t = samples[0]; samples[0] = samples[1]; samples[1] = t; }
+            if (samples[1] > samples[2]) { uint64_t t = samples[1]; samples[1] = samples[2]; samples[2] = t; }
+            if (samples[0] > samples[1]) { uint64_t t = samples[0]; samples[0] = samples[1]; samples[1] = t; }
+            return samples[1];
+        }
+        return samples[0];
     }
-    return measured_per_ms;
+
+    /* Fallback when PIT channel 2 is absent/unresponsive: CPUID leaf 0x15 / 0x16 */
+    uint32_t max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
+    cpuid_query(0, &max_leaf, &ebx, &ecx, &edx);
+
+    if (max_leaf >= 0x15u) {
+        uint32_t denom = 0, numer = 0, crystal_hz = 0, res = 0;
+        cpuid_query(0x15u, &denom, &numer, &crystal_hz, &res);
+        if (denom != 0u && numer != 0u && crystal_hz != 0u) {
+            uint64_t tsc_hz = ((uint64_t)crystal_hz * (uint64_t)numer) / (uint64_t)denom;
+            if (tsc_hz >= 1000u) {
+                return tsc_hz / 1000ULL;
+            }
+        }
+    }
+
+    if (max_leaf >= 0x16u) {
+        uint32_t base_mhz = 0, max_mhz = 0, bus_mhz = 0, res = 0;
+        cpuid_query(0x16u, &base_mhz, &max_mhz, &bus_mhz, &res);
+        base_mhz &= 0xFFFFu;
+        if (base_mhz != 0u) {
+            return (uint64_t)base_mhz * 1000ULL;
+        }
+    }
+
+    return TSC_FALLBACK_PER_MS;
 }
 
 uint64_t timer_get_tsc_per_ms(void) {
@@ -169,6 +194,13 @@ void timer_init(void) {
     last_tsc_value = read_tsc();
     last_slice_yield_ms = 0;
     pit_init(1000u);
+    s_pit0_reload = pit_get_divisor(1000u);
+    if (s_pit0_reload == 0u) s_pit0_reload = 1193u;
+    s_pit0_acc_units = 0u;
+    s_pit0_init = false;
+    if (!s_has_tsc) {
+        s_pit0_init = pit0_read_status_count(&s_pit0_last_out, &s_pit0_last_cnt);
+    }
     spin_unlock_irqrestore(&s_timer_lock, irq_flags);
     if (s_has_tsc) {
         printf("[timer] PIT initialized at 1000 Hz, calibrated TSC: %u MHz (%u ticks/ms).\n",
@@ -179,6 +211,41 @@ void timer_init(void) {
 }
 
 static void timer_update_locked(void) {
+    if (!s_has_tsc) {
+        if (!s_pit0_init || s_pit0_reload == 0u) return;
+        uint8_t cur_out = 0u;
+        uint16_t cur_cnt = 0u;
+        if (!pit0_read_status_count(&cur_out, &cur_cnt)) return;
+        /* Mode 3 decrements by 2 per PIT clock on each half-wave; full cycle = 2*reload units. */
+        uint32_t reload_even = (s_pit0_reload > 1u) ? (uint32_t)(s_pit0_reload & ~1u) : 2u;
+        uint32_t delta_units = 0u;
+        if (cur_out == s_pit0_last_out) {
+            if (cur_cnt <= s_pit0_last_cnt) {
+                delta_units = (uint32_t)(s_pit0_last_cnt - cur_cnt);
+            } else {
+                delta_units = (uint32_t)s_pit0_last_cnt + reload_even - (uint32_t)cur_cnt + reload_even;
+            }
+        } else {
+            if (cur_cnt > s_pit0_last_cnt) {
+                delta_units = (uint32_t)s_pit0_last_cnt + reload_even - (uint32_t)cur_cnt;
+            } else {
+                delta_units = (uint32_t)(s_pit0_last_cnt - cur_cnt) + reload_even;
+            }
+        }
+        s_pit0_last_out = cur_out;
+        s_pit0_last_cnt = cur_cnt;
+        s_pit0_acc_units += delta_units;
+        uint32_t full_ms_units = (uint32_t)s_pit0_reload * 2u;
+        uint32_t delta_ms = s_pit0_acc_units / full_ms_units;
+        if (delta_ms != 0u) {
+            s_pit0_acc_units %= full_ms_units;
+            timer_ms += delta_ms;
+            timer_ms64 += (uint64_t)delta_ms;
+            timer_ticks += delta_ms;
+        }
+        return;
+    }
+
     uint64_t now_tsc = read_tsc();
     if (last_tsc_value == 0ULL) {
         last_tsc_value = now_tsc;
@@ -188,6 +255,9 @@ static void timer_update_locked(void) {
         return;
     }
 
+    if (tsc_per_ms == 0ULL) {
+        return;
+    }
     uint64_t delta_tsc = now_tsc - last_tsc_value;
     uint32_t delta_ms = (uint32_t)(delta_tsc / tsc_per_ms);
     if (delta_ms != 0u) {
@@ -239,10 +309,15 @@ void timer_irq_handler(void) {
     uint32_t prev_ms = timer_ms;
     timer_update_locked();
     if (!s_has_tsc || (timer_ms == prev_ms && read_tsc() == before_tsc)) {
-        /* PIT 1000 Hz tick fallback when TSC is absent or stalled */
-        timer_ms++;
-        timer_ms64++;
-        timer_ticks++;
+        if (timer_ms == prev_ms) {
+            /* PIT 1000 Hz IRQ fallback when TSC is absent/stalled and polling did not wrap yet */
+            timer_ms++;
+            timer_ms64++;
+            timer_ticks++;
+            if (!s_has_tsc) {
+                s_pit0_acc_units = 0u;
+            }
+        }
     }
     spin_unlock_irqrestore(&s_timer_lock, irq_flags);
 
@@ -282,13 +357,13 @@ uint64_t timer_nanos(void) {
 }
 
 uint32_t timer_seconds(void) {
-    return timer_millis() / 1000u;
+    return (uint32_t)(timer_millis() / 1000ULL);
 }
 
 uint32_t timer_elapsed_ms(uint32_t start_ms) {
-    return timer_millis() - start_ms;
+    return (uint32_t)timer_millis() - start_ms;
 }
 
 int timer_after(uint32_t start_ms, uint32_t delay_ms) {
-    return (int)(timer_millis() - start_ms >= delay_ms);
+    return (int)((uint32_t)((uint32_t)timer_millis() - start_ms) >= delay_ms);
 }

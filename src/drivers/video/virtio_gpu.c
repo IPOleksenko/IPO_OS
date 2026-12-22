@@ -13,6 +13,7 @@
 #include <file_system/ipo_fs.h>
 #include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
+#include <memory/address_space.h>
 #include <system/timer.h>
 #include <string.h>
 #include <stdio.h>
@@ -1018,15 +1019,26 @@ static int vgpu_ctrl_nodata(void *cmd_hdr_struct, uint32_t cmd_len, uint32_t typ
 /* =========================================================================
  * PCI Discovery & Device Initialization
  * ========================================================================= */
+static inline uint64_t vgpu_v2p(const void *va) {
+    if (!va) return 0ULL;
+    return (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)va, false);
+}
+
 static bool vgpu_map_cap(const pci_device_t *pdev, uint8_t cap_off,
                          volatile void **out_va, uint32_t *out_len) {
+    if (cap_off > 0xECu) return false;
     uint8_t bar_idx = pci_read_byte(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 4u));
     if (bar_idx >= pdev->bar_count) return false;
     if (pci_bar_is_io(pdev, bar_idx)) return false;
     uint64_t bar_addr = pci_get_bar_addr(pdev, bar_idx);
+    uint64_t bar_sz   = pci_get_bar_size(pdev, bar_idx);
     if (bar_addr == 0ULL) return false;
     uint32_t cap_offset = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 8u));
     uint32_t cap_len    = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 12u));
+    if (bar_addr > UINT64_MAX - (uint64_t)cap_offset) return false;
+    if (bar_sz > 0ULL && ((uint64_t)cap_offset >= bar_sz || (uint64_t)cap_len > bar_sz - (uint64_t)cap_offset)) {
+        return false;
+    }
     uint64_t phys = bar_addr + (uint64_t)cap_offset;
     if (phys < 0x100000ULL) return false;
     size_t map_len = (cap_len > 0u) ? (size_t)cap_len : 4096u;
@@ -1059,7 +1071,7 @@ static bool vgpu_probe_pci_device(void) {
         size_t visited_cnt = 0u;
         size_t visited_cap = 0u;
         uint8_t cap_off = (uint8_t)(pci_read_byte(pdev->bus, pdev->slot, pdev->func, 0x34u) & 0xFCu);
-        while (cap_off >= 0x40u) {
+        while (cap_off >= 0x40u && cap_off <= 0xECu) {
             bool seen = false;
             for (size_t vi = 0u; vi < visited_cnt; vi++) {
                 if (visited_caps[vi] == cap_off) { seen = true; break; }
@@ -1115,11 +1127,10 @@ static void vgpu_init_cursorq_unlocked(void) {
     s_common->queue_select = 1u;
     vgpu_mb();
     uint16_t qsz = s_common->queue_size;
-    if (qsz == 0u || qsz < 4u) {
+    if (qsz == 0u || qsz < 4u || (qsz & (qsz - 1u)) != 0u) {
         s_common->queue_select = 0u;
         return;
     }
-    if (qsz > 16u) qsz = 16u;
     s_common->queue_size = qsz;
     vgpu_mb();
     qsz = s_common->queue_size;
@@ -1154,13 +1165,22 @@ static void vgpu_init_cursorq_unlocked(void) {
     s_cq_used_shadow  = 0u;
     s_cq_cmd_dma = cmd_dma;
 
+    uint64_t crpa = vgpu_v2p(ring_mem);
+    uint64_t capa = vgpu_v2p(ring_mem + avail_off);
+    uint64_t cupa = vgpu_v2p(ring_mem + used_off);
+    if (crpa == 0ULL || capa == 0ULL || cupa == 0ULL) {
+        if (s_cq_ring_raw) { kfree(s_cq_ring_raw); s_cq_ring_raw = NULL; }
+        if (s_cq_cmd_raw)  { kfree(s_cq_cmd_raw);  s_cq_cmd_raw = NULL; }
+        s_common->queue_select = 0u;
+        return;
+    }
     s_common->queue_msix_vector = 0xFFFFu;
-    s_common->queue_desc_lo     = (uint32_t)(uintptr_t)(ring_mem + 0u);
-    s_common->queue_desc_hi     = 0u;
-    s_common->queue_driver_lo   = (uint32_t)(uintptr_t)(ring_mem + avail_off);
-    s_common->queue_driver_hi   = 0u;
-    s_common->queue_device_lo   = (uint32_t)(uintptr_t)(ring_mem + used_off);
-    s_common->queue_device_hi   = 0u;
+    s_common->queue_desc_lo     = (uint32_t)(crpa & 0xFFFFFFFFULL);
+    s_common->queue_desc_hi     = (uint32_t)(crpa >> 32);
+    s_common->queue_driver_lo   = (uint32_t)(capa & 0xFFFFFFFFULL);
+    s_common->queue_driver_hi   = (uint32_t)(capa >> 32);
+    s_common->queue_device_lo   = (uint32_t)(cupa & 0xFFFFFFFFULL);
+    s_common->queue_device_hi   = (uint32_t)(cupa >> 32);
     vgpu_mb();
     s_common->queue_enable = 1u;
     vgpu_mb();
@@ -1205,6 +1225,11 @@ bool virtio_gpu_init(void) {
     if (s_common->device_status != 0u) {
         s_common->device_status = 0u;
         vgpu_mb();
+        uint32_t rst_t0 = timer_millis();
+        while (s_common->device_status != 0u && (uint32_t)(timer_millis() - rst_t0) < 500u) {
+            __asm__ volatile("pause" ::: "memory");
+        }
+        if (s_common->device_status != 0u) return false;
     }
     s_common->device_status = VIRTIO_STATUS_ACK;
     vgpu_mb();
@@ -1219,7 +1244,11 @@ bool virtio_gpu_init(void) {
     uint32_t feat_hi = s_common->device_feature;
 
     uint32_t want_lo = (feat_lo & VIRTIO_GPU_F_VIRGL);
-    uint32_t want_hi = (feat_hi & 1u); /* VIRTIO_F_VERSION_1 */
+    if ((feat_hi & 1u) == 0u) {
+        s_common->device_status = 0u;
+        return false;
+    }
+    uint32_t want_hi = 1u; /* VIRTIO_F_VERSION_1 */
     s_common->driver_feature_select = 0u;
     s_common->driver_feature = want_lo;
     s_common->driver_feature_select = 1u;
@@ -1238,7 +1267,7 @@ bool virtio_gpu_init(void) {
     s_common->queue_select = 0u;
     vgpu_mb();
     uint16_t qsz = s_common->queue_size;
-    if (qsz < 3u) {
+    if (qsz < 4u || (qsz & (qsz - 1u)) != 0u) {
         s_common->device_status = 0u;
         return false;
     }
@@ -1291,13 +1320,22 @@ bool virtio_gpu_init(void) {
         s_inflight[si].desc_head = (uint16_t)(si * 3u);
     }
 
+    uint64_t rpa = vgpu_v2p(ring_mem);
+    uint64_t apa = vgpu_v2p(ring_mem + avail_off);
+    uint64_t upa = vgpu_v2p(ring_mem + used_off);
+    if (rpa == 0ULL || apa == 0ULL || upa == 0ULL) {
+        kfree(s_ring_raw); s_ring_raw = NULL;
+        kfree(s_inflight); s_inflight = NULL; s_inflight_cap = 0u;
+        s_common->device_status = 0u;
+        return false;
+    }
     s_common->queue_msix_vector = 0xFFFFu;
-    s_common->queue_desc_lo     = (uint32_t)(uintptr_t)(ring_mem + 0u);
-    s_common->queue_desc_hi     = 0u;
-    s_common->queue_driver_lo   = (uint32_t)(uintptr_t)(ring_mem + avail_off);
-    s_common->queue_driver_hi   = 0u;
-    s_common->queue_device_lo   = (uint32_t)(uintptr_t)(ring_mem + used_off);
-    s_common->queue_device_hi   = 0u;
+    s_common->queue_desc_lo     = (uint32_t)(rpa & 0xFFFFFFFFULL);
+    s_common->queue_desc_hi     = (uint32_t)(rpa >> 32);
+    s_common->queue_driver_lo   = (uint32_t)(apa & 0xFFFFFFFFULL);
+    s_common->queue_driver_hi   = (uint32_t)(apa >> 32);
+    s_common->queue_device_lo   = (uint32_t)(upa & 0xFFFFFFFFULL);
+    s_common->queue_device_hi   = (uint32_t)(upa >> 32);
     vgpu_mb();
     s_common->queue_enable = 1u;
     vgpu_mb();
@@ -2046,20 +2084,27 @@ static void vgpu_destroy_res_unlocked(vgpu_res_t *res, bool flush_virgl) {
         if (flush_virgl) vgpu_ctrl_drain_all();
         if (res->attached_ctx) {
             vgpu_ctx_res_t cr;
+            memset(&cr, 0, sizeof(cr));
             cr.resource_id = res->res_id;
             vgpu_ctrl_nodata(&cr, sizeof(cr), VGPU_CMD_CTX_DETACH_RES, res->ctx_id, false);
         }
+    } else {
+        /* Ensure async 2D XFER_TO_HOST_2D completes before detaching/freeing guest backing RAM */
+        vgpu_ctrl_drain_all();
     }
+    int detach_rc = 0;
     if (res->attached_backing) {
         vgpu_res_id_cmd_t db;
+        memset(&db, 0, sizeof(db));
         db.resource_id = res->res_id;
-        vgpu_ctrl_nodata(&db, sizeof(db), VGPU_CMD_RES_DETACH_BACK, 0u, false);
+        detach_rc = vgpu_ctrl_nodata(&db, sizeof(db), VGPU_CMD_RES_DETACH_BACK, 0u, false);
     }
     vgpu_res_id_cmd_t ur;
+    memset(&ur, 0, sizeof(ur));
     ur.resource_id = res->res_id;
-    vgpu_ctrl_nodata(&ur, sizeof(ur), VGPU_CMD_RES_UNREF, 0u, false);
+    int unref_rc = vgpu_ctrl_nodata(&ur, sizeof(ur), VGPU_CMD_RES_UNREF, 0u, false);
 
-    if (res->backing_raw) kfree(res->backing_raw);
+    if (res->backing_raw && detach_rc == 0 && unref_rc == 0) kfree(res->backing_raw);
     memset(res, 0, sizeof(*res));
 }
 
@@ -2138,7 +2183,9 @@ static uint32_t vgpu_res_create_unlocked(uint32_t ctx_id, uint32_t owner_pid,
     void *back = vgpu_dma_alloc((size_t)((bsize + 4095u) & ~4095u), &raw);
     if (!back) return 0u;
 
+    if (s_next_res_id == 0u) s_next_res_id = 1u;
     uint32_t rid = s_next_res_id++;
+    if (s_next_res_id == 0u) s_next_res_id = 1u;
     if (s_virgl_ready) {
         vgpu_res_create_3d_t c3;
         memset(&c3, 0, sizeof(c3));
@@ -2168,16 +2215,26 @@ static uint32_t vgpu_res_create_unlocked(uint32_t ctx_id, uint32_t owner_pid,
         }
     }
 
+    uint64_t back_pa = vgpu_v2p(back);
+    if (back_pa == 0ULL) {
+        vgpu_res_id_cmd_t ur;
+        memset(&ur, 0, sizeof(ur));
+        ur.resource_id = rid;
+        vgpu_ctrl_nodata(&ur, sizeof(ur), VGPU_CMD_RES_UNREF, 0u, false);
+        kfree(raw);
+        return 0u;
+    }
     vgpu_res_attach_backing1_t ab;
     memset(&ab, 0, sizeof(ab));
     ab.hdr.type     = VGPU_CMD_RES_ATTACH_BACK;
     ab.resource_id  = rid;
     ab.nr_entries   = 1u;
-    ab.entry.addr   = (uint64_t)(uintptr_t)back;
+    ab.entry.addr   = back_pa;
     ab.entry.length = bsize;
     vgpu_ctrl_hdr_t resp;
     if (vgpu_ctrl_exec(&ab, sizeof(ab), NULL, 0u, &resp, sizeof(resp)) != 0) {
         vgpu_res_id_cmd_t ur;
+        memset(&ur, 0, sizeof(ur));
         ur.resource_id = rid;
         vgpu_ctrl_nodata(&ur, sizeof(ur), VGPU_CMD_RES_UNREF, 0u, false);
         kfree(raw);
@@ -2211,7 +2268,7 @@ static uint32_t vgpu_res_create_unlocked(uint32_t ctx_id, uint32_t owner_pid,
     r->nr_samples       = samples;
     r->backing          = back;
     r->backing_raw      = raw;
-    r->backing_phys     = (uint32_t)(uintptr_t)back;
+    r->backing_phys     = (uint32_t)(back_pa & 0xFFFFFFFFULL);
     r->attached_backing = true;
     r->attached_ctx     = ctx_att;
     return rid;
@@ -2892,10 +2949,14 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
                     int64_t y0 = (int64_t)c->u.scissor.y;
                     int64_t x1 = x0 + (int64_t)c->u.scissor.w;
                     int64_t y1 = y0 + (int64_t)c->u.scissor.h;
-                    if (x0 < 0) x0 = 0; if (x0 > 65535) x0 = 65535;
-                    if (y0 < 0) y0 = 0; if (y0 > 65535) y0 = 65535;
-                    if (x1 < x0) x1 = x0; if (x1 > 65535) x1 = 65535;
-                    if (y1 < y0) y1 = y0; if (y1 > 65535) y1 = 65535;
+                    if (x0 < 0) x0 = 0;
+                    if (x0 > 65535) x0 = 65535;
+                    if (y0 < 0) y0 = 0;
+                    if (y0 > 65535) y0 = 65535;
+                    if (x1 < x0) x1 = x0;
+                    if (x1 > 65535) x1 = 65535;
+                    if (y1 < y0) y1 = y0;
+                    if (y1 > 65535) y1 = 65535;
                     uint32_t sc0 = ((uint32_t)x0 & 0xFFFFu) | (((uint32_t)y0 & 0xFFFFu) << 16);
                     uint32_t sc1 = ((uint32_t)x1 & 0xFFFFu) | (((uint32_t)y1 & 0xFFFFu) << 16);
                     if (!ctx->sc_valid || ctx->cur_sc_x0y0 != sc0 || ctx->cur_sc_x1y1 != sc1) {
@@ -3042,9 +3103,12 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
                 break;
 
             case IPO_GPU_CMD_DRAW: {
-                vgpu_res_t *vbo = vgpu_find_res(c->u.draw.vbo_res, caller_pid, true);
-                if (!vbo || c->u.draw.count == 0u) { rc = -1; break; }
+                vgpu_res_t *vbo = vgpu_find_res_for_ctx(c->u.draw.vbo_res, ctx->ctx_id, caller_pid, true);
+                if (!vbo || vbo->kind != IPO_GPU_RES_VERTEX_BUF || c->u.draw.count == 0u) { rc = -1; break; }
                 uint32_t vb_stride = (uint32_t)sizeof(ipo_gpu_vertex_t);
+                uint64_t v_end = (uint64_t)c->u.draw.vbo_offset_bytes + (uint64_t)c->u.draw.count * (uint64_t)vb_stride;
+                if (c->u.draw.ibo_res == 0u && v_end > (uint64_t)vbo->byte_size) { rc = -1; break; }
+                if (c->u.draw.vbo_offset_bytes >= vbo->byte_size) { rc = -1; break; }
                 if (ctx->cur_vb_res != vbo->res_id ||
                     ctx->cur_vb_off != c->u.draw.vbo_offset_bytes ||
                     ctx->cur_vb_stride != vb_stride) {
@@ -3061,8 +3125,11 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
 
                 uint32_t indexed = 0u;
                 if (c->u.draw.ibo_res != 0u && (c->u.draw.index_size == 2u || c->u.draw.index_size == 4u)) {
-                    vgpu_res_t *ibo = vgpu_find_res(c->u.draw.ibo_res, caller_pid, true);
-                    if (!ibo) { rc = -1; break; }
+                    vgpu_res_t *ibo = vgpu_find_res_for_ctx(c->u.draw.ibo_res, ctx->ctx_id, caller_pid, true);
+                    if (!ibo || ibo->kind != IPO_GPU_RES_INDEX_BUF) { rc = -1; break; }
+                    uint64_t i_end = (uint64_t)c->u.draw.ibo_offset_bytes +
+                                     ((uint64_t)c->u.draw.start + (uint64_t)c->u.draw.count) * (uint64_t)c->u.draw.index_size;
+                    if (i_end > (uint64_t)ibo->byte_size) { rc = -1; break; }
                     if (ctx->cur_ib_res != ibo->res_id ||
                         ctx->cur_ib_size != c->u.draw.index_size ||
                         ctx->cur_ib_off != c->u.draw.ibo_offset_bytes) {
@@ -3099,9 +3166,18 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
             }
 
             case IPO_GPU_CMD_BLIT: {
-                vgpu_res_t *dr = vgpu_find_res(c->u.blit.dst_res, caller_pid, true);
-                vgpu_res_t *sr = vgpu_find_res(c->u.blit.src_res, caller_pid, true);
+                vgpu_res_t *dr = vgpu_find_res_for_ctx(c->u.blit.dst_res, ctx->ctx_id, caller_pid, true);
+                vgpu_res_t *sr = vgpu_find_res_for_ctx(c->u.blit.src_res, ctx->ctx_id, caller_pid, true);
                 if (!dr || !sr) { rc = -1; break; }
+                if (c->u.blit.dst_x < 0 || c->u.blit.dst_y < 0 || c->u.blit.dst_w <= 0 || c->u.blit.dst_h <= 0 ||
+                    c->u.blit.src_x < 0 || c->u.blit.src_y < 0 || c->u.blit.src_w <= 0 || c->u.blit.src_h <= 0 ||
+                    (uint64_t)c->u.blit.dst_x + (uint64_t)c->u.blit.dst_w > (uint64_t)dr->width ||
+                    (uint64_t)c->u.blit.dst_y + (uint64_t)c->u.blit.dst_h > (uint64_t)dr->height ||
+                    (uint64_t)c->u.blit.src_x + (uint64_t)c->u.blit.src_w > (uint64_t)sr->width ||
+                    (uint64_t)c->u.blit.src_y + (uint64_t)c->u.blit.src_h > (uint64_t)sr->height) {
+                    rc = -1;
+                    break;
+                }
                 uint32_t *pb = virgl_reserve(ctx->ctx_id, 22u);
                 if (!pb) { rc = -1; break; }
                 uint32_t filt = c->u.blit.filter_linear ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
@@ -3120,7 +3196,7 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
             }
 
             case IPO_GPU_CMD_READBACK: {
-                vgpu_res_t *r = vgpu_find_res(c->u.readback.res_id, caller_pid, true);
+                vgpu_res_t *r = vgpu_find_res_for_ctx(c->u.readback.res_id, ctx->ctx_id, caller_pid, true);
                 rc = vgpu_readback_res(ctx, r, c->u.readback.x, c->u.readback.y,
                                        c->u.readback.w, c->u.readback.h,
                                        (void *)(uintptr_t)c->u.readback.dst_user_ptr,
@@ -3343,7 +3419,9 @@ static bool vgpu_create_scanout_slot_unlocked(int slot_idx, int width, int heigh
     void *back = vgpu_dma_alloc((size_t)((bsz + 4095u) & ~4095u), &raw);
     if (!back) return false;
 
+    if (s_next_res_id == 0u) s_next_res_id = 1u;
     uint32_t rid = s_next_res_id++;
+    if (s_next_res_id == 0u) s_next_res_id = 1u;
     if (rid == 0u) rid = s_next_res_id++;
     bool created_3d = false;
     if (want_3d && s_virgl_ready) {
@@ -3507,9 +3585,11 @@ static void vgpu_copy_rect_xrgb(uint32_t *dst, int dst_w, const uint32_t *src, i
 
 bool virtio_gpu_scanout_present_xrgb8888(const uint32_t *xrgb, int width, int height,
                                          int stride_pixels, int rx, int ry, int rw, int rh) {
-    if (!s_hw_detected || !s_primary_scanout || !xrgb || width <= 0 || height <= 0) {
+    if (!__atomic_load_n(&s_hw_detected, __ATOMIC_ACQUIRE) || !s_primary_scanout ||
+        !xrgb || width <= 0 || height <= 0) {
         return false;
     }
+    if (stride_pixels > 0 && stride_pixels < width) return false;
     if (s_force_cpu_fallback && vbe_bga_is_available()) {
         return false;
     }
@@ -3545,9 +3625,9 @@ bool virtio_gpu_scanout_present_xrgb8888(const uint32_t *xrgb, int width, int he
         return false;
     }
 
-    /* Wait ONLY when overwriting a ping-pong buffer whose previous fence is still in flight */
+    /* Wait before overwriting a buffer whose previous transfer fence is still in flight */
     vgpu_ctrl_poll_completions();
-    if (!partial_front && s_scanout_slot_fence[slot] != 0u) {
+    if (s_scanout_slot_fence[slot] != 0u) {
         bool fence_live = false;
         for (uint16_t si = 0u; si < s_inflight_cap; si++) {
             if (s_inflight[si].in_use && s_inflight[si].fence_id == s_scanout_slot_fence[slot]) {
@@ -3576,8 +3656,10 @@ bool virtio_gpu_scanout_present_xrgb8888(const uint32_t *xrgb, int width, int he
                   ? (tx + tw) : (s_scanout_prev_rx[slot] + s_scanout_prev_rw[slot]);
         int uy1 = (ty + th) > (s_scanout_prev_ry[slot] + s_scanout_prev_rh[slot])
                   ? (ty + th) : (s_scanout_prev_ry[slot] + s_scanout_prev_rh[slot]);
-        if (ux0 < 0) ux0 = 0; if (uy0 < 0) uy0 = 0;
-        if (ux1 > width) ux1 = width; if (uy1 > height) uy1 = height;
+        if (ux0 < 0) ux0 = 0;
+        if (uy0 < 0) uy0 = 0;
+        if (ux1 > width) ux1 = width;
+        if (uy1 > height) uy1 = height;
         tx = ux0; ty = uy0; tw = ux1 - ux0; th = uy1 - uy0;
     }
     vgpu_copy_rect_xrgb((uint32_t *)sr->backing, width, xrgb, sp, tx, ty, tw, th);
@@ -3726,7 +3808,10 @@ bool virtio_gpu_cursor_set_image(const uint32_t *argb_64x64, uint32_t hot_x, uin
 }
 
 bool virtio_gpu_cursor_move(int32_t x, int32_t y, bool visible) {
-    if (!virtio_gpu_cursor_supported() || s_cursor_res_id == 0u) return false;
+    if (!virtio_gpu_cursor_supported()) return false;
+    vgpu_lock();
+    uint32_t rid = s_cursor_res_id;
+    if (rid == 0u) { vgpu_unlock(); return false; }
     vgpu_update_cursor_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     bool need_update = (visible != s_cursor_visible) || s_cursor_image_dirty;
@@ -3734,13 +3819,14 @@ bool virtio_gpu_cursor_move(int32_t x, int32_t y, bool visible) {
     cmd.pos.scanout_id = 0u;
     cmd.pos.x = (x < 0) ? 0u : (uint32_t)x;
     cmd.pos.y = (y < 0) ? 0u : (uint32_t)y;
-    cmd.resource_id = visible ? s_cursor_res_id : 0u;
+    cmd.resource_id = visible ? rid : 0u;
     cmd.hot_x = s_cursor_hot_x;
     cmd.hot_y = s_cursor_hot_y;
-    if (!vgpu_cursorq_submit(&cmd)) return false;
+    if (!vgpu_cursorq_submit(&cmd)) { vgpu_unlock(); return false; }
     s_cursor_visible = visible;
     if (need_update) s_cursor_image_dirty = false;
     s_stat_cursor_moves++;
+    vgpu_unlock();
     return true;
 }
 
@@ -3906,6 +3992,7 @@ void virtio_gpu_release_window_resource(uint32_t gpu_res_id) {
 void virtio_gpu_get_telemetry(ipo_gpu_telemetry_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    vgpu_lock();
     if (!s_hw_detected || s_force_cpu_fallback) out->backend_mode = 0u;
     else if (s_virgl_ready) out->backend_mode = 2u;
     else out->backend_mode = 1u;
@@ -3920,4 +4007,5 @@ void virtio_gpu_get_telemetry(ipo_gpu_telemetry_t *out) {
     out->inflight_peak    = s_stat_inflight_peak;
     out->timeouts         = s_stat_timeouts;
     out->oom_fallbacks    = s_stat_oom_fallbacks;
+    vgpu_unlock();
 }

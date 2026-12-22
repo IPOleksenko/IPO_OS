@@ -597,7 +597,7 @@ static void bi_mul(udt_bigint_t *out, const udt_bigint_t *a, const udt_bigint_t 
     bi_init(out);
     if (a->oom || b->oom) { out->oom = true; return; }
     if (a->len == 0u || b->len == 0u) return;
-    if (!bi_resize(out, a->len + b->len)) return;
+    if (a->len > SIZE_MAX - b->len || !bi_resize(out, a->len + b->len)) { out->oom = true; return; }
     for (size_t i = 0; i < a->len; i++) {
         uint32_t carry = 0u;
         for (size_t j = 0; j < b->len; j++) {
@@ -618,7 +618,10 @@ static void bi_shl_bits(udt_bigint_t *out, const udt_bigint_t *a, size_t shift) 
     if (a->len == 0u) return;
     size_t byte_sh = shift / 8u;
     size_t bit_sh = shift % 8u;
-    if (!bi_resize(out, a->len + byte_sh + 1u)) return;
+    if (a->len >= SIZE_MAX || byte_sh >= SIZE_MAX - a->len || !bi_resize(out, a->len + byte_sh + 1u)) {
+        out->oom = true;
+        return;
+    }
     uint16_t carry = 0u;
     for (size_t i = 0; i < a->len; i++) {
         uint16_t v = ((uint16_t)a->bytes[i] << bit_sh) | carry;
@@ -886,6 +889,11 @@ static void bf_from_udt(udt_bigfloat_t *f, const udt_val_t *v) {
         return;
     }
     /* Deserialize from cells: [0]=flags, [1..8]=exp2, [9..12]=mant_len, [13..]=mant_bytes */
+    size_t total_bytes = 0u;
+    if (!ipo_size_mul_ok((size_t)v->cell_count, (size_t)v->cell_bytes, &total_bytes) || total_bytes < 13u) {
+        f->is_nan = true;
+        return;
+    }
     const uint8_t *raw = v->cells;
     uint8_t flags = raw[0];
     f->neg = (flags & 1u) != 0u;
@@ -894,6 +902,10 @@ static void bf_from_udt(udt_bigfloat_t *f, const udt_val_t *v) {
     memcpy(&f->exp2, raw + 1u, sizeof(int64_t));
     uint32_t mlen = 0u;
     memcpy(&mlen, raw + 9u, sizeof(uint32_t));
+    if ((size_t)mlen > total_bytes - 13u) {
+        f->is_nan = true;
+        return;
+    }
     if (mlen > 0u && bi_resize(&f->mant, mlen)) {
         memcpy(f->mant.bytes, raw + 13u, mlen);
     }
@@ -1541,8 +1553,13 @@ static udt_val_t udt_compound_arith(udt_val_t *dst, udt_val_t rhs, char op) {
         if (op == '+') bi_add(&br, &ba, &bb);
         else if (op == '-') bi_sub(&br, &ba, &bb);
         else if (op == '*') bi_mul(&br, &ba, &bb);
-        else if (op == '/') bi_divmod(&br, NULL, &ba, &bb);
-        else if (op == '%') bi_divmod(NULL, &br, &ba, &bb);
+        else if (op == '/') {
+            if (bb.len == 0u) { bi_free(&ba); bi_free(&bb); bi_free(&br); return *dst; }
+            bi_divmod(&br, NULL, &ba, &bb);
+        } else if (op == '%') {
+            if (bb.len == 0u) { bi_free(&ba); bi_free(&bb); bi_free(&br); return *dst; }
+            bi_divmod(NULL, &br, &ba, &bb);
+        }
         bi_store_into_udt(dst, &br);
         bi_free(&ba); bi_free(&bb); bi_free(&br);
     }

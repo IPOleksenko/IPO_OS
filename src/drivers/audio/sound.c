@@ -8,8 +8,11 @@
 #include <stddef.h>
 
 static float sound_sinf(float x) {
+    if (!(x >= -1e9f && x <= 1e9f)) return 0.0f;
     const float two_pi = 6.28318530718f;
     const float pi = 3.14159265359f;
+    float q = (float)(int)(x / two_pi);
+    x -= q * two_pi;
     while (x > pi) x -= two_pi;
     while (x < -pi) x += two_pi;
     float x2 = x * x;
@@ -52,12 +55,10 @@ void sound_stop(void) {
 
 void sound_beep(uint32_t frequency, uint32_t duration) {
     sound_play(frequency);
-    
-    volatile uint32_t delay = duration * 1000;
-    while (delay--) {
-        io_wait();
+    uint32_t t0 = timer_millis();
+    while (timer_elapsed_ms(t0) < duration) {
+        __asm__ volatile("pause");
     }
-    
     sound_stop();
 }
 

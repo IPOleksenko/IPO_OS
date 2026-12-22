@@ -39,7 +39,7 @@ syscall_isr_entry:
     pop ebp
     pop edi
     pop esi
-    pop edx
+    add esp, 4
     pop ecx
     pop ebx
     pop gs
@@ -334,7 +334,7 @@ align 4
     pop ebp
     pop edi
     pop esi
-    pop edx
+    add esp, 4
     pop ecx
     pop ebx
     pop gs

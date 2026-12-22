@@ -1,6 +1,7 @@
 #include <driver/input/keyboard.h>
 #include <driver/input/mouse.h>
 #include <driver/input/virtio_input.h>
+#include <driver/usb/usb_xhci.h>
 #include <vga.h>
 #include <ioport.h>
 #include <driver/input/keymap/keymap.h>
@@ -15,6 +16,7 @@
 #include <kernel/smp.h>
 #include <arch/cpu_regs.h>
 #include <memory/kmalloc.h>
+#include <system/timer.h>
 #include <types.h>
 
 #define KEYBOARD_QUEUE_INITIAL 32u
@@ -44,7 +46,7 @@ static spinlock_t s_kbd_hw_lock = {0};
 static spinlock_t s_kbd_poll_lock = {0};
 static bool s_kbd_irq_registered = false;
 
-#define KEYBOARD_QUEUE_MAX 65536u
+static volatile bool s_kbd_decoder_reset_pending = false;
 static spinlock_t s_kbd_queue_lock = {0};
 
 struct keyboard_queue {
@@ -56,7 +58,7 @@ struct keyboard_queue {
 
 static struct keyboard_queue shell_queue = { NULL, 0, 0, 0 };
 static struct keyboard_queue app_queue   = { NULL, 0, 0, 0 };
-static bool keyboard_app_input_mode = false;
+static volatile bool keyboard_app_input_mode = false;
 
 static void keyboard_queue_ensure_init(struct keyboard_queue *queue) {
     if (queue->data == NULL) {
@@ -74,34 +76,50 @@ static uint32_t keyboard_queue_len(const struct keyboard_queue *queue) {
     return (queue->head - queue->tail + queue->cap) % queue->cap;
 }
 
-static void keyboard_queue_push(struct keyboard_queue *queue, uint8_t scancode) {
-    if (scancode == 0x00u) {
-        return;
+/* Pre-grow queue outside irqsave lock so kmalloc never nests under s_kbd_queue_lock */
+static void keyboard_queue_reserve_outside_irq(struct keyboard_queue *queue, uint32_t add_bytes) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_queue_lock);
+    uint32_t cap = queue->cap;
+    uint32_t len = keyboard_queue_len(queue);
+    bool need_grow = (queue->data == NULL || len + add_bytes + 1u >= cap);
+    spin_unlock_irqrestore(&s_kbd_queue_lock, flags);
+    if (!need_grow) return;
+
+    uint32_t new_cap = (cap == 0u) ? KEYBOARD_QUEUE_INITIAL : cap;
+    while (new_cap <= len + add_bytes + 1u && new_cap <= UINT32_MAX / 2u) {
+        new_cap *= 2u;
     }
+    uint8_t *new_data = (uint8_t *)kmalloc(new_cap);
+    if (!new_data) return;
 
-    keyboard_queue_ensure_init(queue);
-    if (queue->data == NULL) return;
-
-    if ((queue->head + 1u) % queue->cap == queue->tail) {
-        uint32_t old_cap = queue->cap;
-        uint32_t new_cap = (old_cap < KEYBOARD_QUEUE_MAX && old_cap <= UINT32_MAX / 2u) ? (old_cap * 2u) : 0u;
-        if (new_cap > KEYBOARD_QUEUE_MAX) new_cap = KEYBOARD_QUEUE_MAX;
-        uint8_t *new_data = (new_cap > old_cap) ? (uint8_t *)kmalloc(new_cap) : NULL;
-        if (new_data == NULL) {
-            queue->tail = (queue->tail + 1u) % old_cap;
-        } else {
-            uint32_t len = keyboard_queue_len(queue);
-            for (uint32_t i = 0; i < len; i++) {
-                new_data[i] = queue->data[(queue->tail + i) % old_cap];
+    flags = spin_lock_irqsave(&s_kbd_queue_lock);
+    if (queue->cap < new_cap) {
+        uint32_t cur_len = keyboard_queue_len(queue);
+        if (cur_len < new_cap) {
+            for (uint32_t i = 0; i < cur_len; i++) {
+                new_data[i] = queue->data[(queue->tail + i) % queue->cap];
             }
-            kfree(queue->data);
+            uint8_t *old = queue->data;
             queue->data = new_data;
-            queue->tail = 0;
-            queue->head = len;
+            queue->tail = 0u;
+            queue->head = cur_len;
             queue->cap  = new_cap;
+            spin_unlock_irqrestore(&s_kbd_queue_lock, flags);
+            if (old) kfree(old);
+            return;
         }
     }
+    spin_unlock_irqrestore(&s_kbd_queue_lock, flags);
+    kfree(new_data);
+}
 
+static void keyboard_queue_push_locked(struct keyboard_queue *queue, uint8_t scancode) {
+    if (scancode == 0x00u || queue->data == NULL || queue->cap == 0u) {
+        return;
+    }
+    if ((queue->head + 1u) % queue->cap == queue->tail) {
+        queue->tail = (queue->tail + 1u) % queue->cap;
+    }
     queue->data[queue->head] = scancode;
     queue->head = (queue->head + 1u) % queue->cap;
 }
@@ -194,9 +212,9 @@ static void kbd_flush_hw_internal(void) {
     s_hw_head = 0u;
     s_hw_tail = 0u;
     s_kbd_wakeup_pending = false;
-    while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
+    for (int guard = 0; guard < 64; guard++) {
         uint8_t status = inb(KBD_STATUS_PORT);
-        if (!(status & KBD_STATUS_OUTPUT_BUFFER)) break;
+        if (status == 0xFFu || !(status & KBD_STATUS_OUTPUT_BUFFER)) break;
         uint8_t data = inb(KBD_DATA_PORT);
         if ((status & 0x20u) == 0u && data != 0x00u) {
             kbd_track_irq_ctrl_byte(data);
@@ -253,9 +271,9 @@ static inline void hw_ring_push_locked(uint8_t status, uint8_t data) {
 }
 
 static void keyboard_capture_hw_locked(void) {
-    while ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u) {
+    for (int guard = 0; guard < 64; guard++) {
         uint8_t status = inb(KBD_STATUS_PORT);
-        if (!(status & KBD_STATUS_OUTPUT_BUFFER)) {
+        if (status == 0xFFu || (status & KBD_STATUS_OUTPUT_BUFFER) == 0u) {
             break;
         }
         uint8_t data = inb(KBD_DATA_PORT);
@@ -276,6 +294,14 @@ void keyboard_inject_hw_byte(uint8_t scancode) {
     spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
 }
 
+void keyboard_inject_hw_pair(uint8_t prefix, uint8_t scancode) {
+    if (prefix == 0x00u && scancode == 0x00u) return;
+    ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    if (prefix != 0x00u) hw_ring_push_locked(KBD_STATUS_OUTPUT_BUFFER, prefix);
+    if (scancode != 0x00u) hw_ring_push_locked(KBD_STATUS_OUTPUT_BUFFER, scancode);
+    spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
+}
+
 bool keyboard_consume_ctrl_c_preempt(void) {
     return __atomic_exchange_n(&s_kbd_ctrl_c_preempt, false, __ATOMIC_SEQ_CST);
 }
@@ -287,16 +313,22 @@ static void keyboard_irq1_handler(uint8_t irq, void *ctx) {
 }
 
 static bool kbd_wait_ibf_clear(void) {
-    for (int i = 0; i < 100000; i++) {
-        if ((inb(KBD_STATUS_PORT) & KBD_STATUS_INPUT_BUFFER) == 0u) return true;
+    uint32_t t0 = timer_millis();
+    while (timer_elapsed_ms(t0) < 50u) {
+        uint8_t st = inb(KBD_STATUS_PORT);
+        if (st == 0xFFu) return false;
+        if ((st & KBD_STATUS_INPUT_BUFFER) == 0u) return true;
         io_wait();
     }
     return false;
 }
 
 static bool kbd_wait_obf_full(uint8_t *out_byte) {
-    for (int i = 0; i < 100000; i++) {
-        if (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
+    uint32_t t0 = timer_millis();
+    while (timer_elapsed_ms(t0) < 50u) {
+        uint8_t st = inb(KBD_STATUS_PORT);
+        if (st == 0xFFu) return false;
+        if (st & KBD_STATUS_OUTPUT_BUFFER) {
             *out_byte = inb(KBD_DATA_PORT);
             return true;
         }
@@ -330,24 +362,32 @@ void keyboard_init(void) {
     s_phys_lalt = false;
     s_phys_ralt = false;
     s_phys_ext_state = 0u;
-    while (inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) {
-        (void)inb(KBD_DATA_PORT);
-        io_wait();
-    }
+    uint8_t st0 = inb(KBD_STATUS_PORT);
+    if (st0 != 0xFFu) {
+        for (int guard = 0; guard < 64; guard++) {
+            uint8_t st = inb(KBD_STATUS_PORT);
+            if (st == 0xFFu || !(st & KBD_STATUS_OUTPUT_BUFFER)) break;
+            (void)inb(KBD_DATA_PORT);
+            io_wait();
+        }
 
-    if (kbd_wait_ibf_clear()) {
-        outb(KBD_CMD_PORT, 0x20u);
-        uint8_t cfg = 0u;
-        if (kbd_wait_obf_full(&cfg)) {
-            cfg |= 0x01u;  /* Enable PS/2 keyboard IRQ1 on OBF */
-            cfg &= ~0x10u; /* Enable keyboard clock */
-            if (kbd_wait_ibf_clear()) {
-                outb(KBD_CMD_PORT, 0x60u);
+        if (kbd_wait_ibf_clear()) {
+            outb(KBD_CMD_PORT, 0x20u);
+            uint8_t cfg = 0u;
+            if (kbd_wait_obf_full(&cfg)) {
+                cfg |= 0x01u;  /* Enable PS/2 keyboard IRQ1 on OBF */
+                cfg &= ~0x10u; /* Enable keyboard clock */
                 if (kbd_wait_ibf_clear()) {
-                    outb(KBD_DATA_PORT, cfg);
+                    outb(KBD_CMD_PORT, 0x60u);
+                    if (kbd_wait_ibf_clear()) {
+                        outb(KBD_DATA_PORT, cfg);
+                        (void)kbd_wait_ibf_clear();
+                    }
                 }
             }
         }
+    } else {
+        serial_printf("[kbd] No 8042 PS/2 controller detected (port 0x64=0xFF).\n");
     }
 
     if (!s_kbd_irq_registered) {
@@ -364,8 +404,9 @@ void keyboard_init(void) {
 
 bool keyboard_has_pending_input(void) {
     ipo_reg_t flags = spin_lock_irqsave(&s_kbd_hw_lock);
+    uint8_t st = inb(KBD_STATUS_PORT);
     bool hw_has = (s_hw_head != s_hw_tail) ||
-                  ((inb(KBD_STATUS_PORT) & KBD_STATUS_OUTPUT_BUFFER) != 0u);
+                  (st != 0xFFu && (st & KBD_STATUS_OUTPUT_BUFFER) != 0u);
     spin_unlock_irqrestore(&s_kbd_hw_lock, flags);
     if (hw_has) return true;
     ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
@@ -385,12 +426,18 @@ bool keyboard_consume_wakeup(void) {
 
 void keyboard_poll(void) {
     virtio_input_poll();
+    usb_xhci_poll();
     if (!vga_is_graphics_mode()) {
         vga_cursor_blink_tick();
     }
+    smp_preempt_disable();
     if (!spin_trylock(&s_kbd_poll_lock)) {
+        smp_preempt_enable();
         keyboard_capture_ps2_hw();
         return;
+    }
+    if (__atomic_exchange_n(&s_kbd_decoder_reset_pending, false, __ATOMIC_ACQ_REL)) {
+        ipo_key_decoder_reset(&s_kbd_decoder);
     }
     ipo_key_event_t kev = {0};
     int pending_ws_step = 0;
@@ -502,10 +549,12 @@ void keyboard_poll(void) {
                     continue;
                 }
 
+                bool app_mode = __atomic_load_n(&keyboard_app_input_mode, __ATOMIC_ACQUIRE);
+                struct keyboard_queue *q = (app_mode || wm_focused) ? &app_queue : &shell_queue;
+                keyboard_queue_reserve_outside_irq(q, kev.raw_len);
                 ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
-                struct keyboard_queue *q = (keyboard_app_input_mode || wm_focused) ? &app_queue : &shell_queue;
                 for (uint32_t bi = 0u; bi < kev.raw_len; bi++) {
-                    keyboard_queue_push(q, kev.raw_bytes[bi]);
+                    keyboard_queue_push_locked(q, kev.raw_bytes[bi]);
                 }
                 spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
             }
@@ -515,6 +564,7 @@ void keyboard_poll(void) {
         kfree(kev.raw_bytes);
     }
     spin_unlock(&s_kbd_poll_lock);
+    smp_preempt_enable();
     if (pending_ws_step != 0) {
         if (smp_get_current_cpu_id() != 0u || wm_is_locked_by_current_cpu() ||
             process_in_process_context() || process_in_ws_switch()) {
@@ -540,8 +590,8 @@ void keyboard_reset_for_ws_switch(void) {
     shell_queue.tail = 0;
     app_queue.head   = 0;
     app_queue.tail   = 0;
-    ipo_key_decoder_reset(&s_kbd_decoder);
     spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
+    __atomic_store_n(&s_kbd_decoder_reset_pending, true, __ATOMIC_RELEASE);
     keyboard_set_held_modifiers(s_phys_lctrl, s_phys_rctrl,
                                 s_phys_lshift, s_phys_rshift,
                                 s_phys_lalt, s_phys_ralt);
@@ -554,8 +604,8 @@ void keyboard_flush_queue(void) {
     shell_queue.tail = 0;
     app_queue.head   = 0;
     app_queue.tail   = 0;
-    ipo_key_decoder_reset(&s_kbd_decoder);
     spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
+    __atomic_store_n(&s_kbd_decoder_reset_pending, true, __ATOMIC_RELEASE);
 }
 
 void keyboard_flush_app_queue(void) {
@@ -568,10 +618,9 @@ void keyboard_flush_app_queue(void) {
 
 void keyboard_set_app_input_mode(bool enabled) {
     if (is_background_batch()) return;
-    if (keyboard_app_input_mode == enabled) {
+    if (__atomic_exchange_n(&keyboard_app_input_mode, enabled, __ATOMIC_ACQ_REL) == enabled) {
         return;
     }
-    keyboard_app_input_mode = enabled;
     if (enabled) {
         keyboard_flush_hardware();
         keyboard_flush_queue();
@@ -584,16 +633,15 @@ void keyboard_set_app_input_mode(bool enabled) {
 }
 
 bool keyboard_is_app_input_mode(void) {
-    return keyboard_app_input_mode;
+    return __atomic_load_n(&keyboard_app_input_mode, __ATOMIC_ACQUIRE);
 }
 
 void keyboard_enqueue_scancode(uint8_t scancode) {
+    bool app_mode = __atomic_load_n(&keyboard_app_input_mode, __ATOMIC_ACQUIRE);
+    struct keyboard_queue *q = app_mode ? &app_queue : &shell_queue;
+    keyboard_queue_reserve_outside_irq(q, 1u);
     ipo_reg_t qflags = spin_lock_irqsave(&s_kbd_queue_lock);
-    if (keyboard_app_input_mode) {
-        keyboard_queue_push(&app_queue, scancode);
-    } else {
-        keyboard_queue_push(&shell_queue, scancode);
-    }
+    keyboard_queue_push_locked(q, scancode);
     spin_unlock_irqrestore(&s_kbd_queue_lock, qflags);
 }
 

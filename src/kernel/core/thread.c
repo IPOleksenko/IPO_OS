@@ -1069,7 +1069,9 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
             return sync_mutex_lock(proc, address, current_thread) ? 0u : (uint32_t)-1;
         }
         if (op == THREAD_SYNC_TIMED_LOCK) {
-            uint64_t dl = timer_nanos() + ((uint64_t)extra * 1000000ULL);
+            uint64_t now_ns = timer_nanos();
+            uint64_t add_ns = (uint64_t)extra * 1000000ULL;
+            uint64_t dl = (add_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + add_ns);
             return sync_mutex_lock_timed(proc, address, current_thread, dl, NULL) ? 0u : (uint32_t)-1;
         }
         ipo_reg_t sflags = spin_lock_irqsave(&s_thread_lock);
@@ -1127,8 +1129,12 @@ static ipo_uarg_t thread_sync_call(process_t *proc, process_thread_t *current_th
             return 0u;
         }
         if (op == THREAD_SYNC_WAIT || op == THREAD_SYNC_TIMED_WAIT) {
-            uint64_t deadline = (op == THREAD_SYNC_TIMED_WAIT)
-                ? (timer_nanos() + ((uint64_t)extra * 1000000ULL)) : 0ULL;
+            uint64_t deadline = 0ULL;
+            if (op == THREAD_SYNC_TIMED_WAIT) {
+                uint64_t now_ns = timer_nanos();
+                uint64_t add_ns = (uint64_t)extra * 1000000ULL;
+                deadline = (add_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + add_ns);
+            }
             while (proc->is_running) {
                 ipo_reg_t sflags = spin_lock_irqsave(&s_thread_lock);
                 thread_sync_slot_t *slot = sync_find(proc, address, THREAD_SYNC_SEMAPHORE);

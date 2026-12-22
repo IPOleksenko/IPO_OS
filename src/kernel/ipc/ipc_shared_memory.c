@@ -526,11 +526,7 @@ static ipo_uarg_t ipc_shm_syscall_dispatch(ipo_uarg_t num, ipo_uarg_t argc,
 ipo_uarg_t ipc_shared_memory_syscall_handler(ipo_uarg_t num, ipo_uarg_t argc,
                                              ipo_uarg_t *argv) {
     if (!ipc_shm_ready) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    size_t args_cnt = (argc > 3u) ? (size_t)argc : 3u;
-    ipo_uarg_t *args = (ipo_uarg_t *)kmalloc(args_cnt * sizeof(ipo_uarg_t));
-    if (!args) return (ipo_uarg_t)(ipo_sarg_t)IPO_IPC_ERR_NO_SPACE;
-    memset(args, 0, args_cnt * sizeof(ipo_uarg_t));
-    ipo_uarg_t res = ipc_shm_syscall_dispatch(num, argc, argv, args);
-    kfree(args);
-    return res;
+    ipo_uarg_t args[3];
+    memset(args, 0, sizeof(args));
+    return ipc_shm_syscall_dispatch(num, argc, argv, args);
 }

@@ -115,10 +115,25 @@ static void wm_get_taskbar_layout(int sw, int sh, wm_taskbar_layout_t *out) {
     out->clock_w = wm_calc_taskbar_clock_w(sw);
     out->clock_x = sw - out->clock_w - 2;
     out->lang_w = 85;
+    int min_lang_x = 54 + out->scroll_w + 4;
     out->lang_x = out->clock_x - out->lang_w - 2;
+    if (out->lang_x < min_lang_x) {
+        int shrink = min_lang_x - out->lang_x;
+        if (out->lang_w > shrink + 20) {
+            out->lang_w -= shrink;
+            out->lang_x = min_lang_x;
+        } else {
+            out->lang_w = 20;
+            out->lang_x = (out->clock_x > 22) ? (out->clock_x - 22) : 0;
+        }
+    }
     out->scroll_r_x = out->lang_x - out->scroll_w - 2;
+    if (out->scroll_r_x < out->scroll_l_x + out->scroll_w) {
+        out->scroll_r_x = out->scroll_l_x + out->scroll_w;
+    }
     out->tabs_x0 = 54;
     out->tabs_x1 = out->scroll_r_x - 2;
+    if (out->tabs_x1 < out->tabs_x0) out->tabs_x1 = out->tabs_x0;
     int span = out->tabs_x1 - out->tabs_x0;
     int gap = 3;
     int min_tab_w = 40;
@@ -357,7 +372,8 @@ static void wm_buf_draw_glyph_impl(uint8_t *buf, uint16_t bw, uint16_t bh,
             uint8_t bit_mask = (uint8_t)(0x80u >> (sx & 7u));
             bool set = false;
             for (size_t sy = sy0; sy < sy1; sy++) {
-                if ((bmp[sy * row_bytes + byte_off] & bit_mask) != 0u) {
+                size_t idx = sy * row_bytes + byte_off;
+                if (idx < glen && (bmp[idx] & bit_mask) != 0u) {
                     set = true;
                     break;
                 }
@@ -674,14 +690,14 @@ static void list_front(wm_window_t *w) {
 
 static uint8_t *wm_get_backbuf(int sw, int sh) {
     if (sw <= 0 || sh <= 0) return NULL;
-    if ((size_t)sw > SIZE_MAX / (size_t)sh) return NULL;
-    size_t need = (size_t)sw * (size_t)sh;
+    size_t need = 0u;
+    if (!ipo_size_mul_ok((size_t)sw, (size_t)sh, &need)) return NULL;
     if (!wm_backbuf || wm_backbuf_cap < need) {
-        if (wm_backbuf) {
-            kfree(wm_backbuf);
-        }
-        wm_backbuf = (uint8_t *)kmalloc(need);
-        wm_backbuf_cap = wm_backbuf ? need : 0;
+        uint8_t *nb = (uint8_t *)kmalloc(need);
+        if (!nb) return wm_backbuf;
+        if (wm_backbuf) kfree(wm_backbuf);
+        wm_backbuf = nb;
+        wm_backbuf_cap = need;
     }
     return wm_backbuf;
 }
@@ -2592,7 +2608,6 @@ static void wm_draw_close_button(uint8_t *bb, int bw, int bh, int x, int y, int 
     uint8_t clr_face      = is_wm ? WIN_CLR_FACE : 7;
     uint8_t clr_hilight   = is_wm ? WIN_CLR_HILIGHT : 15;
     uint8_t clr_shadow    = is_wm ? WIN_CLR_DKSHADOW : 0;
-    uint8_t clr_icon      = is_wm ? WIN_CLR_ACTIVE_TITLE : 1;
     uint8_t clr_text      = is_wm ? WIN_CLR_DKSHADOW : 0;
 
     uint8_t topleft = pressed ? clr_shadow : clr_hilight;
@@ -2786,7 +2801,6 @@ static void draw_taskbar(uint8_t *bb, int bw, int bh) {
     if (!lang_name || lang_name[0] == '\0') {
         lang_name = default_keymap_name;
     }
-    size_t lang_byte_len = strlen(lang_name);
     int vis_chars = 13; /* (85 - 4) / 6 = 13 character cells */
 
     size_t lang_cp_count = wm_utf8_char_count(lang_name);
@@ -3374,7 +3388,21 @@ bool wm_present_direct_hw_1to1(volatile uint8_t *hw_fb,
         for (int y = 0; y < hw_h; y++) {
             volatile uint8_t *drow = hw_fb + (size_t)y * (size_t)hw_w;
             const uint8_t *srow = buf + (size_t)y * (size_t)hw_w;
-            memcpy((void *)drow, srow, (size_t)hw_w);
+            size_t zi = 0u;
+            while (zi < (size_t)hw_w && (((uintptr_t)(drow + zi)) & 3u) != 0u) {
+                drow[zi] = srow[zi];
+                zi++;
+            }
+            while (zi + 4u <= (size_t)hw_w) {
+                uint32_t v;
+                memcpy(&v, srow + zi, 4u);
+                *(volatile uint32_t *)(drow + zi) = v;
+                zi += 4u;
+            }
+            while (zi < (size_t)hw_w) {
+                drow[zi] = srow[zi];
+                zi++;
+            }
         }
         wm_unlock();
         return true;
@@ -3388,12 +3416,26 @@ bool wm_present_direct_hw_1to1(volatile uint8_t *hw_fb,
     for (int y = 0; y < hw_h; y++) {
         volatile uint8_t *drow = hw_fb + (size_t)y * (size_t)hw_w;
         const uint8_t *srow = buf + (size_t)y * (size_t)hw_w;
+        const uint8_t *src_out = srow;
         if (y >= py0 && y < py1) {
             memcpy(s_direct_line, srow, (size_t)hw_w);
             wm_hw_draw_cursor_line(s_direct_line, hw_w, y, hx, hy, sx, sy);
-            memcpy((void *)drow, s_direct_line, (size_t)hw_w);
-        } else {
-            memcpy((void *)drow, srow, (size_t)hw_w);
+            src_out = s_direct_line;
+        }
+        size_t zi = 0u;
+        while (zi < (size_t)hw_w && (((uintptr_t)(drow + zi)) & 3u) != 0u) {
+            drow[zi] = src_out[zi];
+            zi++;
+        }
+        while (zi + 4u <= (size_t)hw_w) {
+            uint32_t v;
+            memcpy(&v, src_out + zi, 4u);
+            *(volatile uint32_t *)(drow + zi) = v;
+            zi += 4u;
+        }
+        while (zi < (size_t)hw_w) {
+            drow[zi] = src_out[zi];
+            zi++;
         }
     }
     wm_unlock();
@@ -3439,21 +3481,26 @@ void wm_on_direct_hw_present(const uint8_t *buf,
 }
 
 static uint32_t *wm_get_backbuf32(int hw_w, int hw_h) {
-    if (hw_w <= 0 || hw_h <= 0 || (size_t)hw_w > SIZE_MAX / (size_t)hw_h) return NULL;
-    size_t px_count = (size_t)hw_w * (size_t)hw_h;
-    if (px_count > SIZE_MAX / sizeof(uint32_t)) return NULL;
-    size_t need = px_count * sizeof(uint32_t);
+    if (hw_w <= 0 || hw_h <= 0) return NULL;
+    size_t px_count = 0u;
+    size_t need = 0u;
+    if (!ipo_size_mul_ok((size_t)hw_w, (size_t)hw_h, &px_count) ||
+        !ipo_size_mul_ok(px_count, sizeof(uint32_t), &need)) {
+        return NULL;
+    }
     if (!s_wm_backbuf32 || s_wm_backbuf32_cap < need) {
+        uint32_t *nb = (uint32_t *)kmalloc(need);
+        if (!nb) return s_wm_backbuf32;
         if (s_wm_backbuf32) kfree(s_wm_backbuf32);
-        s_wm_backbuf32 = (uint32_t *)kmalloc(need);
-        s_wm_backbuf32_cap = s_wm_backbuf32 ? need : 0u;
+        s_wm_backbuf32 = nb;
+        s_wm_backbuf32_cap = need;
     }
     return s_wm_backbuf32;
 }
 
 static inline int wm_log_to_phys_coord(int l, int s, int hw) {
     if (s <= 0) return l;
-    if (l <= 0) return (l * hw) / s;
+    if (l <= 0) return (int)(((int64_t)l * (int64_t)hw) / (int64_t)s);
     return (l * hw + s - 1) / s;
 }
 
@@ -3523,8 +3570,10 @@ static void wm_expand_rect_8to32(const uint8_t *bb8, int sw, int sh,
                                  uint32_t *bb32, int hw_w, int hw_h,
                                  int rx0, int ry0, int rx1, int ry1) {
     if (!bb8 || !bb32 || sw <= 0 || sh <= 0 || hw_w <= 0 || hw_h <= 0) return;
-    if (rx0 < 0) rx0 = 0; if (ry0 < 0) ry0 = 0;
-    if (rx1 > hw_w) rx1 = hw_w; if (ry1 > hw_h) ry1 = hw_h;
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 > hw_w) rx1 = hw_w;
+    if (ry1 > hw_h) ry1 = hw_h;
     if (rx1 <= rx0 || ry1 <= ry0) return;
 
     const uint32_t *pal = vga_gfx_get_palette_xrgb8888();
@@ -3999,6 +4048,7 @@ static void wm_composite_rect32(uint8_t *bb8, uint32_t *bb32,
     if (rx1 <= rx0 || ry1 <= ry0) return;
 
     const uint32_t *pal = vga_gfx_get_palette_xrgb8888();
+    if (!pal) return;
     if (clear_desktop) {
         wm_fill_rect32(bb32, hw_w, hw_h, rx0, ry0, rx1, ry1, pal[WIN_CLR_DESKTOP]);
     }
@@ -4048,13 +4098,13 @@ static void wm_composite_rect32(uint8_t *bb8, uint32_t *bb32,
                     int lw_w = (int)w->w;
                     int lw_h = (int)w->h;
                     for (int y = cy0; y < cy1; y++) {
-                        int sy = ((y - py) * lw_h) / ph;
+                        int sy = (int)(((int64_t)(y - py) * (int64_t)lw_h) / (int64_t)ph);
                         if (sy < 0) sy = 0;
                         if (sy >= lw_h) sy = lw_h - 1;
                         size_t sbase = (size_t)sy * (size_t)lw_w;
                         uint32_t *drow = bb32 + (size_t)y * (size_t)hw_w;
                         for (int x = cx0; x < cx1; x++) {
-                            int sx = ((x - px) * lw_w) / pw;
+                            int sx = (int)(((int64_t)(x - px) * (int64_t)lw_w) / (int64_t)pw);
                             if (sx < 0) sx = 0;
                             if (sx >= lw_w) sx = lw_w - 1;
                             if (!has_mask || w->shape_mask[sbase + (size_t)sx]) {
@@ -4082,22 +4132,20 @@ static inline double wm_aces_curve(double x) {
     return (y < 0.0) ? 0.0 : ((y > 1.0) ? 1.0 : y);
 }
 
-static volatile int s_wm_lut_lock = 0;
+static spinlock_t s_wm_lut_lock = {0};
 
 static void wm_ensure_srgb_lut(void) {
     if (__atomic_load_n(&s_lin_to_srgb12_ready, __ATOMIC_ACQUIRE)) return;
-    while (__atomic_test_and_set(&s_wm_lut_lock, __ATOMIC_ACQUIRE)) {
-        __asm__ volatile("pause" ::: "memory");
-    }
+    ipo_reg_t lfl = spin_lock_irqsave(&s_wm_lut_lock);
     if (s_lin_to_srgb12_ready) {
-        __atomic_clear(&s_wm_lut_lock, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&s_wm_lut_lock, lfl);
         return;
     }
     if (!s_lin_to_srgb12) s_lin_to_srgb12 = (uint8_t *)kmalloc(4097u);
     if (!s_hdr_aces_srgb_lut) s_hdr_aces_srgb_lut = (uint8_t *)kmalloc(32u * 256u);
     if (!s_wm_srgb8_to_lin) s_wm_srgb8_to_lin = (double *)kmalloc(256u * sizeof(double));
     if (!s_lin_to_srgb12 || !s_hdr_aces_srgb_lut || !s_wm_srgb8_to_lin) {
-        __atomic_clear(&s_wm_lut_lock, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&s_wm_lut_lock, lfl);
         return;
     }
     for (int i = 0; i < 256; i++) {
@@ -4107,7 +4155,8 @@ static void wm_ensure_srgb_lut(void) {
         double lin = (double)i / 4096.0;
         double s = ipo_tf_from_linear(IPO_TF_SRGB, lin, 100.0);
         int q = (int)(s * 255.0 + 0.5);
-        if (q < 0) q = 0; if (q > 255) q = 255;
+        if (q < 0) q = 0;
+        if (q > 255) q = 255;
         s_lin_to_srgb12[i] = (uint8_t)q;
     }
     /* Build 32-octave log-HDR ACES+sRGB LUT for IEEE 754 binary64 [2^-16 .. 2^15] */
@@ -4124,7 +4173,7 @@ static void wm_ensure_srgb_lut(void) {
         }
     }
     __atomic_store_n(&s_lin_to_srgb12_ready, true, __ATOMIC_RELEASE);
-    __atomic_clear(&s_wm_lut_lock, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&s_wm_lut_lock, lfl);
 }
 
 static inline uint8_t wm_fast_aces_srgb8_f64_ptr(const double *px) {
@@ -4439,8 +4488,10 @@ static void wm_render_frame32(int sw, int sh, int hw_w, int hw_h,
         if (wm_try_present_3d_compositor(bb32, hw_w, hw_h, max_py, top_fs)) {
             return;
         }
-        if (ux0 < 0) ux0 = 0; if (uy0 < 0) uy0 = 0;
-        if (ux1 > hw_w) ux1 = hw_w; if (uy1 > hw_h) uy1 = hw_h;
+        if (ux0 < 0) ux0 = 0;
+        if (uy0 < 0) uy0 = 0;
+        if (ux1 > hw_w) ux1 = hw_w;
+        if (uy1 > hw_h) uy1 = hw_h;
         bool has_u = (ux1 > ux0 && uy1 > uy0);
         if (has_u) {
             vga_gfx_blit_xrgb8888_rect(bb32, hw_w, hw_h, hw_w, false,
@@ -4594,6 +4645,7 @@ bool wm_present_window_surface(wm_window_t *win, const void *surf_ptr) {
     bool ok = false;
     if (!wm_is_window_valid(win)) goto out_unlock;
 
+    if (surf->width > 0x7FFFFFFFu || surf->height > 0x7FFFFFFFu) goto out_unlock;
     int w = (int)surf->width;
     int h = (int)surf->height;
     size_t px_count = 0u;
@@ -4939,8 +4991,10 @@ static void wm_render_frame(int sw, int sh, int cursor_x, int cursor_y, bool bli
         int max_y8 = top_fs8 ? sh : wm_taskbar_y(sh);
         int wx0 = (int)w->x, wy0 = (int)w->y;
         int wx1 = wx0 + (int)w->w, wy1 = wy0 + (int)w->h;
-        if (wx0 < 0) wx0 = 0; if (wy0 < 0) wy0 = 0;
-        if (wx1 > sw) wx1 = sw; if (wy1 > max_y8) wy1 = max_y8;
+        if (wx0 < 0) wx0 = 0;
+        if (wy0 < 0) wy0 = 0;
+        if (wx1 > sw) wx1 = sw;
+        if (wy1 > max_y8) wy1 = max_y8;
         if (wx1 > wx0 && wy1 > wy0) {
             wm_blit_win8_into_bb8(w, bb, sw, sh, max_y8);
             for (wm_window_t *w2 = w->next; w2; w2 = w2->next) {
@@ -4949,8 +5003,10 @@ static void wm_render_frame(int sw, int sh, int cursor_x, int cursor_y, bool bli
                 wm_blit_win8_into_bb8(w2, bb, sw, sh, max_y8);
                 draw_decorations(w2, bb, sw, sh);
             }
-            if (wx0 < ix0) ix0 = wx0; if (wy0 < iy0) iy0 = wy0;
-            if (wx1 > ix1) ix1 = wx1; if (wy1 > iy1) iy1 = wy1;
+            if (wx0 < ix0) ix0 = wx0;
+            if (wy0 < iy0) iy0 = wy0;
+            if (wx1 > ix1) ix1 = wx1;
+            if (wy1 > iy1) iy1 = wy1;
         }
     }
     if (s_taskbar_dirty) {
@@ -4962,8 +5018,10 @@ static void wm_render_frame(int sw, int sh, int cursor_x, int cursor_y, bool bli
             }
             int tb_y8 = wm_taskbar_y(sh);
             draw_taskbar(bb, sw, sh);
-            if (0 < ix0) ix0 = 0; if (tb_y8 < iy0) iy0 = tb_y8;
-            if (sw > ix1) ix1 = sw; if (sh > iy1) iy1 = sh;
+            if (0 < ix0) ix0 = 0;
+            if (tb_y8 < iy0) iy0 = tb_y8;
+            if (sw > ix1) ix1 = sw;
+            if (sh > iy1) iy1 = sh;
         }
     }
 
@@ -5004,8 +5062,10 @@ static void wm_render_frame(int sw, int sh, int cursor_x, int cursor_y, bool bli
 
     if (use_hw_cur) {
         wm_hw_patch_restore(hw8_fb, hw8_w, hw8_h);
-        if (ix0 < 0) ix0 = 0; if (iy0 < 0) iy0 = 0;
-        if (ix1 > sw) ix1 = sw; if (iy1 > sh) iy1 = sh;
+        if (ix0 < 0) ix0 = 0;
+        if (iy0 < 0) iy0 = 0;
+        if (ix1 > sw) ix1 = sw;
+        if (iy1 > sh) iy1 = sh;
         if (ix1 > ix0 && iy1 > iy0) {
             vga_gfx_blit_hardware_rect(bb, true, sw, sh, ix0, iy0, ix1 - ix0, iy1 - iy0);
         }
@@ -6029,7 +6089,7 @@ void wm_compositor_tick(void) {
                     wm_set_lang_name(cur_lang);
                     s_taskbar_dirty = true;
                 }
-                if (strlen(cur_lang) > 13u || s_tb_tabs_overflow) {
+                if (wm_utf8_char_count(cur_lang) > 13u || s_tb_tabs_overflow) {
                     s_taskbar_dirty = true;
                 }
                 uint32_t mtick = now / 180u;

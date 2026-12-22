@@ -345,8 +345,10 @@ static const void *find_acpi_rsdp_raw(void) {
     /* Scan first 1 KiB of EBDA */
     uint16_t ebda_seg = *(const volatile uint16_t *)0x040E;
     uint32_t ebda_addr = ((uint32_t)ebda_seg) << 4;
-    if (ebda_addr >= 0x80000 && ebda_addr <= 0x9FFFF) {
-        for (uint32_t p = ebda_addr; p < ebda_addr + 1024; p += 16) {
+    if (ebda_addr >= 0x80000u && ebda_addr <= 0x9FFFFu) {
+        uint32_t ebda_end = ebda_addr + 1024u;
+        if (ebda_end > 0xA0000u) ebda_end = 0xA0000u;
+        for (uint32_t p = ebda_addr; p + 20u <= ebda_end; p += 16u) {
             if (memcmp((const void *)(uintptr_t)p, "RSD PTR ", 8) == 0) {
                 if (checksum_calc((const uint8_t *)(uintptr_t)p, 20) == 0) {
                     return (const void *)(uintptr_t)p;
@@ -391,7 +393,8 @@ static bool parse_acpi_madt(void) {
     acpi_sdt_header_init(&rsdt);
     acpi_sdt_header_from_raw(&rsdt, raw_rsdt);
 
-    if (checksum_calc(raw_rsdt, rsdt.length) != 0) {
+    if (rsdt.length < ACPI_SDT_HEADER_HW_SIZE || rsdt.length > 0x00100000u ||
+        checksum_calc(raw_rsdt, rsdt.length) != 0) {
         serial_printf("[smp] Invalid RSDT checksum at 0x%x\n", rsdp.rsdt_addr);
         acpi_sdt_header_free(&rsdt);
         acpi_rsdp_free(&rsdp);
@@ -548,9 +551,9 @@ static bool parse_mp_table(void) {
     serial_printf("[smp] Found MP Floating Pointer at 0x%x\n", (uint32_t)(uintptr_t)raw_mp);
     if (mp.phys_addr != 0) {
         const uint8_t *cfg = (const uint8_t *)(uintptr_t)mp.phys_addr;
-        uint16_t cfg_len = *(const uint16_t *)(cfg + 4);
-        if (memcmp(cfg, "PCMP", 4) == 0 && cfg_len >= 44 &&
-            checksum_calc(cfg, cfg_len) == 0) {
+        if (memcmp(cfg, "PCMP", 4) == 0) {
+            uint16_t cfg_len = *(const uint16_t *)(cfg + 4);
+            if (cfg_len >= 44 && checksum_calc(cfg, cfg_len) == 0) {
             uint16_t count = *(const uint16_t *)(cfg + 34);
             const uint8_t *entry = cfg + 44;
             const uint8_t *cfg_end = cfg + cfg_len;
@@ -579,6 +582,7 @@ static bool parse_mp_table(void) {
                 arch_status.mp_table_fallback = SMP_STATUS_ACTIVE;
                 mp_floating_pointer_free(&mp);
                 return true;
+            }
             }
         }
     }
@@ -1414,7 +1418,8 @@ int smp_wait_task(uint32_t task_id, uint32_t timeout_ms, smp_task_result_t *out_
     if (!target) return SMP_ERR_NOT_FOUND;
 
     uint32_t self_id = smp_get_current_cpu_id();
-    uint32_t loops = (timeout_ms == 0u) ? 500000u : (timeout_ms * 2000u);
+    uint32_t loops = (timeout_ms == 0u) ? 500000u
+                   : ((timeout_ms > UINT32_MAX / 2000u) ? UINT32_MAX : (timeout_ms * 2000u));
     while (__atomic_load_n(&target->state, __ATOMIC_ACQUIRE) != SMP_TASK_STATE_COMPLETED) {
         if (target->assigned_cpu == self_id) {
             smp_execute_queued_work_for_cpu(self_id);

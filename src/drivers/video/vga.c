@@ -1,6 +1,7 @@
 #include <vga.h>
 #include <vga_gfx.h>
 #include <arch/cpu_regs.h>
+#include <kernel/smp.h>
 #include <driver/vbe_bga.h>
 #include <driver/virtio_gpu.h>
 #include <ioport.h>
@@ -83,6 +84,16 @@ void vga_probe_text_hardware(void) {
     /* Only sample text-mode geometry while hardware is in alphanumeric mode */
     if (gc6 == 0xFFu || (gc6 & 0x01u) != 0u || vbe_bga_is_enabled() ||
         (!vbe_bga_is_primary_active() && virtio_gpu_scanout_has_display())) {
+        if (s_vga_hw_width == 0u) {
+            s_vga_hw_width = 80u;
+            s_vga_hw_height = 25u;
+            s_vga_hw_vram_addr = 0xB8000u;
+            s_vga_hw_char_width = 9u;
+            s_vga_hw_char_height = 16u;
+            s_vga_hw_pixel_width = 720u;
+            s_vga_hw_pixel_height = 400u;
+            s_vga_hw_probed = true;
+        }
         return;
     }
 
@@ -133,14 +144,29 @@ void vga_probe_text_hardware(void) {
     uint32_t pixel_w = (uint32_t)cols * char_w;
     uint32_t pixel_h = (uint32_t)rows * char_h;
 
-    if (cols > 0u && rows > 0u && aperture != 0u) {
+    if (cols >= 40u && rows >= 12u && char_h >= 8u &&
+        pixel_w >= 320u && pixel_h >= 200u && aperture != 0u) {
+        uint32_t vram_off = (uint32_t)start_cell * 2u;
+        uint32_t ap_size = (aperture == 0xA0000u) ? 0x10000u : 0x8000u;
+        uint32_t frame_bytes = (uint32_t)cols * (uint32_t)rows * 2u;
+        if (vram_off + frame_bytes > ap_size) vram_off = 0u;
         s_vga_hw_width = cols;
         s_vga_hw_height = rows;
-        s_vga_hw_vram_addr = aperture + (uint32_t)start_cell * 2u;
+        s_vga_hw_vram_addr = aperture + vram_off;
         s_vga_hw_char_width = (uint8_t)char_w;
         s_vga_hw_char_height = (uint8_t)char_h;
         s_vga_hw_pixel_width = (uint16_t)pixel_w;
         s_vga_hw_pixel_height = (uint16_t)pixel_h;
+        s_vga_hw_probed = true;
+    } else if (s_vga_hw_width == 0u) {
+        /* Fallback to standard 80x25 text defaults if CRTC registers are uninitialized */
+        s_vga_hw_width = 80u;
+        s_vga_hw_height = 25u;
+        s_vga_hw_vram_addr = 0xB8000u;
+        s_vga_hw_char_width = 9u;
+        s_vga_hw_char_height = 16u;
+        s_vga_hw_pixel_width = 720u;
+        s_vga_hw_pixel_height = 400u;
         s_vga_hw_probed = true;
     }
 }
@@ -261,7 +287,9 @@ static void vga_update_cursor_glyph(uint8_t src_char, bool right_edge) {
     size_t total_bytes = 0u;
     if (!ipo_size_mul_ok(row_bytes, gh, &total_bytes) || total_bytes == 0u) return;
 
-    uint8_t *cursor_glyph = vga_ensure_cursor_glyph_buf(total_bytes);
+    /* Avoid calling krealloc() under IRQ-off cursor paths; use pre-grown buffer only when already big enough */
+    uint8_t *cursor_glyph = (s_cursor_glyph_buf && s_cursor_glyph_cap >= total_bytes)
+                            ? s_cursor_glyph_buf : NULL;
     if (!cursor_glyph) return;
 
     if (src && src_len > 0u) {
@@ -346,6 +374,7 @@ static void vga_cursor_draw_locked(void) {
 }
 
 void vga_set_cursor(uint16_t offset) {
+    (void)vga_ensure_cursor_glyph_buf(vga_font_get_glyph_bytes());
     ipo_reg_t flags = arch_irq_save_regs();
     uint16_t max_cells = (uint16_t)(VGA_WIDTH * VGA_HEIGHT);
     if (max_cells > 0 && offset >= max_cells) {
@@ -393,6 +422,7 @@ void vga_set_cursor(uint16_t offset) {
 }
 
 void vga_show_cursor(void) {
+    (void)vga_ensure_cursor_glyph_buf(vga_font_get_glyph_bytes());
     ipo_reg_t flags = arch_irq_save_regs();
     if (vga_is_graphics_mode()) {
         cursor_is_visible = true;
@@ -425,6 +455,8 @@ void vga_hide_cursor(void) {
 }
 
 void vga_cursor_reset(void) {
+    /* Pre-allocate cursor glyph scratch buffer outside IRQ-off section */
+    (void)vga_ensure_cursor_glyph_buf(vga_font_get_glyph_bytes());
     ipo_reg_t flags = arch_irq_save_regs();
     if (vga_is_graphics_mode()) {
         arch_irq_restore_regs(flags);
@@ -513,8 +545,11 @@ void vga_clear(enum vga_color fg, enum vga_color bg, bool show_cursor, int curso
 }
 
 uint16_t vga_get_cursor_position(void) {
+    ipo_reg_t flags = arch_irq_save_regs();
     if (vga_is_graphics_mode() || s_cursor_hw_synced) {
-        return cursor_hw_offset;
+        uint16_t ret = cursor_hw_offset;
+        arch_irq_restore_regs(flags);
+        return ret;
     }
     uint16_t crtc_idx = vga_get_crtc_port();
     uint16_t crtc_dat = (uint16_t)(crtc_idx + 1u);
@@ -526,7 +561,9 @@ uint16_t vga_get_cursor_position(void) {
         cursor_hw_offset = pos;
     }
     s_cursor_hw_synced = true;
-    return cursor_hw_offset;
+    uint16_t ret = cursor_hw_offset;
+    arch_irq_restore_regs(flags);
+    return ret;
 }
 
 bool vga_is_cursor_visible(void) {
@@ -553,6 +590,7 @@ uint16_t vga_decrement_cursor_position(void) {
 }
 
 void vga_sanitize_text_vram(void) {
+    ipo_reg_t flags = arch_irq_save_regs();
     volatile uint16_t *vga = VGA_MEMORY;
     for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++) {
         uint16_t entry = vga[i];
@@ -569,4 +607,5 @@ void vga_sanitize_text_vram(void) {
             vga[i] = ((uint16_t)attr << 8) | ' ';
         }
     }
+    arch_irq_restore_regs(flags);
 }

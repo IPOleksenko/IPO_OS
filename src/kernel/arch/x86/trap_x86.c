@@ -568,6 +568,12 @@ void cpu_page_fault_task_handler(uint32_t error_code) {
     cpu_exception_tables_t *tables =
         (cpu_id < cpu_exception_table_count) ? &cpu_exception_tables[cpu_id] : NULL;
 
+    if (tables && (error_code & 1u) == 0u &&
+        address_space_handle_dontneed_fault((uint64_t)cr2, error_code)) {
+        tables->current_tss.cr3 = tables->page_fault_tss.cr3;
+        return;
+    }
+
     if (tables &&
         address_space_handle_trampoline_fault(cr2, error_code, tables->current_tss.esp)) {
         tables->current_tss.cr3 = tables->page_fault_tss.cr3;
@@ -769,7 +775,7 @@ ipo_sarg_t ipo_syscall(ipo_uarg_t num, ipo_uarg_t argc, ipo_uarg_t *argv) {
         "int $0x80"
         : "=a"(ret)
         : "a"(num), "b"(argc), "c"(argv)
-        : "memory"
+        : "edx", "memory"
     );
     return ret;
 }

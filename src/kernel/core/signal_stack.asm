@@ -41,6 +41,7 @@ ipo_signal_call_on_stack:
 
     mov esp, [ebp + 24]
     and esp, 0xFFFFFFF0
+    sub esp, 4
     push dword [ebp + 20]
     push dword [ebp + 16]
     push dword [ebp + 12]

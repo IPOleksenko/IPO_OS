@@ -4,6 +4,8 @@
 #include <kernel/smp.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
+#include <memory/address_space.h>
+#include <system/timer.h>
 #include <ioport.h>
 #include <stdio.h>
 #include <string.h>
@@ -109,13 +111,17 @@ typedef struct {
     uint32_t port_idx;
     void    *meta_va;
     uint64_t meta_phys;
+    uint32_t sector_size;
+    uint64_t native_sectors;
     uint64_t total_sectors;
+    bool     lba48;
     spinlock_t lock;
 } ahci_port_dev_t;
 
 static ahci_port_dev_t *s_ahci_devs = NULL;
 static uint32_t s_ahci_count = 0u;
 static uint32_t s_ahci_cap = 0u;
+static bool s_ahci_initialized = false;
 
 static inline uint32_t ahci_read32(volatile uint8_t *base, uint32_t off) {
     return *(volatile uint32_t *)(base + off);
@@ -129,18 +135,21 @@ static bool ahci_stop_cmd(volatile uint8_t *port) {
     uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
     cmd &= ~(AHCI_CMD_ST | AHCI_CMD_FRE);
     ahci_write32(port, AHCI_PORT_CMD, cmd);
-    for (uint32_t i = 0; i < 200000u; i++) {
+    uint32_t start = timer_millis();
+    for (uint32_t i = 0; ; i++) {
         uint32_t c = ahci_read32(port, AHCI_PORT_CMD);
         if ((c & (AHCI_CMD_FR | AHCI_CMD_CR)) == 0u) return true;
-        io_wait();
+        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - start) >= 500u) return false;
+        __asm__ volatile("pause");
     }
-    return false;
 }
 
 static void ahci_start_cmd(volatile uint8_t *port) {
-    for (uint32_t i = 0; i < 200000u; i++) {
+    uint32_t start = timer_millis();
+    for (uint32_t i = 0; ; i++) {
         if ((ahci_read32(port, AHCI_PORT_CMD) & AHCI_CMD_CR) == 0u) break;
-        io_wait();
+        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - start) >= 500u) break;
+        __asm__ volatile("pause");
     }
     uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
     cmd |= AHCI_CMD_SUD | AHCI_CMD_POD | AHCI_CMD_ICC_ACTIVE | AHCI_CMD_FRE | AHCI_CMD_ST;
@@ -213,11 +222,12 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
                           size_t prdt_count, bool is_write, bool use_lba_mode) {
     volatile uint8_t *port = dev->port;
 
-    for (uint32_t i = 0; i < 500000u; i++) {
+    uint32_t tfd_start = timer_millis();
+    for (uint32_t i = 0; ; i++) {
         uint32_t tfd = ahci_read32(port, AHCI_PORT_TFD);
         if ((tfd & 0x88u) == 0u) break;
-        if (i == 499999u) return false;
-        io_wait();
+        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - tfd_start) >= 1000u) return false;
+        __asm__ volatile("pause");
     }
 
     ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
@@ -230,15 +240,13 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
     size_t need_bytes = 0x80u + prdt_count * sizeof(ahci_prdt_t);
     if (need_bytes > tbl_max) {
         if (prdt_count > 65535u) return false;
-        dyn_tbl_raw = (uint8_t *)kmalloc(need_bytes + 128u);
+        dyn_tbl_raw = (uint8_t *)memory_pages_alloc_contiguous(need_bytes, 128u);
         if (!dyn_tbl_raw) return false;
-        uintptr_t aligned = ((uintptr_t)dyn_tbl_raw + 127u) & ~(uintptr_t)127u;
-        tbl_va = (uint8_t *)aligned;
+        tbl_va = dyn_tbl_raw;
         tbl_max = need_bytes;
-        uint64_t p_check = 0ULL;
-        size_t p_len = 0u;
-        if (!block_dev_next_phys_run(tbl_va, 0u, need_bytes, true, &p_check, &p_len) || p_len < need_bytes) {
-            kfree(dyn_tbl_raw);
+        uint64_t p_check = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)tbl_va, true);
+        if (p_check == 0ULL) {
+            memory_page_free(dyn_tbl_raw);
             return false;
         }
         tbl_phys = p_check;
@@ -285,10 +293,13 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
 
     bool ok = false;
     bool timed_out = true;
-    for (uint32_t i = 0; i < 40000000u; i++) {
+    uint32_t cmd_start = timer_millis();
+    for (uint32_t i = 0; ; i++) {
         uint32_t ci = ahci_read32(port, AHCI_PORT_CI);
         uint32_t is = ahci_read32(port, AHCI_PORT_IS);
-        if ((is & (1u << 30)) != 0u) {
+        /* TFES(30) | HBFS(29) | HBDS(28) | IFS(27) | INFS(26) | OFS(24) */
+        if ((is & 0x7D000000u) != 0u) {
+            ahci_write32(port, AHCI_PORT_SERR, 0xFFFFFFFFu);
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
             ok = false;
             timed_out = false;
@@ -297,29 +308,43 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
         if ((ci & 1u) == 0u) {
             uint32_t tfd = ahci_read32(port, AHCI_PORT_TFD);
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
-            ok = (tfd & 0x01u) == 0u;
+            ok = (tfd & 0x21u) == 0u;
             timed_out = false;
             break;
         }
-        io_wait();
+        if ((i & 0x3FFu) == 0u && (uint32_t)(timer_millis() - cmd_start) >= 15000u) break;
+        __asm__ volatile("pause");
     }
     if (timed_out) {
-        /* Stop port before returning so caller never frees live DMA/bounce buffers under HBA */
         uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
-        ahci_write32(port, AHCI_PORT_CMD, cmd & ~1u);
-        for (uint32_t i = 0; i < 100000u; i++) {
-            if ((ahci_read32(port, AHCI_PORT_CMD) & (1u << 15)) == 0u) break;
-            io_wait();
+        ahci_write32(port, AHCI_PORT_CMD, cmd & ~AHCI_CMD_ST);
+        uint32_t st_t = timer_millis();
+        bool cr_stopped = false;
+        for (uint32_t i = 0; ; i++) {
+            if ((ahci_read32(port, AHCI_PORT_CMD) & AHCI_CMD_CR) == 0u) { cr_stopped = true; break; }
+            if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - st_t) >= 500u) break;
+            __asm__ volatile("pause");
         }
+        ahci_write32(port, AHCI_PORT_SERR, 0xFFFFFFFFu);
         ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
-        ahci_write32(port, AHCI_PORT_CMD, cmd | 1u);
+        if (cr_stopped) {
+            ahci_write32(port, AHCI_PORT_CMD, cmd | AHCI_CMD_ST);
+        } else {
+            return false; /* Quarantine dyn_tbl_raw if HBA refused to stop CR */
+        }
     }
-    if (dyn_tbl_raw) kfree(dyn_tbl_raw);
+    if (dyn_tbl_raw) {
+        size_t pg_cnt = (need_bytes + 4095u) / 4096u;
+        for (size_t k = 0u; k < pg_cnt; k++) {
+            memory_page_free(dyn_tbl_raw + k * 4096u);
+        }
+    }
     return ok;
 }
 
-static size_t ahci_build_prdt(const void *buf, size_t max_bytes, bool require_writable,
-                              ahci_prdt_t **out_prdt, size_t *out_mapped_bytes) {
+static size_t ahci_build_prdt(const void *buf, size_t max_bytes, size_t sector_size,
+                              bool require_writable, ahci_prdt_t **out_prdt, size_t *out_mapped_bytes) {
+    if (sector_size < 512u) sector_size = 512u;
     ahci_prdt_t *arr = NULL;
     size_t cnt = 0u, cap = 0u;
     size_t off = 0u;
@@ -350,7 +375,7 @@ static size_t ahci_build_prdt(const void *buf, size_t max_bytes, bool require_wr
         off += roff;
         if (roff < run) break;
     }
-    size_t aligned = (off / 512u) * 512u;
+    size_t aligned = (off / sector_size) * sector_size;
     if (aligned == 0u || cnt == 0u) {
         if (arr) kfree(arr);
         *out_prdt = NULL;
@@ -381,6 +406,72 @@ static size_t ahci_build_prdt(const void *buf, size_t max_bytes, bool require_wr
     return cnt;
 }
 
+static bool ahci_rw_native_locked(ahci_port_dev_t *dev, uint64_t nat_lba, uint64_t nat_count,
+                                  uint8_t *ptr, bool is_write) {
+    uint32_t sec_sz = dev->sector_size ? dev->sector_size : 512u;
+    uint64_t rem = nat_count;
+    uint64_t cur_lba = nat_lba;
+    while (rem > 0ULL) {
+        uint64_t hw_secs = (rem > 65536ULL) ? 65536ULL : rem;
+        uint64_t wanted64 = hw_secs * (uint64_t)sec_sz;
+        size_t max_bytes = (wanted64 > (uint64_t)SIZE_MAX)
+            ? ((SIZE_MAX / sec_sz) * sec_sz) : (size_t)wanted64;
+        if (max_bytes < sec_sz) return false;
+
+        ahci_prdt_t *prdt = NULL;
+        size_t prdt_cnt = 0u, xfer_bytes = 0u;
+        uint8_t *bounce = NULL;
+
+        if (((uintptr_t)ptr & 1u) == 0u) {
+            prdt_cnt = ahci_build_prdt(ptr, max_bytes, sec_sz, !is_write, &prdt, &xfer_bytes);
+        }
+        if (prdt_cnt == 0u) {
+            size_t b_try = max_bytes;
+            while (b_try >= sec_sz) {
+                bounce = (uint8_t *)kmalloc(b_try);
+                if (bounce) {
+                    prdt_cnt = ahci_build_prdt(bounce, b_try, sec_sz, true, &prdt, &xfer_bytes);
+                    if (prdt_cnt > 0u) break;
+                    kfree(bounce);
+                    bounce = NULL;
+                }
+                if (b_try == sec_sz) break;
+                b_try = ((b_try / (2u * sec_sz)) * sec_sz);
+                if (b_try < sec_sz) b_try = sec_sz;
+            }
+            if (!bounce || prdt_cnt == 0u || xfer_bytes < sec_sz) {
+                if (prdt) kfree(prdt);
+                if (bounce) kfree(bounce);
+                return false;
+            }
+            if (is_write) memcpy(bounce, ptr, xfer_bytes);
+        }
+
+        uint32_t done_secs = (uint32_t)(xfer_bytes / sec_sz);
+        uint8_t rw_cmd;
+        if (dev->lba48) {
+            rw_cmd = is_write ? AHCI_ATA_WRITE_EXT : AHCI_ATA_READ_EXT;
+        } else {
+            if (cur_lba >= 0x10000000ULL || done_secs > 256u) {
+                kfree(prdt);
+                if (bounce) kfree(bounce);
+                return false;
+            }
+            rw_cmd = is_write ? 0xCAu : 0xC8u; /* WRITE/READ DMA (LBA28) */
+        }
+        bool ok = ahci_exec_cmd(dev, rw_cmd,
+                                cur_lba, done_secs, prdt, prdt_cnt, is_write, true);
+        kfree(prdt);
+        if (ok && bounce && !is_write) memcpy(ptr, bounce, xfer_bytes);
+        if (bounce) kfree(bounce);
+        if (!ok) return false;
+        ptr += xfer_bytes;
+        cur_lba += done_secs;
+        rem -= done_secs;
+    }
+    return true;
+}
+
 static bool ahci_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf, bool is_write) {
     if (!bdev || !buf || count == 0ULL) return false;
     uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
@@ -388,71 +479,53 @@ static bool ahci_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, 
     ahci_port_dev_t *dev = &s_ahci_devs[idx];
     if (count > dev->total_sectors || lba > dev->total_sectors - count) return false;
 
+    uint32_t sec_sz = dev->sector_size ? dev->sector_size : 512u;
+    uint32_t ratio = sec_sz / 512u;
     uint8_t *ptr = (uint8_t *)buf;
     uint64_t rem = count;
     uint64_t cur_lba = lba;
+    bool ok = true;
 
     spin_lock_nopreempt(&dev->lock);
-    while (rem > 0ULL) {
-        uint64_t hw_secs = (rem > 65536ULL) ? 65536ULL : rem;
-        uint64_t wanted64 = hw_secs * 512ULL;
-        size_t max_bytes = (wanted64 > (uint64_t)SIZE_MAX)
-            ? ((SIZE_MAX / 512u) * 512u) : (size_t)wanted64;
-        if (max_bytes < 512u) {
+    if (ratio == 1u) {
+        ok = ahci_rw_native_locked(dev, cur_lba, rem, ptr, is_write);
+    } else {
+        uint8_t *tmp = (uint8_t *)kmalloc(sec_sz);
+        if (!tmp) {
             spin_unlock_nopreempt(&dev->lock);
             return false;
         }
-
-        ahci_prdt_t *prdt = NULL;
-        size_t prdt_cnt = 0u, xfer_bytes = 0u;
-        uint8_t *bounce = NULL;
-
-        if (((uintptr_t)ptr & 1u) == 0u) {
-            prdt_cnt = ahci_build_prdt(ptr, max_bytes, !is_write, &prdt, &xfer_bytes);
-        }
-        if (prdt_cnt == 0u) {
-            size_t b_try = max_bytes;
-            while (b_try >= 512u) {
-                bounce = (uint8_t *)kmalloc(b_try);
-                if (bounce) {
-                    prdt_cnt = ahci_build_prdt(bounce, b_try, true, &prdt, &xfer_bytes);
-                    if (prdt_cnt > 0u) break;
-                    kfree(bounce);
-                    bounce = NULL;
+        while (rem > 0ULL) {
+            uint64_t nat = cur_lba / (uint64_t)ratio;
+            uint64_t sub = cur_lba % (uint64_t)ratio;
+            if (sub == 0ULL && rem >= (uint64_t)ratio) {
+                uint64_t nat_req = rem / (uint64_t)ratio;
+                if (!ahci_rw_native_locked(dev, nat, nat_req, ptr, is_write)) { ok = false; break; }
+                uint64_t vdone = nat_req * (uint64_t)ratio;
+                ptr += (size_t)vdone * 512u;
+                cur_lba += vdone;
+                rem -= vdone;
+            } else {
+                uint64_t slices = (uint64_t)ratio - sub;
+                if (slices > rem) slices = rem;
+                if (!ahci_rw_native_locked(dev, nat, 1u, tmp, false)) { ok = false; break; }
+                size_t boff = (size_t)sub * 512u;
+                size_t blen = (size_t)slices * 512u;
+                if (is_write) {
+                    memcpy(tmp + boff, ptr, blen);
+                    if (!ahci_rw_native_locked(dev, nat, 1u, tmp, true)) { ok = false; break; }
+                } else {
+                    memcpy(ptr, tmp + boff, blen);
                 }
-                if (b_try == 512u) break;
-                b_try = ((b_try / 1024u) * 512u);
-                if (b_try < 512u) b_try = 512u;
-            }
-            if (!bounce || prdt_cnt == 0u || xfer_bytes < 512u) {
-                if (prdt) kfree(prdt);
-                if (bounce) kfree(bounce);
-                spin_unlock_nopreempt(&dev->lock);
-                return false;
-            }
-            if (is_write) {
-                memcpy(bounce, ptr, xfer_bytes);
+                ptr += blen;
+                cur_lba += slices;
+                rem -= slices;
             }
         }
-
-        uint32_t done_secs = (uint32_t)(xfer_bytes / 512u);
-        bool ok = ahci_exec_cmd(dev, is_write ? AHCI_ATA_WRITE_EXT : AHCI_ATA_READ_EXT,
-                                cur_lba, done_secs, prdt, prdt_cnt, is_write, true);
-        kfree(prdt);
-        if (ok && bounce && !is_write) {
-            memcpy(ptr, bounce, xfer_bytes);
-        }
-        if (bounce) kfree(bounce);
-        if (!ok) {
-            spin_unlock_nopreempt(&dev->lock);
-            return false;
-        }
-        ptr += xfer_bytes;
-        cur_lba += done_secs;
-        rem -= done_secs;
+        kfree(tmp);
     }
     spin_unlock_nopreempt(&dev->lock);
-    return true;
+    return ok;
 }
 
 static bool ahci_bdev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf) {
@@ -469,7 +542,7 @@ static bool ahci_bdev_flush(block_device_t *bdev) {
     if (idx >= s_ahci_count) return false;
     ahci_port_dev_t *dev = &s_ahci_devs[idx];
     spin_lock_nopreempt(&dev->lock);
-    uint8_t cmd = (dev->total_sectors > 0x0FFFFFFFULL) ? AHCI_ATA_FLUSH_EXT : AHCI_ATA_FLUSH;
+    uint8_t cmd = dev->lba48 ? AHCI_ATA_FLUSH_EXT : AHCI_ATA_FLUSH;
     bool ok = ahci_exec_cmd(dev, cmd, 0ULL, 0u, NULL, 0u, false, true);
     spin_unlock_nopreempt(&dev->lock);
     return ok;
@@ -483,6 +556,8 @@ static const block_device_ops_t s_ahci_ops = {
 };
 
 void ahci_init(void) {
+    if (__atomic_load_n(&s_ahci_initialized, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_ahci_initialized, true, __ATOMIC_RELEASE);
     if (pci_get_count() == 0u) pci_scan_all(NULL, NULL);
     uint32_t pcnt = pci_get_count();
 
@@ -492,21 +567,27 @@ void ahci_init(void) {
 
         uint64_t abar_phys = pci_get_bar_addr(pdev, 5u);
         if (abar_phys == 0ULL || pci_bar_is_io(pdev, 5u)) continue;
+        uint64_t abar_sz = pci_get_bar_size(pdev, 5u);
+        if (abar_sz < 0x1100ULL) abar_sz = 0x1100ULL;
         pci_enable_bus_mastering(pdev);
 
-        volatile uint8_t *abar = (volatile uint8_t *)pci_map_bar(abar_phys, 0x1100u);
+        volatile uint8_t *abar = (volatile uint8_t *)pci_map_bar(abar_phys, (size_t)abar_sz);
         if (!abar) continue;
 
         if (ahci_read32(abar, AHCI_HBA_CAP2) & 1u) {
             ahci_write32(abar, AHCI_HBA_BOHC, ahci_read32(abar, AHCI_HBA_BOHC) | 0x02u);
-            for (uint32_t t = 0u; t < 25000u; t++) {
-                if ((ahci_read32(abar, AHCI_HBA_BOHC) & 0x01u) == 0u) break;
-                io_wait();
+            uint32_t ho_start = timer_millis();
+            for (uint32_t t = 0u; ; t++) {
+                uint32_t bohc = ahci_read32(abar, AHCI_HBA_BOHC);
+                if ((bohc & 0x01u) == 0u && (bohc & 0x10u) == 0u) break;
+                if ((t & 0xFFu) == 0u && (uint32_t)(timer_millis() - ho_start) >= 2000u) break;
+                __asm__ volatile("pause");
             }
         }
         ahci_write32(abar, AHCI_HBA_GHC, ahci_read32(abar, AHCI_HBA_GHC) | AHCI_GHC_AE);
 
         uint32_t cap = ahci_read32(abar, AHCI_HBA_CAP);
+        bool cap_s64a = (cap & (1u << 31)) != 0u;
         uint32_t max_ports = (cap & 0x1Fu) + 1u;
         uint32_t pi = ahci_read32(abar, AHCI_HBA_PI);
 
@@ -531,7 +612,12 @@ void ahci_init(void) {
             memset(meta_va, 0, 4096u);
             memset(probe_buf, 0, 512u);
 
-            uint64_t meta_phys = (uint64_t)(uintptr_t)meta_va;
+            uint64_t meta_phys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)meta_va, true);
+            if (meta_phys == 0ULL || (!cap_s64a && (meta_phys >> 32) != 0ULL)) {
+                memory_page_free(meta_va);
+                kfree(probe_buf);
+                continue;
+            }
 
             ahci_write32(port, AHCI_PORT_CLB, (uint32_t)meta_phys);
             ahci_write32(port, AHCI_PORT_CLBU, (uint32_t)(meta_phys >> 32));
@@ -546,7 +632,9 @@ void ahci_init(void) {
                 uint32_t nc = s_ahci_cap ? (s_ahci_cap * 2u) : 4u;
                 ahci_port_dev_t *na = (ahci_port_dev_t *)krealloc(s_ahci_devs, (size_t)nc * sizeof(ahci_port_dev_t));
                 if (!na) {
-                    memory_page_free(meta_va);
+                    if (ahci_stop_cmd(port)) {
+                        memory_page_free(meta_va);
+                    }
                     kfree(probe_buf);
                     continue;
                 }
@@ -566,7 +654,7 @@ void ahci_init(void) {
 
             ahci_prdt_t *id_prdt = NULL;
             size_t id_bytes = 0u;
-            size_t id_pcnt = ahci_build_prdt(probe_buf, 512u, true, &id_prdt, &id_bytes);
+            size_t id_pcnt = ahci_build_prdt(probe_buf, 512u, 512u, true, &id_prdt, &id_bytes);
             bool id_ok = (id_pcnt > 0u && id_bytes == 512u &&
                           ahci_exec_cmd(d, AHCI_ATA_IDENTIFY, 0ULL, 1u, id_prdt, id_pcnt, false, false));
             if (id_prdt) kfree(id_prdt);
@@ -578,32 +666,55 @@ void ahci_init(void) {
             }
 
             const uint16_t *idw = (const uint16_t *)probe_buf;
-            uint64_t sectors = 0ULL;
-            if (idw[83] & (1u << 10)) {
-                sectors = (uint64_t)idw[100] |
-                          ((uint64_t)idw[101] << 16) |
-                          ((uint64_t)idw[102] << 32) |
-                          ((uint64_t)idw[103] << 48);
-            } else {
-                sectors = (uint64_t)idw[60] | ((uint64_t)idw[61] << 16);
+            uint32_t sec_sz = 512u;
+            if ((idw[106] & 0xC000u) == 0x4000u && (idw[106] & (1u << 12)) != 0u) {
+                uint32_t words = (uint32_t)idw[117] | ((uint32_t)idw[118] << 16);
+                if (words >= 256u && words <= 2048u) sec_sz = words * 2u;
             }
-            if (sectors == 0ULL) {
+            if (sec_sz != 512u && sec_sz != 1024u && sec_sz != 2048u && sec_sz != 4096u) {
+                serial_printf("[ahci] Skipping port %u: unsupported logical sector size %u\n", p, sec_sz);
                 ahci_stop_cmd(port);
                 memory_page_free(meta_va);
                 kfree(probe_buf);
                 continue;
             }
+            bool has_lba48 = (idw[83] & (1u << 10)) != 0u;
+            uint64_t native_sectors = 0ULL;
+            if (has_lba48) {
+                native_sectors = (uint64_t)idw[100] |
+                                 ((uint64_t)idw[101] << 16) |
+                                 ((uint64_t)idw[102] << 32) |
+                                 ((uint64_t)idw[103] << 48);
+            } else {
+                native_sectors = (uint64_t)idw[60] | ((uint64_t)idw[61] << 16);
+            }
+            uint32_t ratio = sec_sz / 512u;
+            if (native_sectors == 0ULL || native_sectors > UINT64_MAX / (uint64_t)ratio) {
+                ahci_stop_cmd(port);
+                memory_page_free(meta_va);
+                kfree(probe_buf);
+                continue;
+            }
+            uint64_t sectors = native_sectors * (uint64_t)ratio;
+            d->lba48 = has_lba48;
+            d->sector_size = sec_sz;
+            d->native_sectors = native_sectors;
             d->total_sectors = sectors;
             s_ahci_count++;
 
-            memset(probe_buf, 0, 512u);
-            ahci_prdt_t *mbr_prdt = NULL;
-            size_t mbr_bytes = 0u;
-            size_t mbr_pcnt = ahci_build_prdt(probe_buf, 512u, true, &mbr_prdt, &mbr_bytes);
-            bool has_mbr = (mbr_pcnt > 0u && mbr_bytes == 512u &&
-                            ahci_exec_cmd(d, AHCI_ATA_READ_EXT, 0ULL, 1u, mbr_prdt, mbr_pcnt, false, true) &&
-                            probe_buf[510] == 0x55u && probe_buf[511] == 0xAAu);
-            if (mbr_prdt) kfree(mbr_prdt);
+            uint8_t *mbr_buf = (sec_sz == 512u) ? probe_buf : (uint8_t *)kmalloc(sec_sz);
+            bool has_mbr = false;
+            if (mbr_buf) {
+                memset(mbr_buf, 0, sec_sz);
+                ahci_prdt_t *mbr_prdt = NULL;
+                size_t mbr_bytes = 0u;
+                size_t mbr_pcnt = ahci_build_prdt(mbr_buf, sec_sz, sec_sz, true, &mbr_prdt, &mbr_bytes);
+                has_mbr = (mbr_pcnt > 0u && mbr_bytes == sec_sz &&
+                           ahci_exec_cmd(d, has_lba48 ? AHCI_ATA_READ_EXT : 0xC8u, 0ULL, 1u, mbr_prdt, mbr_pcnt, false, true) &&
+                           mbr_buf[510] == 0x55u && mbr_buf[511] == 0xAAu);
+                if (mbr_prdt) kfree(mbr_prdt);
+                if (mbr_buf != probe_buf) kfree(mbr_buf);
+            }
             kfree(probe_buf);
 
             size_t name_cap = 16u;
@@ -621,10 +732,13 @@ void ahci_init(void) {
             bdev.flags = has_mbr ? BLOCK_DEV_BOOTABLE : 0u;
             bdev.ops = &s_ahci_ops;
             bdev.priv_data = (void *)(uintptr_t)dev_idx;
-            block_dev_register(&bdev);
-
-            printf("[ahci] Registered '%s' (port %u, %llu sectors%s)\n",
-                   bdev.name, p, (unsigned long long)sectors, has_mbr ? ", bootable" : "");
+            if (block_dev_register(&bdev) == 0) {
+                printf("[ahci] Registered '%s' (port %u, %llu sectors%s)\n",
+                       bdev.name, p, (unsigned long long)sectors, has_mbr ? ", bootable" : "");
+            } else {
+                if (ahci_stop_cmd(port)) memory_page_free(meta_va);
+                s_ahci_count--;
+            }
             if (name_buf) kfree(name_buf);
         }
     }

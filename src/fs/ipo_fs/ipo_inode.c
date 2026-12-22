@@ -9,12 +9,24 @@
 extern struct ipo_inode_chunk_desc cached_chunk;
 extern bool cached_chunk_valid;
 
+static bool chunk_contains_inode(const struct ipo_inode_chunk_desc *c, uint64_t inode_no) {
+    if (!c || c->inode_count == 0 || c->inode_count > 64u) return false;
+    if (c->start_inode > UINT64_MAX - c->inode_count) return false;
+    return inode_no >= c->start_inode && inode_no < c->start_inode + c->inode_count;
+}
+
+static bool extent_is_valid(const struct ipo_extent *e) {
+    if (!e || e->block_count == 0) return false;
+    if (e->logical_block > UINT64_MAX - e->block_count) return false;
+    if (e->physical_block < sb.data_blocks_start) return false;
+    if (e->physical_block > sb.fs_size_blocks - e->block_count) return false;
+    return true;
+}
+
 static bool find_dynamic_inode_location(uint64_t inode_no, uint64_t *out_block, uint32_t *out_offset) {
     if (sb.dynamic_chunk_tree == 0) return false;
 
-    if (cached_chunk_valid &&
-        inode_no >= cached_chunk.start_inode &&
-        inode_no < cached_chunk.start_inode + cached_chunk.inode_count) {
+    if (cached_chunk_valid && chunk_contains_inode(&cached_chunk, inode_no)) {
         uint64_t idx = inode_no - cached_chunk.start_inode;
         *out_block = cached_chunk.table_block + (idx / INODES_PER_BLOCK);
         *out_offset = (uint32_t)((idx % INODES_PER_BLOCK) * INODE_SIZE);
@@ -22,17 +34,18 @@ static bool find_dynamic_inode_location(uint64_t inode_no, uint64_t *out_block, 
     }
 
     uint64_t curr_node_blk = sb.dynamic_chunk_tree;
+    uint64_t steps = 0;
     struct ipo_inode_chunk_node *node = (struct ipo_inode_chunk_node *)kmalloc(IPO_FS_BLOCK_SIZE);
     if (!node) return false;
-    while (curr_node_blk != 0) {
-        if (!block_read(curr_node_blk, node)) {
+    while (curr_node_blk != 0 && steps++ < sb.fs_size_blocks) {
+        if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, node)) {
             kfree(node);
             return false;
         }
 
         for (uint32_t i = 0; i < node->count && i < IPO_CHUNK_NODE_CHUNKS; i++) {
             struct ipo_inode_chunk_desc *c = &node->chunks[i];
-            if (inode_no >= c->start_inode && inode_no < c->start_inode + c->inode_count) {
+            if (chunk_contains_inode(c, inode_no)) {
                 cached_chunk = *c;
                 cached_chunk_valid = true;
                 uint64_t idx = inode_no - c->start_inode;
@@ -135,8 +148,9 @@ static int64_t expand_and_allocate_inode(void) {
         created_new_node = true;
     } else {
         uint64_t curr = sb.dynamic_chunk_tree;
+        uint64_t steps = 0;
         while (curr != 0) {
-            if (!block_read(curr, target_node)) {
+            if (steps++ >= sb.fs_size_blocks || curr >= sb.fs_size_blocks || !block_read(curr, target_node)) {
                 ipo_fs_set_last_error(IPO_FS_ERR_IO);
                 kfree(target_node);
                 kfree(prev_node);
@@ -321,30 +335,46 @@ int64_t allocate_inode(void) {
     /* Try existing dynamic chunks */
     if (sb.dynamic_chunk_tree != 0) {
         uint64_t curr_node_blk = sb.dynamic_chunk_tree;
+        uint64_t steps = 0;
         struct ipo_inode_chunk_node *node = (struct ipo_inode_chunk_node *)kmalloc(IPO_FS_BLOCK_SIZE);
         if (node) {
-            while (curr_node_blk != 0) {
-                if (!block_read(curr_node_blk, node)) break;
+            while (curr_node_blk != 0 && steps++ < sb.fs_size_blocks) {
+                if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, node)) break;
 
                 for (uint32_t i = 0; i < node->count && i < IPO_CHUNK_NODE_CHUNKS; i++) {
                     struct ipo_inode_chunk_desc *c = &node->chunks[i];
-                    if (c->free_inodes > 0) {
+                    if (c->free_inodes > 0 && c->inode_count <= 64u) {
                         for (uint32_t bit = 0; bit < c->inode_count; bit++) {
                             if ((c->bitmap & (1ULL << bit)) == 0) {
                                 c->bitmap |= (1ULL << bit);
                                 c->free_inodes--;
-                                block_write(curr_node_blk, node);
+                                if (!block_write(curr_node_blk, node)) {
+                                    kfree(node);
+                                    ipo_fs_set_last_error(IPO_FS_ERR_IO);
+                                    return -1;
+                                }
                                 if (cached_chunk_valid && cached_chunk.start_inode == c->start_inode) {
                                     cached_chunk = *c;
                                 }
                                 sb.dynamic_inodes_used++;
-                                ipo_fs_write_superblock();
+                                if (!ipo_fs_write_superblock()) {
+                                    c->bitmap &= ~(1ULL << bit);
+                                    c->free_inodes++;
+                                    sb.dynamic_inodes_used--;
+                                    (void)block_write(curr_node_blk, node);
+                                    kfree(node);
+                                    ipo_fs_set_last_error(IPO_FS_ERR_IO);
+                                    return -1;
+                                }
 
                                 uint64_t ino = c->start_inode + bit;
                                 kfree(node);
                                 struct ipo_inode zero;
                                 memset(&zero, 0, sizeof(zero));
-                                write_inode(ino, &zero);
+                                if (!write_inode(ino, &zero)) {
+                                    ipo_fs_set_last_error(IPO_FS_ERR_IO);
+                                    return -1;
+                                }
                                 ipo_fs_set_last_error(IPO_FS_OK);
                                 return (int64_t)ino;
                             }
@@ -372,13 +402,14 @@ static bool check_inode_allocated(uint64_t inode_no) {
         return bitmap_get(sb.inode_bitmap_start, inode_no - 1);
     }
     uint64_t curr_node_blk = sb.dynamic_chunk_tree;
+    uint64_t steps = 0;
     struct ipo_inode_chunk_node *node = (struct ipo_inode_chunk_node *)kmalloc(IPO_FS_BLOCK_SIZE);
     if (!node) return false;
-    while (curr_node_blk != 0) {
-        if (!block_read(curr_node_blk, node)) break;
+    while (curr_node_blk != 0 && steps++ < sb.fs_size_blocks) {
+        if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, node)) break;
         for (uint32_t i = 0; i < node->count && i < IPO_CHUNK_NODE_CHUNKS; i++) {
             const struct ipo_inode_chunk_desc *c = &node->chunks[i];
-            if (inode_no >= c->start_inode && inode_no < c->start_inode + c->inode_count) {
+            if (chunk_contains_inode(c, inode_no)) {
                 uint32_t bit = (uint32_t)(inode_no - c->start_inode);
                 bool used = (c->bitmap & (1ULL << bit)) != 0;
                 kfree(node);
@@ -402,9 +433,10 @@ bool free_inode(uint64_t inode_no) {
     }
 
     uint64_t curr_node_blk = inode.next_extent_node;
+    uint64_t est = 0;
     struct ipo_extent_node *enode = (struct ipo_extent_node *)kmalloc(IPO_FS_BLOCK_SIZE);
-    while (curr_node_blk != 0 && enode) {
-        if (!block_read(curr_node_blk, enode)) break;
+    while (curr_node_blk != 0 && enode && est++ < sb.fs_size_blocks) {
+        if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, enode)) break;
         for (uint32_t i = 0; i < enode->count && i < IPO_EXTENT_NODE_EXTENTS; i++) {
             free_extent_blocks(&enode->extents[i]);
         }
@@ -415,25 +447,26 @@ bool free_inode(uint64_t inode_no) {
     if (enode) kfree(enode);
 
     memset(&inode, 0, sizeof(inode));
-    write_inode(inode_no, &inode);
+    (void)write_inode(inode_no, &inode);
 
     if (inode_no <= sb.primary_inodes) {
-        bitmap_set(sb.inode_bitmap_start, inode_no - 1, false);
+        (void)bitmap_set(sb.inode_bitmap_start, inode_no - 1, false);
     } else {
         uint64_t curr_chunk_blk = sb.dynamic_chunk_tree;
+        uint64_t csteps = 0;
         struct ipo_inode_chunk_node *node = (struct ipo_inode_chunk_node *)kmalloc(IPO_FS_BLOCK_SIZE);
         bool found = false;
-        while (curr_chunk_blk != 0 && node) {
-            if (!block_read(curr_chunk_blk, node)) break;
+        while (curr_chunk_blk != 0 && node && csteps++ < sb.fs_size_blocks) {
+            if (curr_chunk_blk >= sb.fs_size_blocks || !block_read(curr_chunk_blk, node)) break;
 
             for (uint32_t i = 0; i < node->count && i < IPO_CHUNK_NODE_CHUNKS; i++) {
                 struct ipo_inode_chunk_desc *c = &node->chunks[i];
-                if (inode_no >= c->start_inode && inode_no < c->start_inode + c->inode_count) {
+                if (chunk_contains_inode(c, inode_no)) {
                     uint32_t bit = (uint32_t)(inode_no - c->start_inode);
                     if (c->bitmap & (1ULL << bit)) {
                         c->bitmap &= ~(1ULL << bit);
                         c->free_inodes++;
-                        block_write(curr_chunk_blk, node);
+                        (void)block_write(curr_chunk_blk, node);
                         if (cached_chunk_valid && cached_chunk.start_inode == c->start_inode) {
                             cached_chunk = *c;
                         }
@@ -447,9 +480,9 @@ bool free_inode(uint64_t inode_no) {
         }
         if (node) kfree(node);
 
-        if (sb.dynamic_inodes_used > 0) {
+        if (found && sb.dynamic_inodes_used > 0) {
             sb.dynamic_inodes_used--;
-            ipo_fs_write_superblock();
+            (void)ipo_fs_write_superblock();
         }
     }
 
@@ -464,7 +497,7 @@ int64_t get_contiguous_data_blocks_for_inode(struct ipo_inode *inode, uint64_t l
     /* Search inline extents, then chained nodes */
     for (uint32_t i = 0; i < IPO_INODE_EXTENTS; i++) {
         struct ipo_extent *e = ipo_inode_extent_at(inode, i);
-        if (e->block_count > 0) {
+        if (extent_is_valid(e)) {
             if (logical_index >= e->logical_block && logical_index < e->logical_block + e->block_count) {
                 uint64_t offset_in_ext = logical_index - e->logical_block;
                 if (out_count) *out_count = e->block_count - offset_in_ext;
@@ -477,13 +510,14 @@ int64_t get_contiguous_data_blocks_for_inode(struct ipo_inode *inode, uint64_t l
     }
 
     uint64_t curr_node_blk = inode->next_extent_node;
+    uint64_t steps = 0;
     struct ipo_extent_node *enode = (curr_node_blk != 0) ? (struct ipo_extent_node *)kmalloc(IPO_FS_BLOCK_SIZE) : NULL;
-    while (curr_node_blk != 0 && enode) {
-        if (!block_read(curr_node_blk, enode)) break;
+    while (curr_node_blk != 0 && enode && steps++ < sb.fs_size_blocks) {
+        if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, enode)) break;
 
         for (uint32_t i = 0; i < enode->count && i < IPO_EXTENT_NODE_EXTENTS; i++) {
             struct ipo_extent *e = &enode->extents[i];
-            if (e->block_count > 0) {
+            if (extent_is_valid(e)) {
                 if (logical_index >= e->logical_block && logical_index < e->logical_block + e->block_count) {
                     uint64_t offset_in_ext = logical_index - e->logical_block;
                     if (out_count) *out_count = e->block_count - offset_in_ext;
@@ -520,8 +554,13 @@ static bool inode_append_extent(struct ipo_inode *inode, uint64_t logical_index,
     }
     memset(last_enode, 0, IPO_FS_BLOCK_SIZE);
 
+    uint64_t steps = 0;
     while (curr_node_blk != 0) {
-        if (!block_read(curr_node_blk, enode)) break;
+        if (steps++ >= sb.fs_size_blocks || curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, enode)) {
+            kfree(last_enode);
+            kfree(enode);
+            return false;
+        }
 
         last_node_blk = curr_node_blk;
         memcpy(last_enode, enode, IPO_FS_BLOCK_SIZE);
@@ -532,6 +571,9 @@ static bool inode_append_extent(struct ipo_inode *inode, uint64_t logical_index,
     for (uint32_t i = 0; i < IPO_INODE_EXTENTS; i++) {
         struct ipo_extent *e = ipo_inode_extent_at(inode, i);
         if (e->block_count > 0 &&
+            e->block_count <= UINT32_MAX - block_count &&
+            e->logical_block <= UINT64_MAX - e->block_count &&
+            e->physical_block <= UINT64_MAX - e->block_count &&
             e->logical_block + e->block_count == logical_index &&
             e->physical_block + e->block_count == phys_start) {
             e->block_count += block_count;
@@ -554,10 +596,13 @@ static bool inode_append_extent(struct ipo_inode *inode, uint64_t logical_index,
         }
     }
 
-    /* Try extending or appending to the tail extent node */
-    if (last_node_blk != 0 && last_enode->count > 0) {
+    /* Try extending or appending to the tail extent node (bounds-check count!) */
+    if (last_node_blk != 0 && last_enode->count > 0 && last_enode->count <= IPO_EXTENT_NODE_EXTENTS) {
         struct ipo_extent *last_e = &last_enode->extents[last_enode->count - 1];
-        if (last_e->logical_block + last_e->block_count == logical_index &&
+        if (last_e->block_count <= UINT32_MAX - block_count &&
+            last_e->logical_block <= UINT64_MAX - last_e->block_count &&
+            last_e->physical_block <= UINT64_MAX - last_e->block_count &&
+            last_e->logical_block + last_e->block_count == logical_index &&
             last_e->physical_block + last_e->block_count == phys_start) {
             last_e->block_count += block_count;
             if (!block_write(last_node_blk, last_enode)) {
@@ -779,6 +824,12 @@ int inode_write_bytes(uint64_t inode_no, struct ipo_inode *inode, const void *bu
                 try_cnt /= 2u;
             }
             if (phys < 0) break;
+            if (!block_write_multi((uint64_t)phys, (uint64_t)try_cnt, (const uint8_t *)buffer + written)) {
+                for (uint32_t k = 0; k < try_cnt; k++) {
+                    free_block((uint64_t)phys + k);
+                }
+                break;
+            }
             if (!inode_append_extent(inode, b, (uint64_t)phys, try_cnt)) {
                 for (uint32_t k = 0; k < try_cnt; k++) {
                     free_block((uint64_t)phys + k);
@@ -786,9 +837,6 @@ int inode_write_bytes(uint64_t inode_no, struct ipo_inode *inode, const void *bu
                 break;
             }
             inode_dirty = true;
-            if (!block_write_multi((uint64_t)phys, (uint64_t)try_cnt, (const uint8_t *)buffer + written)) {
-                break;
-            }
             written += try_cnt * IPO_FS_BLOCK_SIZE;
             b += (uint64_t)try_cnt - 1u;
             continue;
@@ -850,7 +898,10 @@ bool inode_truncate_blocks(uint64_t inode_no, struct ipo_inode *inode, uint64_t 
     if (new_size > old_size && (old_size % IPO_FS_BLOCK_SIZE) != 0) {
         zero_inode_block_tail(inode, old_size);
     }
-    uint64_t keep_blocks = (new_size == 0) ? 0 : ((new_size + IPO_FS_BLOCK_SIZE - 1) / IPO_FS_BLOCK_SIZE);
+    uint64_t keep_blocks = (new_size == 0) ? 0 :
+        ((new_size > UINT64_MAX - (IPO_FS_BLOCK_SIZE - 1u))
+             ? ((UINT64_MAX / IPO_FS_BLOCK_SIZE) + 1ULL)
+             : ((new_size + IPO_FS_BLOCK_SIZE - 1u) / IPO_FS_BLOCK_SIZE));
 
     for (uint32_t i = 0; i < IPO_INODE_EXTENTS; i++) {
         trim_extent_to_blocks(ipo_inode_extent_at(inode, i), keep_blocks);
@@ -858,12 +909,22 @@ bool inode_truncate_blocks(uint64_t inode_no, struct ipo_inode *inode, uint64_t 
 
     uint64_t curr_node_blk = inode->next_extent_node;
     uint64_t prev_node_blk = 0;
+    uint64_t steps = 0;
     struct ipo_extent_node *prev_enode = (curr_node_blk != 0) ? (struct ipo_extent_node *)kmalloc(IPO_FS_BLOCK_SIZE) : NULL;
     struct ipo_extent_node *enode = (curr_node_blk != 0) ? (struct ipo_extent_node *)kmalloc(IPO_FS_BLOCK_SIZE) : NULL;
+    if (curr_node_blk != 0 && (!prev_enode || !enode)) {
+        if (prev_enode) kfree(prev_enode);
+        if (enode) kfree(enode);
+        return false;
+    }
     if (prev_enode) memset(prev_enode, 0, IPO_FS_BLOCK_SIZE);
 
-    while (curr_node_blk != 0 && prev_enode && enode) {
-        if (!block_read(curr_node_blk, enode)) break;
+    while (curr_node_blk != 0 && steps++ < sb.fs_size_blocks) {
+        if (curr_node_blk >= sb.fs_size_blocks || !block_read(curr_node_blk, enode)) {
+            kfree(prev_enode);
+            kfree(enode);
+            return false;
+        }
         uint64_t next_blk = enode->next_node;
 
         uint32_t live = 0;

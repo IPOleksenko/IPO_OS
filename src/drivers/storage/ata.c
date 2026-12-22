@@ -3,6 +3,7 @@
 #include <driver/storage/block_dev.h>
 #include <storage/storage_pool.h>
 #include <kernel/smp.h>
+#include <memory/address_space.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
 #include <system/timer.h>
@@ -110,13 +111,15 @@ static void ata_init_channel_bmdma(ata_channel_info_t *ch, uint16_t bm_io) {
      * a 4 KiB / 64 KiB boundary and respects the Intel PIIX4 BM-DMA 512-PRD limit.
      */
     void *prdt_p = memory_page_alloc();
-    if (!prdt_p || (uint64_t)(uintptr_t)prdt_p + 4096ULL > 0x100000000ULL) {
-        if (prdt_p) memory_page_free(prdt_p);
+    if (!prdt_p) return;
+    uint64_t prdt_pa = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)prdt_p, false);
+    if (prdt_pa == 0ULL || prdt_pa + 4096ULL > 0x100000000ULL) {
+        memory_page_free(prdt_p);
         return;
     }
 
     ch->prdt = (ata_bmdma_prdt_t *)prdt_p;
-    ch->prdt_phys = (uint32_t)(uintptr_t)prdt_p;
+    ch->prdt_phys = (uint32_t)prdt_pa;
     ch->prdt_cap = 4096u / sizeof(ata_bmdma_prdt_t);
     ch->dma_ready = true;
 }
@@ -283,6 +286,11 @@ static bool ata_identify(uint8_t channel, uint8_t drive) {
     uint16_t ctrl = ata_channel_ctrl(channel);
     uint8_t devsel = drive ? 0xB0 : 0xA0;
 
+    /* Check floating bus / wait BSY clear before selecting drive */
+    uint8_t pre = inb(base + ATA_REG_STATUS);
+    if (pre == 0xFFu) return false;
+    (void)ata_wait_bsy_clear(base, ctrl);
+
     outb(base + ATA_REG_HDDEVSEL, devsel);
     ata_io_wait_port(ctrl);
 
@@ -301,6 +309,14 @@ static bool ata_identify(uint8_t channel, uint8_t drive) {
     if (!ata_wait_bsy_clear(base, ctrl))
         return false;
 
+    /* Skip ATAPI/SATA non-ATA-PIO signatures before polling DRQ */
+    uint8_t sig1 = inb(base + ATA_REG_LBA1);
+    uint8_t sig2 = inb(base + ATA_REG_LBA2);
+    if ((sig1 == 0x14u && sig2 == 0xEBu) || (sig1 == 0x69u && sig2 == 0x96u) ||
+        (sig1 == 0x3Cu && sig2 == 0xC3u)) {
+        return false;
+    }
+
     if (!ata_wait_drq(base, ctrl))
         return false;
 
@@ -309,6 +325,18 @@ static bool ata_identify(uint8_t channel, uint8_t drive) {
         uint16_t val = inw(base + ATA_REG_DATA);
         if (!identify_buf_append(val))
             return false;
+    }
+
+    uint32_t detected_sec_sz = (uint32_t)(identify_buf_size * sizeof(uint16_t));
+    uint16_t w106 = identify_buf_get(106);
+    if ((w106 & 0xC000u) == 0x4000u && (w106 & (1u << 12))) {
+        uint32_t words_per_sec = (uint32_t)identify_buf_get(117) | ((uint32_t)identify_buf_get(118) << 16);
+        if (words_per_sec) detected_sec_sz = words_per_sec * 2u;
+    }
+    if (detected_sec_sz != 512u) {
+        serial_printf("ATA: skipping ch=%u drv=%u with unsupported logical sector size %u B\n",
+                      (unsigned)channel, (unsigned)drive, (unsigned)detected_sec_sz);
+        return false;
     }
 
     ata_device_t *dev = ata_device_allocate();
@@ -330,14 +358,7 @@ static bool ata_identify(uint8_t channel, uint8_t drive) {
     dev->serial   = ata_read_string(10, 10);
     dev->bios = ata_read_string(23, 4);
     dev->model    = ata_read_string(27, 20);
-
-    uint16_t w106 = identify_buf_get(106);
-    if ((w106 & 0xC000u) == 0x4000u && (w106 & (1u << 12))) {
-        uint32_t words_per_sec = (uint32_t)identify_buf_get(117) | ((uint32_t)identify_buf_get(118) << 16);
-        dev->sector_size = words_per_sec ? (words_per_sec * 2u) : (uint32_t)(identify_buf_size * sizeof(uint16_t));
-    } else {
-        dev->sector_size = (uint32_t)(identify_buf_size * sizeof(uint16_t));
-    }
+    dev->sector_size = detected_sec_sz;
 
     bool lba48_cap = (identify_buf_get(83) & (1 << 10)) != 0;
     if (lba48_cap) {
@@ -427,7 +448,9 @@ static void ata_register_block_devices(void) {
         bdev.flags = (i == 0 || has_mbr) ? BLOCK_DEV_BOOTABLE : 0;
         bdev.ops = &s_ata_bdev_ops;
         bdev.priv_data = (void *)(uintptr_t)i;
-        block_dev_register(&bdev);
+        if (block_dev_register(&bdev) != 0) {
+            serial_printf("[ata] failed to register block device '%s'\n", hw_name);
+        }
         if (fallback_name) kfree(fallback_name);
     }
 }
@@ -473,16 +496,20 @@ void ata_init(void) {
         }
     }
 
+    spin_lock_nopreempt(&s_ata_lock);
     for (uint32_t c = 0; c < ata_channel_count; c++) {
         ata_channels[c].drive_dma_ok[0] = false;
         ata_channels[c].drive_dma_ok[1] = false;
         ata_channels[c].drive_lba48_ok[0] = false;
         ata_channels[c].drive_lba48_ok[1] = false;
+        /* Keep nIEN=1 since driver polls BM-DMA/status registers */
+        outb(ata_channels[c].ctrl, 0x02u);
         printf("ATA: scanning channel %u (base=0x%x, ctrl=0x%x, irq=%u)...\n",
                       (unsigned)c, (unsigned)ata_channels[c].base, (unsigned)ata_channels[c].ctrl, (unsigned)ata_channels[c].irq);
         ata_identify((uint8_t)c, 0); /* master */
         ata_identify((uint8_t)c, 1); /* slave */
     }
+    spin_unlock_nopreempt(&s_ata_lock);
 
     printf("ATA: found %u device(s)\n", (unsigned)ata_device_count);
     ata_print_devices();
@@ -517,12 +544,7 @@ static bool ata_pio_transfer(uint16_t base, uint16_t ctrl, bool is_write, uint32
     uint16_t *wptr = (uint16_t *)buf;
     for (uint32_t s = 0; s < count; s++) {
         if (!ata_wait_drq(base, ctrl)) {
-            int retry = 0;
-            while (retry < 5 && !ata_wait_drq(base, ctrl)) {
-                ata_io_wait_port(ctrl);
-                retry++;
-            }
-            if (retry == 5) return false;
+            return false;
         }
         if (is_write) {
             outsw(base + ATA_REG_DATA, wptr, 256);
@@ -698,6 +720,7 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
     }
     if (prdt_cnt == 0u) {
         size_t b_try = max_bytes;
+        if (b_try > 65536u) b_try = 65536u;
         while (b_try >= 512u) {
             bounce = (uint8_t *)kmalloc(b_try);
             if (bounce) {
@@ -723,17 +746,18 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
     uint8_t dir_bit = is_write ? 0x00u : 0x08u;
 
     outb(bm + 0x00u, dir_bit);
-    outb(bm + 0x02u, 0x06u);
+    outb(bm + 0x02u, (uint8_t)((inb(bm + 0x02u) & 0x60u) | 0x06u));
     __asm__ volatile("" ::: "memory");
     outl(bm + 0x04u, ch->prdt_phys);
 
     uint16_t base = 0u, ctrl = 0u;
-    outb(ch->ctrl, 0x00u);
+    /* Keep nIEN=1 so polling BM-DMA never triggers unhandled IRQ14/15 storms */
+    outb(ch->ctrl, 0x02u);
     uint8_t cmd = is_lba48
         ? (is_write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT)
         : (is_write ? ATA_CMD_WRITE_DMA : ATA_CMD_READ_DMA);
     if (!ata_program_taskfile_unlocked(drive_idx, lba, cmd_sectors, is_lba48, cmd, &base, &ctrl)) {
-        outb(bm + 0x02u, 0x06u);
+        outb(bm + 0x02u, (uint8_t)((inb(bm + 0x02u) & 0x60u) | 0x06u));
         if (bounce) kfree(bounce);
         return false;
     }
@@ -741,7 +765,8 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
     outb(bm + 0x00u, (uint8_t)(dir_bit | 0x01u));
 
     bool ok = false;
-    uint32_t idle_polls = 0u;
+    uint32_t idle_start = 0u;
+    bool idle_tracking = false;
     uint32_t timeout_ms = ATA_TIMEOUT_MS + (cmd_sectors / 8u);
     if (timeout_ms > ATA_EXT_TIMEOUT_MS) timeout_ms = ATA_EXT_TIMEOUT_MS;
     uint32_t start = timer_millis();
@@ -765,7 +790,10 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
                     ok = (ast & (ATA_SR_ERR | 0x20u)) == 0u;
                     break;
                 }
-                if (++idle_polls >= 1000u) {
+                if (!idle_tracking) {
+                    idle_tracking = true;
+                    idle_start = timer_millis();
+                } else if (timer_elapsed_ms(idle_start) >= 100u) {
                     ok = false;
                     break;
                 }
@@ -775,13 +803,25 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
             ok = false;
             break;
         }
-        io_wait();
+        __asm__ volatile("pause");
     }
 
     outb(bm + 0x00u, dir_bit);
-    (void)inb(base + ATA_REG_STATUS);
-    outb(bm + 0x02u, 0x06u);
+    uint8_t end_st = inb(base + ATA_REG_STATUS);
+    outb(bm + 0x02u, (uint8_t)((inb(bm + 0x02u) & 0x60u) | 0x06u));
     __asm__ volatile("" ::: "memory");
+
+    /* If failed with drive stuck BSY/DRQ, issue channel SRST before PIO fallback */
+    if (!ok && (end_st & (ATA_SR_BSY | ATA_SR_DRQ))) {
+        outb(ch->ctrl, 0x06u); /* SRST=1 | nIEN=1 */
+        uint32_t rt = timer_millis();
+        while (timer_elapsed_ms(rt) < 2u) __asm__ volatile("pause");
+        outb(ch->ctrl, 0x02u); /* SRST=0 | nIEN=1 */
+        rt = timer_millis();
+        while ((inb(base + ATA_REG_STATUS) & ATA_SR_BSY) && timer_elapsed_ms(rt) < 1000u) {
+            __asm__ volatile("pause");
+        }
+    }
 
     if (ok && bounce && !is_write) {
         memcpy(buf, bounce, xfer_bytes);
@@ -890,17 +930,18 @@ bool ata_write_drive_sectors_lba48(uint32_t drive_idx, uint64_t lba, uint64_t co
 
 static bool ata_rw_pio_unlocked(uint32_t drive_idx, uint64_t lba, uint64_t count,
                                 void *buf, bool is_write, bool flush) {
-    bool use_lba28 = (!ata_drive_supports_lba48_unlocked(drive_idx) &&
-                      count > 0ULL && count <= 256ULL &&
-                      lba < 0x10000000ULL && count <= 0x10000000ULL - lba);
-    if (!use_lba28) {
+    bool lba48 = ata_drive_supports_lba48_unlocked(drive_idx);
+    if (!lba48) {
+        if (count == 0ULL || count > 256ULL || lba >= 0x10000000ULL || count > 0x10000000ULL - lba) {
+            return false;
+        }
         return is_write
-            ? ata_write_lba48_impl_unlocked(drive_idx, lba, count, buf, flush)
-            : ata_read_drive_sectors_lba48_unlocked(drive_idx, lba, count, buf);
+            ? ata_write_lba28_impl_unlocked(drive_idx, (uint32_t)lba, (uint16_t)count, buf, flush)
+            : ata_read_drive_sectors_lba28_unlocked(drive_idx, (uint32_t)lba, (uint16_t)count, buf);
     }
     return is_write
-        ? ata_write_lba28_impl_unlocked(drive_idx, (uint32_t)lba, (uint16_t)count, buf, flush)
-        : ata_read_drive_sectors_lba28_unlocked(drive_idx, (uint32_t)lba, (uint16_t)count, buf);
+        ? ata_write_lba48_impl_unlocked(drive_idx, lba, count, buf, flush)
+        : ata_read_drive_sectors_lba48_unlocked(drive_idx, lba, count, buf);
 }
 
 static bool ata_rw_drive_sectors_impl(uint32_t drive_idx, uint64_t lba, uint64_t count,
@@ -1024,24 +1065,32 @@ uint64_t ata_get_pool_capacity(void) {
     if (storage_pool_is_initialized()) {
         return storage_pool_get_capacity();
     }
+    spin_lock_nopreempt(&s_ata_lock);
     uint32_t start_dev = ata_get_default_target_drive();
     uint64_t total = 0;
     for (uint32_t d = start_dev; d < ata_device_count; d++) {
         if (ata_devices && ata_devices[d].present) {
+            if (ata_devices[d].capacity_sectors > UINT64_MAX - total) {
+                total = UINT64_MAX;
+                break;
+            }
             total += ata_devices[d].capacity_sectors;
         }
     }
+    spin_unlock_nopreempt(&s_ata_lock);
     return total;
 }
 
 static bool ata_pool_io_sectors(uint64_t pool_lba, uint64_t count, void *buf, bool is_write) {
     if (count == 0ULL || buf == NULL) return false;
+    spin_lock_nopreempt(&s_ata_lock);
     uint32_t start_dev = ata_get_default_target_drive();
+    uint32_t dev_cnt = ata_device_count;
     uint64_t curr_lba = pool_lba;
     uint8_t *curr_buf = (uint8_t *)buf;
     uint64_t remaining = count;
 
-    for (uint32_t d = start_dev; d < ata_device_count && remaining > 0ULL; d++) {
+    for (uint32_t d = start_dev; d < dev_cnt && remaining > 0ULL; d++) {
         if (!ata_devices) break;
         ata_device_t *dev = &ata_devices[d];
         if (!dev->present || dev->capacity_sectors == 0) continue;
@@ -1049,6 +1098,7 @@ static bool ata_pool_io_sectors(uint64_t pool_lba, uint64_t count, void *buf, bo
         if (curr_lba < dev->capacity_sectors) {
             uint64_t dev_avail = dev->capacity_sectors - curr_lba;
             uint64_t chunk = (remaining < dev_avail) ? remaining : dev_avail;
+            spin_unlock_nopreempt(&s_ata_lock);
             bool ok = is_write
                 ? ata_write_drive_sectors(d, curr_lba, chunk, curr_buf)
                 : ata_read_drive_sectors(d, curr_lba, chunk, curr_buf);
@@ -1057,6 +1107,7 @@ static bool ata_pool_io_sectors(uint64_t pool_lba, uint64_t count, void *buf, bo
                               is_write ? "write" : "read", (unsigned)d, curr_lba);
                 return false;
             }
+            spin_lock_nopreempt(&s_ata_lock);
             curr_lba = 0;
             curr_buf += ((size_t)chunk * 512u);
             remaining -= chunk;
@@ -1064,6 +1115,7 @@ static bool ata_pool_io_sectors(uint64_t pool_lba, uint64_t count, void *buf, bo
             curr_lba -= dev->capacity_sectors;
         }
     }
+    spin_unlock_nopreempt(&s_ata_lock);
     if (remaining > 0ULL && !is_write) {
         serial_printf("ata_pool_read: remaining=%llu (pool_lba=%llu)\n", remaining, pool_lba);
     }
@@ -1097,7 +1149,7 @@ static bool ata_bdev_flush(block_device_t *bdev) {
         spin_unlock_nopreempt(&s_ata_lock);
         return false;
     }
-    bool is_lba48 = (ata_devices[drive_idx].capacity_sectors > 0x0FFFFFFFULL);
+    bool is_lba48 = ata_drive_supports_lba48_unlocked(drive_idx);
     outb(base + ATA_REG_HDDEVSEL, (is_lba48 ? 0x40 : 0xE0) | drive_bit);
     ata_io_wait_port(ctrl);
     bool ok = ata_flush_cache(base, ctrl, is_lba48 ? 0xEA : 0xE7);

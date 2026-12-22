@@ -34,7 +34,12 @@ void autorun_init(void) {
         return;
     }
     
-    char *autorun_buf = kmalloc(stat.size + 1);
+    if (stat.size >= 0x7FFFFFFFULL || stat.size >= (uint64_t)SIZE_MAX) {
+        ipo_fs_unlock();
+        serial_printf("[autorun] /autorun too large\n");
+        return;
+    }
+    char *autorun_buf = kmalloc((size_t)stat.size + 1u);
     if (!autorun_buf) {
         ipo_fs_unlock();
         serial_printf("[autorun] Memory allocation failed\n");

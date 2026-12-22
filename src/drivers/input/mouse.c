@@ -8,6 +8,7 @@
 #include <kernel/process.h>
 #include <kernel/irq.h>
 #include <kernel/smp.h>
+#include <system/timer.h>
 #include <wm.h>
 #include <vga.h>
 #include <vga_gfx.h>
@@ -90,46 +91,67 @@ static inline int32_t mouse_sign_extend_z4(uint8_t raw) {
     return (int32_t)z4;
 }
 
-static void mouse_wait_write(void) {
-    for (int timeout = 0; timeout < 100000; timeout++) {
-        if ((inb(KBD_STATUS_PORT) & KBD_STATUS_IBF) == 0) return;
+static bool mouse_wait_write(void) {
+    uint32_t t0 = timer_millis();
+    while (timer_elapsed_ms(t0) < 50u) {
+        uint8_t st = inb(KBD_STATUS_PORT);
+        if (st == 0xFFu) return false;
+        if ((st & KBD_STATUS_IBF) == 0u) return true;
         io_wait();
     }
+    return false;
 }
 
-static uint8_t mouse_wait_read_ex(bool expect_aux) {
-    for (int timeout = 0; timeout < 100000; timeout++) {
+static bool mouse_wait_read_ex(bool expect_aux, uint8_t *out_byte) {
+    uint32_t t0 = timer_millis();
+    while (timer_elapsed_ms(t0) < 50u) {
         uint8_t st = inb(KBD_STATUS_PORT);
-        if (st == 0xFFu) return 0u; /* no 8042 controller */
+        if (st == 0xFFu) return false;
         if (st & KBD_STATUS_OBF) {
             uint8_t data = inb(KBD_DATA_PORT);
-            if (!expect_aux) return data;
-            if (st & 0x20u) return data; /* AUX (mouse) byte only; skip stale kbd bytes */
+            if (!expect_aux) {
+                if (out_byte) *out_byte = data;
+                return true;
+            }
+            if (st & 0x20u) {
+                if (out_byte) *out_byte = data;
+                return true;
+            }
+            /* Preserve keyboard bytes rather than discarding them during mouse init */
+            if (data != 0x00u) keyboard_inject_hw_byte(data);
         }
         io_wait();
     }
-    return 0;
+    return false;
 }
 
-static uint8_t mouse_wait_read(void) {
-    return mouse_wait_read_ex(true);
+static bool mouse_read_ok(uint8_t *out_byte) {
+    return mouse_wait_read_ex(true, out_byte);
 }
 
-static void mouse_write(uint8_t byte) {
-    mouse_wait_write();
+static bool mouse_write(uint8_t byte) {
+    if (!mouse_wait_write()) return false;
     outb(KBD_CMD_PORT, 0xD4); /* Route to auxiliary PS/2 port */
-    mouse_wait_write();
+    if (!mouse_wait_write()) return false;
     outb(KBD_DATA_PORT, byte);
+    return true;
 }
 
-static uint8_t mouse_read(void) {
-    return mouse_wait_read();
+static bool mouse_cmd_ack(uint8_t byte) {
+    uint8_t ack = 0u;
+    if (!mouse_write(byte)) return false;
+    if (!mouse_read_ok(&ack)) return false;
+    return (ack == 0xFAu);
 }
 
 static void mouse_flush(void) {
-    for (int i = 0; i < 20; i++) {
-        if (inb(KBD_STATUS_PORT) & KBD_STATUS_OBF) {
-            (void)inb(KBD_DATA_PORT);
+    for (int i = 0; i < 64; i++) {
+        uint8_t st = inb(KBD_STATUS_PORT);
+        if (st != 0xFFu && (st & KBD_STATUS_OBF)) {
+            uint8_t b = inb(KBD_DATA_PORT);
+            if ((st & 0x20u) == 0u && b != 0x00u) {
+                keyboard_inject_hw_byte(b);
+            }
             io_wait();
         } else {
             break;
@@ -138,58 +160,67 @@ static void mouse_flush(void) {
 }
 
 static uint32_t s_latched_press_mask = 0u;
-static int32_t  s_latched_press_x[3] = {0, 0, 0};
-static int32_t  s_latched_press_y[3] = {0, 0, 0};
+static int32_t  s_latched_press_x[5] = {0, 0, 0, 0, 0};
+static int32_t  s_latched_press_y[5] = {0, 0, 0, 0, 0};
 
 void mouse_init(void) {
     if (mouse_initialized) return;
 
     printf("[mouse] Initializing PS/2 mouse...\n");
+    if (inb(KBD_STATUS_PORT) == 0xFFu) {
+        printf("[mouse] No 8042 PS/2 controller detected; skipping PS/2 mouse init.\n");
+        mouse_initialized = true;
+        mouse_set_bounds_from_display();
+        return;
+    }
 
     mouse_flush();
 
     /* Enable auxiliary PS/2 port */
-    mouse_wait_write();
+    if (!mouse_wait_write()) {
+        mouse_initialized = true;
+        mouse_set_bounds_from_display();
+        return;
+    }
     outb(KBD_CMD_PORT, 0xA8);
 
     /* Read controller config byte (comes from 8042 controller, NOT AUX bit 0x20!) */
-    mouse_wait_write();
+    (void)mouse_wait_write();
     outb(KBD_CMD_PORT, 0x20);
-    uint8_t status = mouse_wait_read_ex(false);
+    uint8_t status = 0u;
+    (void)mouse_wait_read_ex(false, &status);
 
     /* Polled mode: mask IRQ12 (bit 1), preserve keyboard IRQ1/translation, enable mouse clock (clear bit 5) */
     status &= ~0x02;
     status &= ~0x20;
     status |= 0x01; /* ensure keyboard IRQ1 stays enabled */
-    mouse_wait_write();
+    (void)mouse_wait_write();
     outb(KBD_CMD_PORT, 0x60);
-    mouse_wait_write();
+    (void)mouse_wait_write();
     outb(KBD_DATA_PORT, status);
 
-    /* Reset defaults (0xF6) */
-    mouse_write(0xF6);
-    (void)mouse_read(); /* ACK (0xFA) */
-
-    /* Magic sample-rate sequence (200, 100, 80) to unlock scroll wheel ID */
-    mouse_write(0xF3);
-    (void)mouse_read();
-    mouse_write(200);
-    (void)mouse_read();
-
-    mouse_write(0xF3);
-    (void)mouse_read();
-    mouse_write(100);
-    (void)mouse_read();
-
-    mouse_write(0xF3);
-    (void)mouse_read();
-    mouse_write(80);
-    (void)mouse_read();
-
-    /* Query device ID (0xF2) */
-    mouse_write(0xF2);
-    (void)mouse_read();
-    uint8_t dev_id = mouse_read();
+    /* Reset defaults (0xF6); abort probe early if no PS/2 mouse responds with ACK */
+    bool ack_f6 = mouse_cmd_ack(0xF6);
+    uint8_t dev_id = 0u;
+    if (ack_f6) {
+        /* Magic sample-rate sequence (200, 100, 80) to unlock IntelliMouse wheel ID 0x03/0x04 */
+        if (mouse_cmd_ack(0xF3) && mouse_cmd_ack(200) &&
+            mouse_cmd_ack(0xF3) && mouse_cmd_ack(100) &&
+            mouse_cmd_ack(0xF3) && mouse_cmd_ack(80)) {
+            if (mouse_cmd_ack(0xF2)) {
+                (void)mouse_read_ok(&dev_id);
+            }
+        }
+        /* Try IntelliMouse Explorer sequence (200, 200, 80) for buttons 4/5 if ID == 0x03 */
+        if (dev_id == 0x03u) {
+            if (mouse_cmd_ack(0xF3) && mouse_cmd_ack(200) &&
+                mouse_cmd_ack(0xF3) && mouse_cmd_ack(200) &&
+                mouse_cmd_ack(0xF3) && mouse_cmd_ack(80) &&
+                mouse_cmd_ack(0xF2)) {
+                (void)mouse_read_ok(&dev_id);
+            }
+        }
+    }
     printf("[mouse] PS/2 Device ID: 0x%x\n", dev_id);
     mouse_device_id = dev_id;
 
@@ -210,16 +241,14 @@ void mouse_init(void) {
         printf("[mouse] Standard PS/2 mouse (3-byte packets, ID=0x%x)\n", dev_id);
     }
 
-    /* Set resolution (0xE8, level 3 = 8 counts/mm) */
-    mouse_write(0xE8);
-    (void)mouse_read();
-    mouse_write(0x03);
-    (void)mouse_read();
-
-    /* Enable reporting (0xF4) */
-    mouse_write(0xF4);
-    uint8_t ack_enable = mouse_read();
-    printf("[mouse] Data reporting enabled (ACK=0x%x)\n", ack_enable);
+    if (ack_f6) {
+        /* Set resolution (0xE8, level 3 = 8 counts/mm) */
+        if (mouse_cmd_ack(0xE8)) (void)mouse_cmd_ack(0x03);
+        /* Enable reporting (0xF4) */
+        uint8_t ack_enable = 0u;
+        if (mouse_write(0xF4)) (void)mouse_read_ok(&ack_enable);
+        printf("[mouse] Data reporting enabled (ACK=0x%x)\n", ack_enable);
+    }
 
     /* Drain stale bytes before starting packet framing */
     mouse_flush();
@@ -238,22 +267,24 @@ void mouse_init(void) {
     mouse_set_bounds_from_display();
 
     /* Enable PS/2 auxiliary IRQ12 after command-ACK handshake completes */
-    mouse_wait_write();
-    outb(KBD_CMD_PORT, 0x20);
-    status = mouse_wait_read_ex(false);
-    status |= 0x03; /* IRQ12 (bit 1) + keyboard IRQ1 (bit 0) */
-    status &= ~0x20;
-    mouse_wait_write();
-    outb(KBD_CMD_PORT, 0x60);
-    mouse_wait_write();
-    outb(KBD_DATA_PORT, status);
-    if (!s_mouse_irq_registered) {
-        if (irq_register_handler(12u, mouse_irq12_handler, NULL, 0u) != 0u) {
-            s_mouse_irq_registered = true;
-            irq_enable(12u);
+    if (ack_f6 && mouse_wait_write()) {
+        outb(KBD_CMD_PORT, 0x20);
+        if (mouse_wait_read_ex(false, &status)) {
+            status |= 0x03; /* IRQ12 (bit 1) + keyboard IRQ1 (bit 0) */
+            status &= ~0x20;
+            if (mouse_wait_write()) {
+                outb(KBD_CMD_PORT, 0x60);
+                if (mouse_wait_write()) outb(KBD_DATA_PORT, status);
+            }
+        }
+        if (!s_mouse_irq_registered) {
+            if (irq_register_handler(12u, mouse_irq12_handler, NULL, 0u) != 0u) {
+                s_mouse_irq_registered = true;
+                irq_enable(12u);
+            }
         }
     }
-    printf("[mouse] PS/2 mouse initialization complete (IRQ12 enabled).\n");
+    printf("[mouse] PS/2 mouse initialization complete.\n");
 }
 
 static void mouse_clamp_and_update_cells(void) {
@@ -297,9 +328,8 @@ static void mouse_process_packet(void) {
 
     int32_t dz = 0;
     if (mouse_packet_size >= 4 && mouse_has_wheel) {
-        int8_t z_raw = (int8_t)mouse_packet[3];
-        if (mouse_device_id != 0x04 && z_raw >= -8 && z_raw <= 8) {
-            dz = (int32_t)z_raw;
+        if (mouse_device_id != 0x04) {
+            dz = (int32_t)(int8_t)mouse_packet[3];
         } else {
             dz = mouse_sign_extend_z4(mouse_packet[3]);
         }
@@ -320,7 +350,11 @@ static void mouse_process_packet(void) {
     mouse_clamp_and_update_cells();
 
     uint32_t prev_buttons = current_mouse_state.buttons;
-    uint32_t new_buttons = (uint32_t)(flags & 0x07);
+    uint32_t new_buttons = (uint32_t)(flags & 0x07u);
+    if (mouse_packet_size >= 4 && mouse_device_id == 0x04u) {
+        if (mouse_packet[3] & 0x10u) new_buttons |= (1u << 3);
+        if (mouse_packet[3] & 0x20u) new_buttons |= (1u << 4);
+    }
     current_mouse_state.left_button = (new_buttons & 0x01u) != 0u;
     current_mouse_state.right_button = (new_buttons & 0x02u) != 0u;
     current_mouse_state.middle_button = (new_buttons & 0x04u) != 0u;
@@ -328,20 +362,15 @@ static void mouse_process_packet(void) {
     current_mouse_state.has_wheel = mouse_has_wheel;
     current_mouse_state.dev_id = mouse_device_id;
     current_mouse_state.packet_size = mouse_packet_size;
-    if (!current_mouse_state.raw_packet || current_mouse_state.raw_packet_len < mouse_packet_size) {
-        uint8_t *r = (uint8_t *)krealloc(current_mouse_state.raw_packet, mouse_packet_size);
-        if (r) {
-            current_mouse_state.raw_packet = r;
-            current_mouse_state.raw_packet_len = mouse_packet_size;
-        }
-    }
-    if (current_mouse_state.raw_packet && mouse_packet) {
+    /* Never call krealloc under spin_lock_irqsave; reuse pre-allocated raw_packet buffer */
+    if (current_mouse_state.raw_packet && mouse_packet &&
+        current_mouse_state.raw_packet_len >= mouse_packet_size) {
         memcpy(current_mouse_state.raw_packet, mouse_packet, mouse_packet_size);
     }
     current_mouse_state.event_count++;
     {
         uint32_t rising = new_buttons & ~prev_buttons;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             uint32_t bit = (1u << i);
             if (rising & bit) {
                 s_latched_press_mask |= bit;
@@ -400,8 +429,10 @@ void mouse_get_state(mouse_state_t *out_state) {
 
 void mouse_get_cumulative_motion(int64_t *out_x, int64_t *out_y) {
     mouse_poll_if_unmanaged();
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     if (out_x) *out_x = cumulative_motion_x;
     if (out_y) *out_y = cumulative_motion_y;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }
 
 static void mouse_get_display_bounds(int *out_w, int *out_h) {
@@ -429,6 +460,7 @@ void mouse_set_bounds(int32_t max_x, int32_t max_y) {
         if (max_y <= 0) max_y = h;
     }
 
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     int32_t old_max_x = current_mouse_state.max_x;
     int32_t old_max_y = current_mouse_state.max_y;
 
@@ -444,11 +476,12 @@ void mouse_set_bounds(int32_t max_x, int32_t max_y) {
     }
 
     mouse_clamp_and_update_cells();
+    int32_t sx = current_mouse_state.x, sy = current_mouse_state.y;
+    int32_t scol = current_mouse_state.col, srow = current_mouse_state.row;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 
     serial_printf("[mouse] bounds updated: %dx%d (pos: %d,%d, cell: %d,%d)\n",
-                  (int)current_mouse_state.max_x, (int)current_mouse_state.max_y,
-                  (int)current_mouse_state.x, (int)current_mouse_state.y,
-                  (int)current_mouse_state.col, (int)current_mouse_state.row);
+                  (int)max_x, (int)max_y, (int)sx, (int)sy, (int)scol, (int)srow);
 }
 
 void mouse_set_bounds_from_display(void) {
@@ -459,22 +492,30 @@ void mouse_set_bounds_from_display(void) {
 }
 
 void mouse_get_bounds(int32_t *out_x, int32_t *out_y) {
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     if (out_x) *out_x = current_mouse_state.max_x;
     if (out_y) *out_y = current_mouse_state.max_y;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }
 
 void mouse_get_position(int32_t *out_x, int32_t *out_y) {
     mouse_poll_if_unmanaged();
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     if (out_x) *out_x = current_mouse_state.x;
     if (out_y) *out_y = current_mouse_state.y;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
 }
 
 bool mouse_is_pressed(int button) {
     mouse_poll_if_unmanaged();
-    if (button == MOUSE_BTN_LEFT) return current_mouse_state.left_button;
-    if (button == MOUSE_BTN_RIGHT) return current_mouse_state.right_button;
-    if (button == MOUSE_BTN_MIDDLE) return current_mouse_state.middle_button;
-    return (current_mouse_state.buttons & (uint32_t)button) != 0;
+    ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
+    bool down = false;
+    if (button == MOUSE_BTN_LEFT) down = current_mouse_state.left_button;
+    else if (button == MOUSE_BTN_RIGHT) down = current_mouse_state.right_button;
+    else if (button == MOUSE_BTN_MIDDLE) down = current_mouse_state.middle_button;
+    else down = (current_mouse_state.buttons & (uint32_t)button) != 0;
+    spin_unlock_irqrestore(&s_mouse_lock, flags);
+    return down;
 }
 
 bool mouse_is_in_region(int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -494,12 +535,12 @@ bool mouse_check_click(int32_t x, int32_t y, int32_t w, int32_t h) {
 }
 
 bool mouse_peek_latched_press(int button, int32_t *out_x, int32_t *out_y) {
-    uint32_t bit = (uint32_t)button & 0x07u;
+    uint32_t bit = (uint32_t)button & 0x1Fu;
     if (bit == 0u) return false;
     ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     bool hit = (s_latched_press_mask & bit) != 0u;
     if (hit) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             if ((bit & (1u << i)) && (s_latched_press_mask & (1u << i))) {
                 if (out_x) *out_x = s_latched_press_x[i];
                 if (out_y) *out_y = s_latched_press_y[i];
@@ -512,13 +553,13 @@ bool mouse_peek_latched_press(int button, int32_t *out_x, int32_t *out_y) {
 }
 
 bool mouse_consume_latched_press(int button, int32_t *out_x, int32_t *out_y) {
-    uint32_t bit = (uint32_t)button & 0x07u;
+    uint32_t bit = (uint32_t)button & 0x1Fu;
     if (bit == 0u) return false;
     ipo_reg_t flags = spin_lock_irqsave(&s_mouse_lock);
     bool hit = (s_latched_press_mask & bit) != 0u;
     if (hit) {
         bool wrote = false;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             uint32_t mask = (1u << i);
             if ((bit & mask) && (s_latched_press_mask & mask)) {
                 if (!wrote) {
@@ -563,7 +604,7 @@ void mouse_inject_event(int32_t dx_or_x, int32_t dy_or_y, int32_t dz,
     current_mouse_state.buttons = buttons_mask;
     {
         uint32_t rising = buttons_mask & ~prev_buttons;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             uint32_t bit = (1u << i);
             if (rising & bit) {
                 s_latched_press_mask |= bit;

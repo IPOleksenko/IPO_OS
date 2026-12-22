@@ -3,8 +3,10 @@
 #include <driver/input/mouse.h>
 #include <driver/pci.h>
 #include <kernel/smp.h>
+#include <memory/address_space.h>
 #include <memory/kmalloc.h>
 #include <memory/memory_map.h>
+#include <system/timer.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -131,17 +133,32 @@ static vio_in_dev_t *s_vio_devs = NULL;
 static uint32_t s_vio_count = 0u;
 static uint32_t s_vio_cap = 0u;
 static spinlock_t s_vio_poll_lock = {0};
+static volatile int s_vio_initialized = 0;
 
 static void *vio_in_map_cap(const pci_device_t *pdev, uint8_t cap_off, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (cap_off > 0xECu) return NULL;
     uint8_t bar_idx = pci_read_byte(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 4u));
     if (bar_idx >= pdev->bar_count || pci_bar_is_io(pdev, bar_idx)) return NULL;
     uint64_t base = pci_get_bar_addr(pdev, bar_idx);
+    uint64_t bar_sz = pci_get_bar_size(pdev, bar_idx);
     if (base == 0ULL) return NULL;
     uint32_t off = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 8u));
     uint32_t len = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 12u));
+    if (bar_sz != 0ULL && ((uint64_t)off >= bar_sz || (uint64_t)len > bar_sz - (uint64_t)off)) return NULL;
+    if (base > UINT64_MAX - (uint64_t)off) return NULL;
     size_t map_len = len ? (size_t)len : 4096u;
-    if (out_len) *out_len = map_len;
-    return pci_map_bar(base + (uint64_t)off, map_len);
+    void *ptr = pci_map_bar(base + (uint64_t)off, map_len);
+    if (ptr && out_len) *out_len = map_len;
+    return ptr;
+}
+
+static void vio_in_free_pages(void *ptr, size_t bytes) {
+    if (!ptr) return;
+    size_t aligned = (bytes + 4095u) & ~(size_t)4095u;
+    for (size_t off = 0u; off < aligned; off += 4096u) {
+        memory_page_free((uint8_t *)ptr + off);
+    }
 }
 
 static void vio_in_cfg_free(vio_in_cfg_t *cfg) {
@@ -255,6 +272,7 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
 
     volatile vio_in_common_t *common = NULL;
     volatile uint8_t *notify_base = NULL;
+    size_t notify_len = 0u;
     uint32_t notify_mult = 0u;
     volatile uint8_t *dev_cfg_mmio = NULL;
     size_t dev_cfg_len = 0u;
@@ -263,7 +281,7 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     size_t visited_cnt = 0u;
     size_t visited_cap = 0u;
     uint8_t cap_off = (uint8_t)(pci_read_byte(pdev->bus, pdev->slot, pdev->func, 0x34u) & 0xFCu);
-    while (cap_off >= 0x40u) {
+    while (cap_off >= 0x40u && cap_off <= 0xECu) {
         bool seen = false;
         for (size_t vi = 0u; vi < visited_cnt; vi++) {
             if (visited_caps[vi] == cap_off) { seen = true; break; }
@@ -278,9 +296,11 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
         if (id == 0x09u && clen >= 16u) {
             uint8_t ctype = pci_read_byte(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 3u));
             if (ctype == VIO_CAP_COMMON && !common) {
-                common = (volatile vio_in_common_t *)vio_in_map_cap(pdev, cap_off, NULL);
-            } else if (ctype == VIO_CAP_NOTIFY && !notify_base && clen >= 20u) {
-                notify_base = (volatile uint8_t *)vio_in_map_cap(pdev, cap_off, NULL);
+                size_t cl = 0u;
+                common = (volatile vio_in_common_t *)vio_in_map_cap(pdev, cap_off, &cl);
+                if (cl < sizeof(vio_in_common_t)) common = NULL;
+            } else if (ctype == VIO_CAP_NOTIFY && !notify_base && clen >= 20u && cap_off <= 0xE8u) {
+                notify_base = (volatile uint8_t *)vio_in_map_cap(pdev, cap_off, &notify_len);
                 notify_mult = pci_read_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(cap_off + 16u));
             } else if (ctype == VIO_CAP_DEVICE && !dev_cfg_mmio) {
                 dev_cfg_mmio = (volatile uint8_t *)vio_in_map_cap(pdev, cap_off, &dev_cfg_len);
@@ -345,7 +365,14 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     vio_in_cfg_free(&cfg);
 
     common->device_status = 0u;
-    __sync_synchronize();
+    uint32_t rt0 = timer_millis();
+    while (common->device_status != 0u && timer_elapsed_ms(rt0) < 200u) {
+        __asm__ volatile("pause");
+    }
+    if (common->device_status != 0u) {
+        if (dev_name) kfree(dev_name);
+        return false;
+    }
     common->device_status = 1u | 2u;
     __sync_synchronize();
     common->device_feature_select = 0u;
@@ -353,12 +380,18 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     common->driver_feature = 0u;
     common->device_feature_select = 1u;
     uint32_t f_hi = common->device_feature;
+    if ((f_hi & 1u) == 0u) {
+        common->device_status = 0x80u;
+        if (dev_name) kfree(dev_name);
+        return false;
+    }
     common->driver_feature_select = 1u;
-    common->driver_feature = f_hi & 1u;
+    common->driver_feature = 1u;
     __sync_synchronize();
     common->device_status = 1u | 2u | 8u;
     __sync_synchronize();
     if ((common->device_status & 8u) == 0u) {
+        common->device_status = 0x80u;
         if (dev_name) kfree(dev_name);
         return false;
     }
@@ -366,7 +399,14 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     common->queue_select = 0u;
     __sync_synchronize();
     uint16_t qsz = common->queue_size;
-    if (qsz == 0u) {
+    if (qsz < 2u || (qsz & (uint16_t)(qsz - 1u)) != 0u) {
+        common->device_status = 0x80u;
+        if (dev_name) kfree(dev_name);
+        return false;
+    }
+    uint64_t n_off = (uint64_t)common->queue_notify_off * (uint64_t)notify_mult;
+    if (n_off + 2ULL > (uint64_t)notify_len) {
+        common->device_status = 0x80u;
         if (dev_name) kfree(dev_name);
         return false;
     }
@@ -379,9 +419,21 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     uint32_t ring_total = (used_off + used_bytes + 4095u) & ~4095u;
     uint32_t ev_total = ((uint32_t)qsz * (uint32_t)sizeof(vio_in_event_t) + 4095u) & ~4095u;
 
-    uint8_t *ring_va = (uint8_t *)memory_map_alloc(ring_total, 4096u);
-    vio_in_event_t *ev_va = (vio_in_event_t *)memory_map_alloc(ev_total, 4096u);
+    uint8_t *ring_va = (uint8_t *)memory_pages_alloc_contiguous(ring_total, 4096u);
+    vio_in_event_t *ev_va = (vio_in_event_t *)memory_pages_alloc_contiguous(ev_total, 4096u);
     if (!ring_va || !ev_va) {
+        vio_in_free_pages(ring_va, ring_total);
+        vio_in_free_pages(ev_va, ev_total);
+        common->device_status = 0x80u;
+        if (dev_name) kfree(dev_name);
+        return false;
+    }
+    uint64_t rphys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ring_va, false);
+    uint64_t ev_phys = (uint64_t)address_space_virt_to_phys((ipo_vaddr_t)(uintptr_t)ev_va, false);
+    if (rphys == 0ULL || ev_phys == 0ULL) {
+        vio_in_free_pages(ring_va, ring_total);
+        vio_in_free_pages(ev_va, ev_total);
+        common->device_status = 0x80u;
         if (dev_name) kfree(dev_name);
         return false;
     }
@@ -392,6 +444,9 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
         uint32_t nc = s_vio_cap ? (s_vio_cap * 2u) : 4u;
         vio_in_dev_t *na = (vio_in_dev_t *)krealloc(s_vio_devs, (size_t)nc * sizeof(vio_in_dev_t));
         if (!na) {
+            vio_in_free_pages(ring_va, ring_total);
+            vio_in_free_pages(ev_va, ev_total);
+            common->device_status = 0x80u;
             if (dev_name) kfree(dev_name);
             return false;
         }
@@ -402,7 +457,7 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     vio_in_dev_t *d = &s_vio_devs[s_vio_count];
     memset(d, 0, sizeof(*d));
     d->common = common;
-    d->notify_ptr = (volatile uint16_t *)(notify_base + (uint32_t)common->queue_notify_off * notify_mult);
+    d->notify_ptr = (volatile uint16_t *)(notify_base + (size_t)n_off);
     d->dev_cfg_mmio = dev_cfg_mmio;
     d->dev_cfg_len = dev_cfg_len;
     d->qsz = qsz;
@@ -419,7 +474,6 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     d->abs_max_y = max_y;
 
     d->avail->flags = 1u; /* NO_INT */
-    uint64_t ev_phys = (uint64_t)(uintptr_t)ev_va;
     for (uint16_t idx = 0u; idx < qsz; idx++) {
         d->desc[idx].addr  = ev_phys + (uint64_t)idx * sizeof(vio_in_event_t);
         d->desc[idx].len   = sizeof(vio_in_event_t);
@@ -430,7 +484,6 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     __sync_synchronize();
     d->avail->idx = qsz;
 
-    uint64_t rphys = (uint64_t)(uintptr_t)ring_va;
     common->queue_msix_vector = 0xFFFFu;
     common->queue_desc_lo   = (uint32_t)rphys;
     common->queue_desc_hi   = (uint32_t)(rphys >> 32);
@@ -456,6 +509,9 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
 }
 
 void virtio_input_init(void) {
+    if (__atomic_exchange_n(&s_vio_initialized, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
     if (pci_get_count() == 0u) pci_scan_all(NULL, NULL);
     uint32_t pcnt = pci_get_count();
     for (uint32_t i = 0u; i < pcnt; i++) {
@@ -468,14 +524,18 @@ void virtio_input_init(void) {
 
 void virtio_input_poll(void) {
     if (s_vio_count == 0u || !s_vio_devs) return;
-    if (!spin_trylock(&s_vio_poll_lock)) return;
+    smp_preempt_disable();
+    if (!spin_trylock(&s_vio_poll_lock)) {
+        smp_preempt_enable();
+        return;
+    }
 
     for (uint32_t d_idx = 0u; d_idx < s_vio_count; d_idx++) {
         vio_in_dev_t *d = &s_vio_devs[d_idx];
         bool consumed = false;
         while (d->last_used != d->used->idx) {
             __sync_synchronize();
-            uint16_t slot = (uint16_t)(d->last_used % d->qsz);
+            uint16_t slot = (uint16_t)(d->last_used & (uint16_t)(d->qsz - 1u));
             uint32_t id = d->used->ring[slot].id;
             if (id < d->qsz) {
                 vio_in_event_t ev = d->events[id];
@@ -496,8 +556,9 @@ void virtio_input_poll(void) {
                         uint8_t sc = 0u;
                         bool e0 = false;
                         if (vio_evdev_to_set1(ev.code, &sc, &e0)) {
-                            if (e0) keyboard_inject_hw_byte(0xE0u);
-                            keyboard_inject_hw_byte(ev.value ? sc : (uint8_t)(sc | 0x80u));
+                            uint8_t code = ev.value ? sc : (uint8_t)(sc | 0x80u);
+                            if (e0) keyboard_inject_hw_pair(0xE0u, code);
+                            else keyboard_inject_hw_byte(code);
                         }
                     }
                 } else if (ev.type == VIO_EV_REL) {
@@ -516,16 +577,16 @@ void virtio_input_poll(void) {
                             mouse_get_bounds(&bw, &bh);
                             if (bw <= 0) bw = 320;
                             if (bh <= 0) bh = 200;
-                            int32_t rx = d->abs_x - d->abs_min_x;
-                            int32_t ry = d->abs_y - d->abs_min_y;
-                            int32_t span_x = d->abs_max_x - d->abs_min_x;
-                            int32_t span_y = d->abs_max_y - d->abs_min_y;
+                            int64_t rx = (int64_t)d->abs_x - (int64_t)d->abs_min_x;
+                            int64_t ry = (int64_t)d->abs_y - (int64_t)d->abs_min_y;
+                            int64_t span_x = (int64_t)d->abs_max_x - (int64_t)d->abs_min_x;
+                            int64_t span_y = (int64_t)d->abs_max_y - (int64_t)d->abs_min_y;
                             if (rx < 0) rx = 0;
                             if (rx > span_x) rx = span_x;
                             if (ry < 0) ry = 0;
                             if (ry > span_y) ry = span_y;
-                            int32_t sx = (int32_t)(((int64_t)rx * (int64_t)bw) / ((int64_t)span_x + 1));
-                            int32_t sy = (int32_t)(((int64_t)ry * (int64_t)bh) / ((int64_t)span_y + 1));
+                            int32_t sx = (int32_t)((rx * (int64_t)bw) / (span_x + 1));
+                            int32_t sy = (int32_t)((ry * (int64_t)bh) / (span_y + 1));
                             if (sx >= bw) sx = bw - 1;
                             if (sy >= bh) sy = bh - 1;
                             mouse_inject_event(sx, sy, d->rel_dz, d->btn_mask, true);
@@ -539,7 +600,7 @@ void virtio_input_poll(void) {
                     }
                 }
                 uint16_t aidx = d->avail->idx;
-                d->avail->ring[aidx % d->qsz] = (uint16_t)id;
+                d->avail->ring[aidx & (uint16_t)(d->qsz - 1u)] = (uint16_t)id;
                 __sync_synchronize();
                 d->avail->idx = (uint16_t)(aidx + 1u);
                 consumed = true;
@@ -553,6 +614,7 @@ void virtio_input_poll(void) {
     }
 
     spin_unlock(&s_vio_poll_lock);
+    smp_preempt_enable();
 }
 
 uint32_t virtio_input_get_device_count(void) {

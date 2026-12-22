@@ -553,8 +553,14 @@ static bool acpi_check_range_for_rsdp(uint32_t start, uint32_t end, uint32_t *ou
 }
 
 static bool acpi_find_rsdp_dyn(uint32_t *out_addr, uint8_t *out_rev, char **out_oem, uint32_t *out_rsdt) {
-    if (acpi_check_range_for_rsdp(0x9F000, 0xA0000, out_addr, out_rev, out_oem, out_rsdt)) {
-        return true;
+    uint16_t ebda_seg = *(const volatile uint16_t *)0x040Eu;
+    uint32_t ebda_addr = ((uint32_t)ebda_seg) << 4;
+    if (ebda_addr >= 0x80000u && ebda_addr < 0xA0000u) {
+        uint32_t ebda_end = ebda_addr + 1024u;
+        if (ebda_end > 0xA0000u) ebda_end = 0xA0000u;
+        if (acpi_check_range_for_rsdp(ebda_addr, ebda_end, out_addr, out_rev, out_oem, out_rsdt)) {
+            return true;
+        }
     }
     return acpi_check_range_for_rsdp(0xE0000, 0x100000, out_addr, out_rev, out_oem, out_rsdt);
 }
