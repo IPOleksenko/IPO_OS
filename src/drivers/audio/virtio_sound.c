@@ -27,8 +27,20 @@
 #define VSND_S_OK               0x8000u
 
 #define VSND_PCM_FMT_S16        5u
+#define VSND_PCM_RATE_5512      0u
+#define VSND_PCM_RATE_8000      1u
+#define VSND_PCM_RATE_11025     2u
+#define VSND_PCM_RATE_16000     3u
+#define VSND_PCM_RATE_22050     4u
+#define VSND_PCM_RATE_32000     5u
 #define VSND_PCM_RATE_44100     6u
 #define VSND_PCM_RATE_48000     7u
+#define VSND_PCM_RATE_64000     8u
+#define VSND_PCM_RATE_88200     9u
+#define VSND_PCM_RATE_96000     10u
+#define VSND_PCM_RATE_176400    11u
+#define VSND_PCM_RATE_192000    12u
+#define VSND_PCM_RATE_384000    13u
 
 typedef struct __attribute__((packed)) {
     uint64_t addr;
@@ -349,10 +361,9 @@ static bool vsnd_ctrl_exec(const void *req, uint32_t req_len, void *resp, uint32
     __sync_synchronize();
     *q->notify_ptr = 0u;
 
-    uint32_t t0 = timer_millis();
     while (q->used->idx == q->last_used) {
-        if (timer_elapsed_ms(t0) > 500u) {
-            /* Quarantine controller so timed-out DMA buffer isn't overwritten in flight */
+        uint8_t st = s_vsnd.common->device_status;
+        if (st == 0xFFu || (st & 0x40u) != 0u) {
             s_vsnd.dead = true;
             spin_unlock_nopreempt(&s_vsnd.ctrl_lock);
             return false;
@@ -740,13 +751,14 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
     }
 
     s_vsnd.common->device_status = 0u;
-    uint32_t rt0 = timer_millis();
-    while (s_vsnd.common->device_status != 0u && timer_elapsed_ms(rt0) < 200u) {
+    for (;;) {
+        uint8_t st = s_vsnd.common->device_status;
+        if (st == 0u) break;
+        if (st == 0xFFu) {
+            memset(&s_vsnd, 0, sizeof(s_vsnd));
+            return NULL;
+        }
         __asm__ volatile("pause");
-    }
-    if (s_vsnd.common->device_status != 0u) {
-        memset(&s_vsnd, 0, sizeof(s_vsnd));
-        return NULL;
     }
     s_vsnd.common->device_status = 1u | 2u;
     __sync_synchronize();
@@ -847,23 +859,53 @@ const audio_hw_ops_t *virtio_sound_probe(void) {
         return NULL;
     }
 
+    /* Pick any supported device PCM rate, preferring common defaults first. */
+    static const struct {
+        uint8_t  rate_enum;
+        uint32_t hz;
+    } k_vsnd_rates[] = {
+        { VSND_PCM_RATE_44100,   44100u },
+        { VSND_PCM_RATE_48000,   48000u },
+        { VSND_PCM_RATE_96000,   96000u },
+        { VSND_PCM_RATE_88200,   88200u },
+        { VSND_PCM_RATE_192000, 192000u },
+        { VSND_PCM_RATE_176400, 176400u },
+        { VSND_PCM_RATE_384000, 384000u },
+        { VSND_PCM_RATE_64000,   64000u },
+        { VSND_PCM_RATE_32000,   32000u },
+        { VSND_PCM_RATE_22050,   22050u },
+        { VSND_PCM_RATE_16000,   16000u },
+        { VSND_PCM_RATE_11025,   11025u },
+        { VSND_PCM_RATE_8000,     8000u },
+        { VSND_PCM_RATE_5512,     5512u },
+    };
+
     for (uint32_t i = 0u; i < stream_cnt; i++) {
         vsnd_pcm_info_t info;
         vsnd_pcm_info_from_raw(&info, qresp + 4u + (size_t)i * VSND_PCM_INFO_WIRE_BYTES, VSND_PCM_INFO_WIRE_BYTES);
         if ((info.formats & (1ULL << VSND_PCM_FMT_S16)) != 0ULL) {
-            bool r441 = (info.rates & (1ULL << VSND_PCM_RATE_44100)) != 0ULL;
-            bool r480 = (info.rates & (1ULL << VSND_PCM_RATE_48000)) != 0ULL;
-            if (r441 || r480) {
+            bool found_rate = false;
+            uint8_t picked_enum = 0u;
+            uint32_t picked_hz = 0u;
+            for (size_t ri = 0u; ri < sizeof(k_vsnd_rates) / sizeof(k_vsnd_rates[0]); ri++) {
+                if ((info.rates & (1ULL << k_vsnd_rates[ri].rate_enum)) != 0ULL) {
+                    picked_enum = k_vsnd_rates[ri].rate_enum;
+                    picked_hz   = k_vsnd_rates[ri].hz;
+                    found_rate  = true;
+                    break;
+                }
+            }
+            if (found_rate) {
                 if (info.direction == 0u && !s_vsnd.has_out) {
                     s_vsnd.has_out = true;
                     s_vsnd.out_stream_id = i;
-                    s_vsnd.out_rate_enum = r441 ? VSND_PCM_RATE_44100 : VSND_PCM_RATE_48000;
-                    s_vsnd.out_rate_hz   = r441 ? 44100u : 48000u;
+                    s_vsnd.out_rate_enum = picked_enum;
+                    s_vsnd.out_rate_hz   = picked_hz;
                 } else if (info.direction == 1u && !s_vsnd.has_in && s_vsnd.rxq.ring_mem) {
                     s_vsnd.has_in = true;
                     s_vsnd.in_stream_id = i;
-                    s_vsnd.in_rate_enum = r441 ? VSND_PCM_RATE_44100 : VSND_PCM_RATE_48000;
-                    s_vsnd.in_rate_hz   = r441 ? 44100u : 48000u;
+                    s_vsnd.in_rate_enum = picked_enum;
+                    s_vsnd.in_rate_hz   = picked_hz;
                 }
             }
         }

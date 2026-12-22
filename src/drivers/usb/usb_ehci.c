@@ -129,7 +129,7 @@ static bool ehci_exec_qtd_pages_locked(ehci_ctrl_t *c, uint8_t addr, uint8_t ep,
     ehci_wr32(c->op, 0x18u, (uint32_t)c->qh_pa);
     ehci_wr32(c->op, 0x00u, ehci_rd32(c->op, 0x00u) | 0x20u);
 
-    uint32_t t0 = timer_millis();
+    (void)timeout_ms;
     bool ok = false;
     bool finished = false;
     for (;;) {
@@ -142,13 +142,24 @@ static bool ehci_exec_qtd_pages_locked(ehci_ctrl_t *c, uint8_t addr, uint8_t ep,
             ok = (tok & 0x78u) == 0u;
             break;
         }
-        if (timer_elapsed_ms(t0) > timeout_ms) break;
+        uint32_t usts = ehci_rd32(c->op, 0x04u);
+        if (usts == 0xFFFFFFFFu || (usts & 0x10u) != 0u) { /* Host System Error or unplug */
+            c->dead = true;
+            break;
+        }
         __asm__ volatile("pause");
     }
 
     ehci_wr32(c->op, 0x00u, ehci_rd32(c->op, 0x00u) & ~0x20u);
-    uint32_t t1 = timer_millis();
-    while ((ehci_rd32(c->op, 0x04u) & 0x8000u) && timer_elapsed_ms(t1) < 50u) __asm__ volatile("pause");
+    for (;;) {
+        uint32_t usts = ehci_rd32(c->op, 0x04u);
+        if ((usts & 0x8000u) == 0u) break; /* Async Schedule Status cleared */
+        if (usts == 0xFFFFFFFFu || (usts & 0x10u) != 0u) {
+            c->dead = true;
+            break;
+        }
+        __asm__ volatile("pause");
+    }
     if (!finished && (ehci_rd32(c->op, 0x04u) & 0x8000u)) {
         /* Async schedule refused to halt: quarantine controller so live DMA buffers aren't reused */
         c->dead = true;
@@ -455,16 +466,10 @@ static void ehci_probe_one(const pci_device_t *pdev) {
         if ((leg & 0xFFu) == 1u) {
             if (leg & (1u << 16)) {
                 pci_write_dword(pdev->bus, pdev->slot, pdev->func, eecp, leg | (1u << 24));
-                uint32_t t0 = timer_millis();
-                while ((pci_read_dword(pdev->bus, pdev->slot, pdev->func, eecp) & (1u << 16)) &&
-                       timer_elapsed_ms(t0) < 500u) {
+                for (;;) {
+                    uint32_t cur = pci_read_dword(pdev->bus, pdev->slot, pdev->func, eecp);
+                    if (cur == 0xFFFFFFFFu || (cur & (1u << 16)) == 0u) break;
                     __asm__ volatile("pause");
-                }
-                if (pci_read_dword(pdev->bus, pdev->slot, pdev->func, eecp) & (1u << 16)) {
-                    /* Force SMI disable in USBLEGCTLSTS (eecp+4) if offset valid */
-                    if (eecp <= 0xF8u) {
-                        pci_write_dword(pdev->bus, pdev->slot, pdev->func, (uint8_t)(eecp + 4u), 0u);
-                    }
                 }
             }
             break;
@@ -512,24 +517,33 @@ static void ehci_probe_one(const pci_device_t *pdev) {
 
     /* Halt, Reset, disable interrupts, clear status, set CTRLDSSEGMENT=0 */
     ehci_wr32(c->op, 0x00u, ehci_rd32(c->op, 0x00u) & ~0x31u);
-    uint32_t t0 = timer_millis();
-    while (!(ehci_rd32(c->op, 0x04u) & 0x1000u) && timer_elapsed_ms(t0) < 100u) __asm__ volatile("pause");
+    for (;;) {
+        uint32_t st = ehci_rd32(c->op, 0x04u);
+        if (st == 0xFFFFFFFFu || (st & 0x1000u) != 0u) break;
+        __asm__ volatile("pause");
+    }
     ehci_wr32(c->op, 0x00u, 0x00000002u); /* HCRESET */
-    t0 = timer_millis();
-    while ((ehci_rd32(c->op, 0x00u) & 0x02u) && timer_elapsed_ms(t0) < 200u) __asm__ volatile("pause");
-    if (ehci_rd32(c->op, 0x00u) & 0x02u) {
-        memory_page_free(meta);
-        for (uint32_t i = 0u; i < EHCI_BOUNCE_PAGES; i++) memory_page_free(c->bounce[i]);
-        kfree(c);
-        return;
+    for (;;) {
+        uint32_t cmd = ehci_rd32(c->op, 0x00u);
+        if (cmd == 0xFFFFFFFFu) {
+            memory_page_free(meta);
+            for (uint32_t i = 0u; i < EHCI_BOUNCE_PAGES; i++) memory_page_free(c->bounce[i]);
+            kfree(c);
+            return;
+        }
+        if ((cmd & 0x02u) == 0u) break;
+        __asm__ volatile("pause");
     }
     ehci_wr32(c->op, 0x08u, 0u); /* USBINTR = 0 */
     ehci_wr32(c->op, 0x04u, 0x3Fu); /* clear USBSTS */
     ehci_wr32(c->op, 0x10u, 0u); /* CTRLDSSEGMENT = 0 */
     ehci_wr32(c->op, 0x40u, 1u); /* CONFIGFLAG = 1 */
     ehci_wr32(c->op, 0x00u, (8u << 16) | 1u); /* RS=1, ITC=8 */
-    t0 = timer_millis();
-    while ((ehci_rd32(c->op, 0x04u) & 0x1000u) && timer_elapsed_ms(t0) < 100u) __asm__ volatile("pause");
+    for (;;) {
+        uint32_t st = ehci_rd32(c->op, 0x04u);
+        if (st == 0xFFFFFFFFu || (st & 0x1000u) == 0u) break;
+        __asm__ volatile("pause");
+    }
 
     uint8_t next_addr = 1u;
     uint32_t registered_here = 0u;

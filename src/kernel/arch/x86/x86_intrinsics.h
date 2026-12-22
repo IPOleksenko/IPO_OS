@@ -132,6 +132,30 @@ static inline bool x86_has_cpuid(void) {
     return ((f1 ^ f2) & (ipo_reg_t)0x00200000u) != 0u;
 }
 
+static inline bool x86_is_486_or_newer(void) {
+    /* Checks whether the alignment-check flag can be toggled to detect extended atomic support. */
+    ipo_reg_t f1 = x86_read_flags();
+    ipo_reg_t toggled = f1 ^ (ipo_reg_t)0x00040000u;
+    x86_write_flags(toggled);
+    ipo_reg_t f2 = x86_read_flags();
+    x86_write_flags(f1);
+    return ((f1 ^ f2) & (ipo_reg_t)0x00040000u) != 0u;
+}
+
+static inline bool x86_has_pse(void) {
+    if (!x86_has_cpuid()) return false;
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    x86_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+    return (edx & (1u << 3)) != 0u;
+}
+
+static inline bool x86_has_cx8(void) {
+    if (!x86_has_cpuid()) return false;
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    x86_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+    return (edx & (1u << 8)) != 0u;
+}
+
 static inline uint64_t x86_rdmsr(uint32_t msr) {
     uint32_t lo = 0u, hi = 0u;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));

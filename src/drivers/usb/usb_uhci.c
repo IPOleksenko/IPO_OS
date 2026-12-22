@@ -107,6 +107,7 @@ static inline uint32_t uhci_token(uint8_t pid, uint8_t addr, uint8_t ep, uint8_t
 }
 
 static bool uhci_run_tds_locked(uhci_ctrl_t *c, uint32_t n_tds, uint32_t timeout_ms, bool *out_stall) {
+    (void)timeout_ms;
     if (out_stall) *out_stall = false;
     if (c->dead || n_tds == 0u || n_tds > UHCI_MAX_TDS) return false;
     c->qh->head_link = 1u;
@@ -118,7 +119,6 @@ static bool uhci_run_tds_locked(uhci_ctrl_t *c, uint32_t n_tds, uint32_t timeout
     __asm__ volatile("mfence" ::: "memory");
     outw((uint16_t)(c->io + UHCI_REG_USBCMD), 0x00C1u); /* RS | CF | MAXP */
 
-    uint32_t t0 = timer_millis();
     bool ok = true;
     for (;;) {
         bool all_done = true;
@@ -140,18 +140,24 @@ static bool uhci_run_tds_locked(uhci_ctrl_t *c, uint32_t n_tds, uint32_t timeout
             }
         }
         if (all_done) break;
-        if (timer_elapsed_ms(t0) > timeout_ms) { ok = false; break; }
+        uint16_t usts = inw((uint16_t)(c->io + UHCI_REG_USBSTS));
+        if (usts == 0xFFFFu || (usts & 0x0018u) != 0u) { /* HostSystemError | HCProcessError | unplug */
+            ok = false;
+            c->dead = true;
+            break;
+        }
         __asm__ volatile("pause");
     }
 
     outw((uint16_t)(c->io + UHCI_REG_USBCMD), 0x0000u);
-    uint32_t t1 = timer_millis();
-    while ((inw((uint16_t)(c->io + UHCI_REG_USBSTS)) & 0x0020u) == 0u &&
-           timer_elapsed_ms(t1) < 20u) {
+    for (;;) {
+        uint16_t usts = inw((uint16_t)(c->io + UHCI_REG_USBSTS));
+        if (usts & 0x0020u) break; /* HCHalted */
+        if (usts == 0xFFFFu || (usts & 0x0018u) != 0u) {
+            c->dead = true;
+            break;
+        }
         __asm__ volatile("pause");
-    }
-    if ((inw((uint16_t)(c->io + UHCI_REG_USBSTS)) & 0x0020u) == 0u) {
-        c->dead = true;
     }
     return ok;
 }
@@ -493,11 +499,12 @@ static void uhci_probe_one(const pci_device_t *pdev) {
     outw((uint16_t)(io + UHCI_REG_USBCMD), 0x0004u);
     uhci_delay_ms(20u);
     outw((uint16_t)(io + UHCI_REG_USBCMD), 0x0002u);
-    uint32_t t0 = timer_millis();
-    while ((inw((uint16_t)(io + UHCI_REG_USBCMD)) & 0x0002u) && timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint16_t cmd = inw((uint16_t)(io + UHCI_REG_USBCMD));
+        if (cmd == 0xFFFFu) return;
+        if ((cmd & 0x0002u) == 0u) break;
         __asm__ volatile("pause");
     }
-    if (inw((uint16_t)(io + UHCI_REG_USBCMD)) & 0x0002u) return;
     outw((uint16_t)(io + UHCI_REG_USBINTR), 0u);
     outw((uint16_t)(io + UHCI_REG_USBSTS), 0x003Fu);
     outb((uint16_t)(io + UHCI_REG_SOFMOD), 0x40u);

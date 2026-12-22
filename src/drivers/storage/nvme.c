@@ -124,16 +124,11 @@ static inline void nvme_ring_cq_db(nvme_ctrl_t *c, uint16_t qid, uint16_t head) 
 }
 
 static bool nvme_wait_ready(nvme_ctrl_t *c, bool want_ready) {
-    uint32_t start_ms = timer_millis();
-    uint32_t limit_ms = c->timeout_ms ? c->timeout_ms : 5000u;
-    for (uint32_t i = 0u; ; i++) {
+    for (;;) {
         uint32_t csts = nvme_read32(c, NVME_REG_CSTS);
-        if (csts & 2u) return false; /* CSTS.CFS fatal controller error */
+        if (csts == 0xFFFFFFFFu || (csts & 2u) != 0u) return false; /* unplug or CSTS.CFS fatal error */
         bool rdy = (csts & 1u) != 0u;
         if (rdy == want_ready) return true;
-        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - start_ms) >= limit_ms) {
-            return false;
-        }
         __asm__ volatile("pause");
     }
 }
@@ -156,10 +151,7 @@ static bool nvme_submit_sync(nvme_ctrl_t *c, uint16_t qid,
     __asm__ volatile("mfence" ::: "memory");
     nvme_ring_sq_db(c, qid, tail);
 
-    uint32_t start_ms = timer_millis();
-    uint32_t limit_ms = c->timeout_ms ? c->timeout_ms : 5000u;
-    if (limit_ms < 5000u) limit_ms = 5000u;
-    for (uint32_t spin = 0u; ; spin++) {
+    for (;;) {
         volatile nvme_cqe_t *cqe = &cq[*cq_head];
         uint16_t st = cqe->status;
         uint8_t phase = (uint8_t)(st & 1u);
@@ -173,17 +165,16 @@ static bool nvme_submit_sync(nvme_ctrl_t *c, uint16_t qid,
                 *cq_phase ^= 1u;
             }
             nvme_ring_cq_db(c, qid, *cq_head);
-            if (got_cid != cid) continue; /* Discard stale completion from earlier timeout */
+            if (got_cid != cid) continue; /* Discard stale completion */
             if (out_dw0) *out_dw0 = dw0;
             return (sc == 0u);
         }
-        if ((spin & 0x3FFu) == 0u && (uint32_t)(timer_millis() - start_ms) >= limit_ms) {
-            break;
+        uint32_t csts = nvme_read32(c, NVME_REG_CSTS);
+        if (csts == 0xFFFFFFFFu || (csts & 2u) != 0u) { /* unplug or CSTS.CFS fatal error */
+            return false;
         }
         __asm__ volatile("pause");
     }
-    if (out_timed_out) *out_timed_out = true;
-    return false;
 }
 
 static bool nvme_admin_cmd(nvme_ctrl_t *c, const nvme_sqe_t *cmd, uint32_t *out_dw0) {

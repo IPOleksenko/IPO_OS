@@ -106,6 +106,8 @@ ipo_vaddr_t arch_mmu_get_fault_addr(void);
 uint32_t    arch_mmu_get_paging_levels(void);
 bool        arch_mmu_is_paging_enabled(void);
 void        arch_mmu_enable_paging(ipo_paddr_t root_paddr, uint32_t paging_levels);
+bool        arch_cpu_has_cpuid(void);
+bool        arch_mmu_supports_pse(void);
 bool        arch_mmu_is_vaddr_mapped(ipo_vaddr_t vaddr);
 
 void arch_cpu_backend_init(void);

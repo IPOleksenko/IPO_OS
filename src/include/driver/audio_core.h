@@ -19,11 +19,12 @@
 #define AUDIO_BACKEND_AC97            3
 #define AUDIO_BACKEND_HDA             4
 #define AUDIO_BACKEND_VIRTIO_SND      5
+#define AUDIO_BACKEND_ES1370          6
 
 typedef struct audio_stream {
     int          format;         /* AUDIO_FORMAT_* */
     int          channels;       /* 1 = mono, 2 = stereo */
-    uint32_t     sample_rate;    /* 8000..192000 Hz */
+    uint32_t     sample_rate;    /* Sample rate in Hz */
     const uint8_t *data;
     size_t       data_size;      /* bytes */
     size_t       cursor;         /* byte offset */

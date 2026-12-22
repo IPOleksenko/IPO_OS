@@ -135,20 +135,18 @@ static bool ahci_stop_cmd(volatile uint8_t *port) {
     uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
     cmd &= ~(AHCI_CMD_ST | AHCI_CMD_FRE);
     ahci_write32(port, AHCI_PORT_CMD, cmd);
-    uint32_t start = timer_millis();
-    for (uint32_t i = 0; ; i++) {
+    for (;;) {
         uint32_t c = ahci_read32(port, AHCI_PORT_CMD);
+        if (c == 0xFFFFFFFFu) return false;
         if ((c & (AHCI_CMD_FR | AHCI_CMD_CR)) == 0u) return true;
-        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - start) >= 500u) return false;
         __asm__ volatile("pause");
     }
 }
 
 static void ahci_start_cmd(volatile uint8_t *port) {
-    uint32_t start = timer_millis();
-    for (uint32_t i = 0; ; i++) {
-        if ((ahci_read32(port, AHCI_PORT_CMD) & AHCI_CMD_CR) == 0u) break;
-        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - start) >= 500u) break;
+    for (;;) {
+        uint32_t c = ahci_read32(port, AHCI_PORT_CMD);
+        if (c == 0xFFFFFFFFu || (c & AHCI_CMD_CR) == 0u) break;
         __asm__ volatile("pause");
     }
     uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
@@ -222,11 +220,11 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
                           size_t prdt_count, bool is_write, bool use_lba_mode) {
     volatile uint8_t *port = dev->port;
 
-    uint32_t tfd_start = timer_millis();
-    for (uint32_t i = 0; ; i++) {
+    for (;;) {
         uint32_t tfd = ahci_read32(port, AHCI_PORT_TFD);
+        if (tfd == 0xFFFFFFFFu) return false;
         if ((tfd & 0x88u) == 0u) break;
-        if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - tfd_start) >= 1000u) return false;
+        if ((tfd & 0x21u) != 0u) return false; /* ERR | DF */
         __asm__ volatile("pause");
     }
 
@@ -292,46 +290,27 @@ static bool ahci_exec_cmd(ahci_port_dev_t *dev, uint8_t ata_cmd,
     ahci_write32(port, AHCI_PORT_CI, 1u);
 
     bool ok = false;
-    bool timed_out = true;
-    uint32_t cmd_start = timer_millis();
-    for (uint32_t i = 0; ; i++) {
+    for (;;) {
         uint32_t ci = ahci_read32(port, AHCI_PORT_CI);
         uint32_t is = ahci_read32(port, AHCI_PORT_IS);
+        if (ci == 0xFFFFFFFFu || is == 0xFFFFFFFFu) {
+            ok = false;
+            break;
+        }
         /* TFES(30) | HBFS(29) | HBDS(28) | IFS(27) | INFS(26) | OFS(24) */
         if ((is & 0x7D000000u) != 0u) {
             ahci_write32(port, AHCI_PORT_SERR, 0xFFFFFFFFu);
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
             ok = false;
-            timed_out = false;
             break;
         }
         if ((ci & 1u) == 0u) {
             uint32_t tfd = ahci_read32(port, AHCI_PORT_TFD);
             ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
             ok = (tfd & 0x21u) == 0u;
-            timed_out = false;
             break;
         }
-        if ((i & 0x3FFu) == 0u && (uint32_t)(timer_millis() - cmd_start) >= 15000u) break;
         __asm__ volatile("pause");
-    }
-    if (timed_out) {
-        uint32_t cmd = ahci_read32(port, AHCI_PORT_CMD);
-        ahci_write32(port, AHCI_PORT_CMD, cmd & ~AHCI_CMD_ST);
-        uint32_t st_t = timer_millis();
-        bool cr_stopped = false;
-        for (uint32_t i = 0; ; i++) {
-            if ((ahci_read32(port, AHCI_PORT_CMD) & AHCI_CMD_CR) == 0u) { cr_stopped = true; break; }
-            if ((i & 0xFFu) == 0u && (uint32_t)(timer_millis() - st_t) >= 500u) break;
-            __asm__ volatile("pause");
-        }
-        ahci_write32(port, AHCI_PORT_SERR, 0xFFFFFFFFu);
-        ahci_write32(port, AHCI_PORT_IS, 0xFFFFFFFFu);
-        if (cr_stopped) {
-            ahci_write32(port, AHCI_PORT_CMD, cmd | AHCI_CMD_ST);
-        } else {
-            return false; /* Quarantine dyn_tbl_raw if HBA refused to stop CR */
-        }
     }
     if (dyn_tbl_raw) {
         size_t pg_cnt = (need_bytes + 4095u) / 4096u;
@@ -576,11 +555,10 @@ void ahci_init(void) {
 
         if (ahci_read32(abar, AHCI_HBA_CAP2) & 1u) {
             ahci_write32(abar, AHCI_HBA_BOHC, ahci_read32(abar, AHCI_HBA_BOHC) | 0x02u);
-            uint32_t ho_start = timer_millis();
-            for (uint32_t t = 0u; ; t++) {
+            for (;;) {
                 uint32_t bohc = ahci_read32(abar, AHCI_HBA_BOHC);
+                if (bohc == 0xFFFFFFFFu) break;
                 if ((bohc & 0x01u) == 0u && (bohc & 0x10u) == 0u) break;
-                if ((t & 0xFFu) == 0u && (uint32_t)(timer_millis() - ho_start) >= 2000u) break;
                 __asm__ volatile("pause");
             }
         }

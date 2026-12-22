@@ -313,19 +313,16 @@ static void keyboard_irq1_handler(uint8_t irq, void *ctx) {
 }
 
 static bool kbd_wait_ibf_clear(void) {
-    uint32_t t0 = timer_millis();
-    while (timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
         uint8_t st = inb(KBD_STATUS_PORT);
         if (st == 0xFFu) return false;
         if ((st & KBD_STATUS_INPUT_BUFFER) == 0u) return true;
         io_wait();
     }
-    return false;
 }
 
 static bool kbd_wait_obf_full(uint8_t *out_byte) {
-    uint32_t t0 = timer_millis();
-    while (timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
         uint8_t st = inb(KBD_STATUS_PORT);
         if (st == 0xFFu) return false;
         if (st & KBD_STATUS_OUTPUT_BUFFER) {
@@ -334,7 +331,6 @@ static bool kbd_wait_obf_full(uint8_t *out_byte) {
         }
         io_wait();
     }
-    return false;
 }
 
 void keyboard_init(void) {

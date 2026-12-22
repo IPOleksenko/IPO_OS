@@ -204,15 +204,13 @@ static void pci_probe_vpd_capability(pci_device_t *dev) {
                     vpd_cap = next_cap;
                 }
                 pci_write_word(dev->bus, dev->slot, dev->func, (uint8_t)(cap_ptr + 2u), addr & 0x7FFCu);
-                uint32_t start_ms = timer_millis();
                 uint16_t vpd_addr = 0;
-                uint32_t spins = 0u;
-                while (spins++ < 100000u) {
+                for (;;) {
                     vpd_addr = pci_read_word(dev->bus, dev->slot, dev->func, (uint8_t)(cap_ptr + 2u));
-                    if (vpd_addr & 0x8000u) break;
-                    if ((spins & 0xFFu) == 0u && (uint32_t)(timer_millis() - start_ms) >= 50u) break;
+                    if (vpd_addr == 0xFFFFu || (vpd_addr & 0x8000u) != 0u) break;
+                    __asm__ volatile("pause");
                 }
-                if (!(vpd_addr & 0x8000u)) break;
+                if (vpd_addr == 0xFFFFu || !(vpd_addr & 0x8000u)) break;
                 uint32_t dword = pci_read_dword(dev->bus, dev->slot, dev->func, (uint8_t)(cap_ptr + 4u));
                 memcpy(vpd_buf + addr, &dword, sizeof(dword));
                 read_bytes += 4;

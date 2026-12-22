@@ -108,9 +108,7 @@ static bool hda_verb_corb(uint8_t cad, uint8_t nid, uint32_t payload, uint32_t *
         s_hda.corb_wp = next_wp;
         hda_wr16(HDA_REG_CORBWP, next_wp);
 
-        uint32_t t0 = (uint32_t)timer_millis();
-        uint32_t max_spins = 5000000u; /* safeguard if TSC is absent while IRQ is masked */
-        while (timer_elapsed_ms(t0) < 50u && --max_spins > 0u) {
+        for (;;) {
             uint16_t rwp = hda_rd16(HDA_REG_RIRBWP) & 0x00FFu;
             if (rwp != s_hda.rirb_rp) {
                 __asm__ volatile("lfence" ::: "memory");
@@ -122,27 +120,36 @@ static bool hda_verb_corb(uint8_t cad, uint8_t nid, uint32_t payload, uint32_t *
                 if (out_resp) *out_resp = (uint32_t)(resp_entry & 0xFFFFFFFFULL);
                 return true;
             }
+            if (hda_rd32(HDA_REG_GCTL) == 0xFFFFFFFFu) {
+                spin_unlock_irqrestore(&s_hda.verb_lock, flags);
+                if (out_resp) *out_resp = 0u;
+                return false;
+            }
             __asm__ volatile("pause");
         }
-        /* Per HDA §3.3.30, do NOT fall back to IC/IR while CORB/RIRB DMA is enabled */
-        spin_unlock_irqrestore(&s_hda.verb_lock, flags);
-        if (out_resp) *out_resp = 0u;
-        return false;
     }
 
     /* Immediate Command / Response fallback only when CORB/RIRB DMA is stopped */
-    uint32_t t0 = (uint32_t)timer_millis();
-    uint32_t max_spins = 2000000u;
-    while ((hda_rd16(HDA_REG_IRS) & 0x01u) != 0u && timer_elapsed_ms(t0) < 20u && --max_spins > 0u) {
+    for (;;) {
+        uint16_t irs = hda_rd16(HDA_REG_IRS);
+        if (irs == 0xFFFFu) {
+            spin_unlock_irqrestore(&s_hda.verb_lock, flags);
+            if (out_resp) *out_resp = 0u;
+            return false;
+        }
+        if ((irs & 0x01u) == 0u) break;
         __asm__ volatile("pause");
     }
     hda_wr16(HDA_REG_IRS, 0x02u); /* clear IRV */
     hda_wr32(HDA_REG_IC, cmd);
     hda_wr16(HDA_REG_IRS, 0x01u); /* ICB */
-    t0 = (uint32_t)timer_millis();
-    max_spins = 5000000u;
-    while (timer_elapsed_ms(t0) < 50u && --max_spins > 0u) {
+    for (;;) {
         uint16_t irs = hda_rd16(HDA_REG_IRS);
+        if (irs == 0xFFFFu) {
+            spin_unlock_irqrestore(&s_hda.verb_lock, flags);
+            if (out_resp) *out_resp = 0u;
+            return false;
+        }
         if ((irs & 0x01u) == 0u && (irs & 0x02u) != 0u) {
             uint32_t r = hda_rd32(HDA_REG_IR);
             hda_wr16(HDA_REG_IRS, 0x02u);
@@ -152,9 +159,6 @@ static bool hda_verb_corb(uint8_t cad, uint8_t nid, uint32_t payload, uint32_t *
         }
         __asm__ volatile("pause");
     }
-    spin_unlock_irqrestore(&s_hda.verb_lock, flags);
-    if (out_resp) *out_resp = 0u;
-    return false;
 }
 
 static uint32_t hda_get_param(uint8_t nid, uint8_t param) {
@@ -166,14 +170,23 @@ static uint32_t hda_get_param(uint8_t nid, uint8_t param) {
 static void hda_reset_stream(uint32_t sd_off) {
     uint8_t ctl0 = hda_rd8(sd_off + HDA_SD_CTL);
     hda_wr8(sd_off + HDA_SD_CTL, (uint8_t)(ctl0 & ~0x02u));
-    uint32_t t0 = timer_millis();
-    while ((hda_rd8(sd_off + HDA_SD_CTL) & 0x02u) != 0u && timer_elapsed_ms(t0) < 50u) __asm__ volatile("pause");
+    for (;;) {
+        uint8_t v = hda_rd8(sd_off + HDA_SD_CTL);
+        if (v == 0xFFu || (v & 0x02u) == 0u) break;
+        __asm__ volatile("pause");
+    }
     hda_wr8(sd_off + HDA_SD_CTL, 0x01u);
-    t0 = timer_millis();
-    while ((hda_rd8(sd_off + HDA_SD_CTL) & 0x01u) == 0u && timer_elapsed_ms(t0) < 50u) __asm__ volatile("pause");
+    for (;;) {
+        uint8_t v = hda_rd8(sd_off + HDA_SD_CTL);
+        if (v == 0xFFu || (v & 0x01u) != 0u) break;
+        __asm__ volatile("pause");
+    }
     hda_wr8(sd_off + HDA_SD_CTL, 0x00u);
-    t0 = timer_millis();
-    while ((hda_rd8(sd_off + HDA_SD_CTL) & 0x01u) != 0u && timer_elapsed_ms(t0) < 50u) __asm__ volatile("pause");
+    for (;;) {
+        uint8_t v = hda_rd8(sd_off + HDA_SD_CTL);
+        if (v == 0xFFu || (v & 0x01u) == 0u) break;
+        __asm__ volatile("pause");
+    }
     hda_wr8(sd_off + HDA_SD_STS, 0x1Cu);
 }
 
@@ -239,8 +252,9 @@ static void hda_stop(void) {
     if (!s_hda.initialized || !s_hda.out_running) return;
     uint8_t c0 = hda_rd8(s_hda.osd_off + HDA_SD_CTL);
     hda_wr8(s_hda.osd_off + HDA_SD_CTL, (uint8_t)(c0 & ~0x02u));
-    uint32_t t0 = timer_millis();
-    while ((hda_rd8(s_hda.osd_off + HDA_SD_CTL) & 0x02u) != 0u && timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint8_t v = hda_rd8(s_hda.osd_off + HDA_SD_CTL);
+        if (v == 0xFFu || (v & 0x02u) == 0u) break;
         __asm__ volatile("pause");
     }
     hda_wr8(s_hda.osd_off + HDA_SD_STS, 0x1Cu);
@@ -295,8 +309,9 @@ static void hda_capture_stop(void) {
     if (!s_hda.initialized || !s_hda.in_running) return;
     uint8_t c0 = hda_rd8(s_hda.isd_off + HDA_SD_CTL);
     hda_wr8(s_hda.isd_off + HDA_SD_CTL, (uint8_t)(c0 & ~0x02u));
-    uint32_t t0 = timer_millis();
-    while ((hda_rd8(s_hda.isd_off + HDA_SD_CTL) & 0x02u) != 0u && timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint8_t v = hda_rd8(s_hda.isd_off + HDA_SD_CTL);
+        if (v == 0xFFu || (v & 0x02u) == 0u) break;
         __asm__ volatile("pause");
     }
     hda_wr8(s_hda.isd_off + HDA_SD_STS, 0x1Cu);
@@ -361,10 +376,14 @@ static bool hda_setup_corb_rirb(void) {
 
     hda_wr8(HDA_REG_CORBCTL, 0x00u);
     hda_wr8(HDA_REG_RIRBCTL, 0x00u);
-    uint32_t t0 = timer_millis();
-    while (((hda_rd8(HDA_REG_CORBCTL) & 0x02u) != 0u ||
-            (hda_rd8(HDA_REG_RIRBCTL) & 0x02u) != 0u) &&
-           timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint8_t cc = hda_rd8(HDA_REG_CORBCTL);
+        uint8_t rc = hda_rd8(HDA_REG_RIRBCTL);
+        if (cc == 0xFFu || rc == 0xFFu) {
+            memory_page_free(page);
+            return false;
+        }
+        if ((cc & 0x02u) == 0u && (rc & 0x02u) == 0u) break;
         __asm__ volatile("pause");
     }
 
@@ -384,11 +403,17 @@ static bool hda_setup_corb_rirb(void) {
     hda_wr32(HDA_REG_RIRBUBASE, (uint32_t)(rphys >> 32));
 
     hda_wr16(HDA_REG_CORBRP, 0x8000u);
-    t0 = timer_millis();
-    while ((hda_rd16(HDA_REG_CORBRP) & 0x8000u) == 0u && timer_elapsed_ms(t0) < 20u) __asm__ volatile("pause");
+    for (;;) {
+        uint16_t rp = hda_rd16(HDA_REG_CORBRP);
+        if (rp == 0xFFFFu || (rp & 0x8000u) != 0u) break;
+        __asm__ volatile("pause");
+    }
     hda_wr16(HDA_REG_CORBRP, 0x0000u);
-    t0 = timer_millis();
-    while ((hda_rd16(HDA_REG_CORBRP) & 0x8000u) != 0u && timer_elapsed_ms(t0) < 20u) __asm__ volatile("pause");
+    for (;;) {
+        uint16_t rp = hda_rd16(HDA_REG_CORBRP);
+        if (rp == 0xFFFFu || (rp & 0x8000u) == 0u) break;
+        __asm__ volatile("pause");
+    }
 
     s_hda.corb_wp = 0u;
     s_hda.rirb_rp = 0u;
@@ -480,25 +505,29 @@ const audio_hw_ops_t *hda_probe(void) {
     hda_wr32(HDA_REG_INTCTL, 0u);
     uint32_t gctl = hda_rd32(HDA_REG_GCTL);
     hda_wr32(HDA_REG_GCTL, gctl & ~1u);
-    uint32_t t0 = timer_millis();
-    while ((hda_rd32(HDA_REG_GCTL) & 1u) != 0u && timer_elapsed_ms(t0) < 100u) __asm__ volatile("pause");
-    if ((hda_rd32(HDA_REG_GCTL) & 1u) != 0u) {
-        serial_printf("[hda] probe fail: CRST assert reset timeout (GCTL=0x%x)\n", hda_rd32(HDA_REG_GCTL));
-        memset(&s_hda, 0, sizeof(s_hda));
-        return NULL;
+    for (;;) {
+        uint32_t gv = hda_rd32(HDA_REG_GCTL);
+        if (gv == 0xFFFFFFFFu) {
+            memset(&s_hda, 0, sizeof(s_hda));
+            return NULL;
+        }
+        if ((gv & 1u) == 0u) break;
+        __asm__ volatile("pause");
     }
 
     hda_wr32(HDA_REG_GCTL, hda_rd32(HDA_REG_GCTL) | 1u);
-    t0 = timer_millis();
-    while ((hda_rd32(HDA_REG_GCTL) & 1u) == 0u && timer_elapsed_ms(t0) < 100u) __asm__ volatile("pause");
-    if ((hda_rd32(HDA_REG_GCTL) & 1u) == 0u) {
-        serial_printf("[hda] probe fail: CRST deassert timeout (GCTL=0x%x)\n", hda_rd32(HDA_REG_GCTL));
-        memset(&s_hda, 0, sizeof(s_hda));
-        return NULL;
+    for (;;) {
+        uint32_t gv = hda_rd32(HDA_REG_GCTL);
+        if (gv == 0xFFFFFFFFu) {
+            memset(&s_hda, 0, sizeof(s_hda));
+            return NULL;
+        }
+        if ((gv & 1u) != 0u) break;
+        __asm__ volatile("pause");
     }
 
     /* HDA §4.3: wait >= 521 us after CRST=1 for codec link discovery */
-    t0 = timer_millis();
+    uint32_t t0 = timer_millis();
     while (timer_elapsed_ms(t0) < 5u) __asm__ volatile("pause");
 
     uint16_t statests = hda_rd16(HDA_REG_STATESTS);
@@ -619,9 +648,42 @@ const audio_hw_ops_t *hda_probe(void) {
         memset(&s_hda, 0, sizeof(s_hda));
         return NULL;
     }
-    bool supports_44100 = (pcm_caps == 0u) || ((pcm_caps & (1u << 5)) != 0u);
-    s_hda.sd_fmt = supports_44100 ? 0x4011u : 0x0011u;
-    uint32_t hw_rate = supports_44100 ? 44100u : 48000u;
+    /* Pick the best supported 16-bit stereo PCM sample rate reported by the codec. */
+    static const struct {
+        uint8_t  cap_bit;
+        uint32_t hz;
+        uint16_t sd_fmt;
+    } k_hda_rates[] = {
+        {  5u,  44100u, 0x4011u },
+        {  6u,  48000u, 0x0011u },
+        {  8u,  96000u, 0x0811u },
+        {  7u,  88200u, 0x4811u },
+        { 10u, 192000u, 0x1811u },
+        {  9u, 176400u, 0x5811u },
+        {  4u,  32000u, 0x0A11u },
+        {  3u,  22050u, 0x4111u },
+        {  2u,  16000u, 0x0211u },
+        {  1u,  11025u, 0x4311u },
+        {  0u,   8000u, 0x0511u },
+    };
+    uint16_t sd_fmt = 0x4011u;
+    uint32_t hw_rate = 44100u;
+    if (pcm_caps != 0u) {
+        bool matched = false;
+        for (size_t ri = 0u; ri < sizeof(k_hda_rates) / sizeof(k_hda_rates[0]); ri++) {
+            if ((pcm_caps & (1u << k_hda_rates[ri].cap_bit)) != 0u) {
+                sd_fmt = k_hda_rates[ri].sd_fmt;
+                hw_rate = k_hda_rates[ri].hz;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            sd_fmt = 0x0011u;
+            hw_rate = 48000u;
+        }
+    }
+    s_hda.sd_fmt = sd_fmt;
 
     /* Program DAC stream 1 */
     hda_verb_corb(s_hda.codec_cad, s_hda.dac_nid, 0x70610u, NULL);

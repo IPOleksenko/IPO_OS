@@ -195,49 +195,37 @@ static inline void ata_io_wait_port(uint16_t ctrl) {
     inb(ctrl);
 }
 
-#define ATA_TIMEOUT_MS     3000u
-#define ATA_EXT_TIMEOUT_MS 60000u
-
 static bool ata_wait_bsy_clear(uint16_t base, uint16_t ctrl) {
-    uint32_t start = timer_millis();
-    while (timer_elapsed_ms(start) < ATA_TIMEOUT_MS) {
+    for (;;) {
         uint8_t st = inb(base + ATA_REG_STATUS);
+        if (st == 0xFFu) {
+            serial_printf("ata_wait_bsy_clear: floating bus (0xFF)\n");
+            return false;
+        }
         if (!(st & ATA_SR_BSY)) {
             return true;
         }
+        if (st & (ATA_SR_ERR | 0x20u)) {
+            serial_printf("ata_wait_bsy_clear: ERR/DF while busy: 0x%02X\n", (unsigned)st);
+            return false;
+        }
         ata_io_wait_port(ctrl);
     }
-
-    /* Allow long cache flushes up to ATA_EXT_TIMEOUT_MS while BSY=1 and ERR=0 */
-    uint8_t st = inb(base + ATA_REG_STATUS);
-    if ((st & ATA_SR_BSY) && !(st & ATA_SR_ERR)) {
-        while (((st = inb(base + ATA_REG_STATUS)) & ATA_SR_BSY) &&
-               timer_elapsed_ms(start) < ATA_EXT_TIMEOUT_MS) {
-            if (st & ATA_SR_ERR) {
-                serial_printf("ata_wait_bsy_clear: ERR while busy: 0x%02X\n", (unsigned)st);
-                return false;
-            }
-            ata_io_wait_port(ctrl);
-        }
-        if (!(st & ATA_SR_BSY)) return true;
-    }
-
-    if (!(st & ATA_SR_BSY)) return true;
-
-    serial_printf("ata_wait_bsy_clear: timeout status=0x%02X\n", (unsigned)st);
-    return false;
 }
 
 static bool ata_wait_drq(uint16_t base, uint16_t ctrl) {
-    uint32_t start = timer_millis();
-    while (timer_elapsed_ms(start) < ATA_TIMEOUT_MS) {
+    for (;;) {
         uint8_t st = inb(base + ATA_REG_STATUS);
+        if (st == 0xFFu) {
+            serial_printf("ata_wait_drq: floating bus (0xFF)\n");
+            return false;
+        }
         if (st & ATA_SR_BSY) {
             ata_io_wait_port(ctrl);
             continue;
         }
-        if (st & ATA_SR_ERR) {
-            serial_printf("ata_wait_drq: ERR status=0x%02X\n", (unsigned)st);
+        if (st & (ATA_SR_ERR | 0x20u)) {
+            serial_printf("ata_wait_drq: ERR/DF status=0x%02X\n", (unsigned)st);
             return false;
         }
         if (st & ATA_SR_DRQ) {
@@ -245,24 +233,6 @@ static bool ata_wait_drq(uint16_t base, uint16_t ctrl) {
         }
         ata_io_wait_port(ctrl);
     }
-
-    uint8_t st = inb(base + ATA_REG_STATUS);
-    if ((st & ATA_SR_BSY) && !(st & ATA_SR_ERR)) {
-        while (((st = inb(base + ATA_REG_STATUS)) & ATA_SR_BSY) &&
-               timer_elapsed_ms(start) < ATA_EXT_TIMEOUT_MS) {
-            if (st & ATA_SR_ERR) {
-                serial_printf("ata_wait_drq: ERR while busy: 0x%02X\n", (unsigned)st);
-                return false;
-            }
-            ata_io_wait_port(ctrl);
-        }
-        if (st & ATA_SR_DRQ) return true;
-    }
-
-    if (st & ATA_SR_DRQ) return true;
-
-    serial_printf("ata_wait_drq: timeout status=0x%02X\n", (unsigned)st);
-    return false;
 }
 
 static char *ata_read_string(int offset, int words) {
@@ -765,14 +735,9 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
     outb(bm + 0x00u, (uint8_t)(dir_bit | 0x01u));
 
     bool ok = false;
-    uint32_t idle_start = 0u;
-    bool idle_tracking = false;
-    uint32_t timeout_ms = ATA_TIMEOUT_MS + (cmd_sectors / 8u);
-    if (timeout_ms > ATA_EXT_TIMEOUT_MS) timeout_ms = ATA_EXT_TIMEOUT_MS;
-    uint32_t start = timer_millis();
     for (;;) {
         uint8_t bms = inb(bm + 0x02u);
-        if ((bms & 0x02u) != 0u) {
+        if (bms == 0xFFu || (bms & 0x02u) != 0u) {
             ok = false;
             break;
         }
@@ -786,39 +751,34 @@ static bool ata_bmdma_exec_unlocked(uint32_t drive_idx, uint64_t lba, uint32_t m
             uint8_t ast = inb(base + ATA_REG_STATUS);
             if ((ast & (ATA_SR_BSY | ATA_SR_DRQ)) == 0u) {
                 uint8_t bms2 = inb(bm + 0x02u);
-                if ((bms2 & 0x04u) != 0u) {
-                    ok = (ast & (ATA_SR_ERR | 0x20u)) == 0u;
-                    break;
-                }
-                if (!idle_tracking) {
-                    idle_tracking = true;
-                    idle_start = timer_millis();
-                } else if (timer_elapsed_ms(idle_start) >= 100u) {
-                    ok = false;
-                    break;
-                }
+                ok = ((bms2 & 0x02u) == 0u) && ((ast & (ATA_SR_ERR | ATA_SR_DRQ | 0x20u)) == 0u);
+                break;
             }
-        }
-        if (timer_elapsed_ms(start) >= timeout_ms) {
-            ok = false;
-            break;
         }
         __asm__ volatile("pause");
     }
 
     outb(bm + 0x00u, dir_bit);
     uint8_t end_st = inb(base + ATA_REG_STATUS);
-    outb(bm + 0x02u, (uint8_t)((inb(bm + 0x02u) & 0x60u) | 0x06u));
+    uint8_t end_bms = inb(bm + 0x02u);
+    uint8_t end_err = inb(base + 0x01u);
+    outb(bm + 0x02u, (uint8_t)((end_bms & 0x60u) | 0x06u));
     __asm__ volatile("" ::: "memory");
+    if (!ok) {
+        serial_printf("[ata] BM-DMA fail detail: bm=0x%x bms=0x%x ast=0x%x err=0x%x lba=%llu cnt=%u wr=%u\n",
+                      (unsigned)bm, (unsigned)end_bms, (unsigned)end_st, (unsigned)end_err,
+                      (unsigned long long)lba, (unsigned)cmd_sectors, (unsigned)is_write);
+    }
 
     /* If failed with drive stuck BSY/DRQ, issue channel SRST before PIO fallback */
     if (!ok && (end_st & (ATA_SR_BSY | ATA_SR_DRQ))) {
         outb(ch->ctrl, 0x06u); /* SRST=1 | nIEN=1 */
-        uint32_t rt = timer_millis();
-        while (timer_elapsed_ms(rt) < 2u) __asm__ volatile("pause");
+        ata_io_wait_port(ch->ctrl);
+        ata_io_wait_port(ch->ctrl);
         outb(ch->ctrl, 0x02u); /* SRST=0 | nIEN=1 */
-        rt = timer_millis();
-        while ((inb(base + ATA_REG_STATUS) & ATA_SR_BSY) && timer_elapsed_ms(rt) < 1000u) {
+        for (;;) {
+            uint8_t st = inb(base + ATA_REG_STATUS);
+            if (st == 0xFFu || (st & ATA_SR_BSY) == 0u) break;
             __asm__ volatile("pause");
         }
     }

@@ -334,22 +334,12 @@ static bool xhci_send_cmd_locked(xhci_ctrl_t *c, uint32_t dw0, uint32_t dw1, uin
     __asm__ volatile("mfence" ::: "memory");
     c->db[0] = 0u;
 
-    uint32_t start = timer_millis();
     while (!c->cmd_done) {
         xhci_service_events_locked(c);
         if (c->cmd_done) break;
-        if (timer_elapsed_ms(start) > 2000u) {
-            /* Abort command ring cleanly per xHCI §4.6.1.2 */
-            xhci_wr64(c->op, 0x18u, (uint64_t)0x04u); /* CA=1 */
-            uint32_t ab_t0 = timer_millis();
-            while ((xhci_rd32(c->op, 0x18u) & 0x08u) && timer_elapsed_ms(ab_t0) < 100u) {
-                xhci_service_events_locked(c);
-                __asm__ volatile("pause");
-            }
-            xhci_service_events_locked(c);
-            if (xhci_rd32(c->op, 0x18u) & 0x08u) {
-                c->dead = true;
-            }
+        uint32_t usts = xhci_rd32(c->op, 0x04u);
+        if (usts == 0xFFFFFFFFu || (usts & 0x1004u) != 0u) { /* HSE (bit 2) | HCE (bit 12) | unplug */
+            c->dead = true;
             return false;
         }
         __asm__ volatile("pause");
@@ -361,17 +351,15 @@ static bool xhci_send_cmd_locked(xhci_ctrl_t *c, uint32_t dw0, uint32_t dw1, uin
 
 static bool xhci_wait_xfer_locked(xhci_ctrl_t *c, uint8_t slot_id, uint8_t dci, uint32_t timeout_ms,
                                   uint8_t *out_cc, uint32_t *out_rem) {
+    (void)timeout_ms;
     if (c->dead || (uint32_t)slot_id >= c->xfer_slots) return false;
     uint32_t xi = xhci_xfer_idx(c, slot_id, dci);
-    uint32_t start = timer_millis();
     while (!c->xfer_done[xi]) {
         xhci_service_events_locked(c);
         if (c->xfer_done[xi]) break;
-        if (timer_elapsed_ms(start) > timeout_ms) {
-            uint8_t dummy_cc = 0u;
-            (void)xhci_send_cmd_locked(c, 0u, 0u, 0u,
-                                       (XHCI_TRB_STOP_EP << 10) | ((uint32_t)(dci & 0x1Fu) << 16) |
-                                       ((uint32_t)slot_id << 24), &dummy_cc, NULL);
+        uint32_t usts = xhci_rd32(c->op, 0x04u);
+        if (usts == 0xFFFFFFFFu || (usts & 0x1004u) != 0u) { /* HSE | HCE | unplug */
+            c->dead = true;
             return false;
         }
         __asm__ volatile("pause");
@@ -1284,8 +1272,9 @@ static void xhci_probe_one(const pci_device_t *pdev) {
         if ((val & 0xFFu) == 1u) {
             if (val & (1u << 16)) {
                 xhci_wr32(mmio, xecp, val | (1u << 24));
-                uint32_t t0 = timer_millis();
-                while ((xhci_rd32(mmio, xecp) & (1u << 16)) && timer_elapsed_ms(t0) < 500u) {
+                for (;;) {
+                    uint32_t cur = xhci_rd32(mmio, xecp);
+                    if (cur == 0xFFFFFFFFu || (cur & (1u << 16)) == 0u) break;
                     __asm__ volatile("pause");
                 }
             }
@@ -1299,22 +1288,26 @@ static void xhci_probe_one(const pci_device_t *pdev) {
 
     /* Halt & Reset xHC with verified completion */
     xhci_wr32(c->op, 0x00u, xhci_rd32(c->op, 0x00u) & ~1u);
-    uint32_t t0 = timer_millis();
-    while (!(xhci_rd32(c->op, 0x04u) & 1u) && timer_elapsed_ms(t0) < 200u) __asm__ volatile("pause");
-    if (!(xhci_rd32(c->op, 0x04u) & 1u)) {
-        kfree(c);
-        return;
+    for (;;) {
+        uint32_t st = xhci_rd32(c->op, 0x04u);
+        if (st == 0xFFFFFFFFu) {
+            kfree(c);
+            return;
+        }
+        if (st & 1u) break;
+        __asm__ volatile("pause");
     }
 
     xhci_wr32(c->op, 0x00u, xhci_rd32(c->op, 0x00u) | 2u);
-    t0 = timer_millis();
-    while (((xhci_rd32(c->op, 0x00u) & 2u) || (xhci_rd32(c->op, 0x04u) & 0x800u)) &&
-           timer_elapsed_ms(t0) < 1000u) {
+    for (;;) {
+        uint32_t cmd = xhci_rd32(c->op, 0x00u);
+        uint32_t st = xhci_rd32(c->op, 0x04u);
+        if (cmd == 0xFFFFFFFFu || st == 0xFFFFFFFFu) {
+            kfree(c);
+            return;
+        }
+        if ((cmd & 2u) == 0u && (st & 0x800u) == 0u) break;
         __asm__ volatile("pause");
-    }
-    if ((xhci_rd32(c->op, 0x00u) & 2u) || (xhci_rd32(c->op, 0x04u) & 0x800u)) {
-        kfree(c);
-        return;
     }
 
     size_t xfer_entries = (size_t)c->xfer_slots * 32u;
@@ -1395,11 +1388,14 @@ static void xhci_probe_one(const pci_device_t *pdev) {
     xhci_wr64(c->rt + 0x20u, 0x10u, c->erst_pa);
 
     xhci_wr32(c->op, 0x00u, xhci_rd32(c->op, 0x00u) | 1u);
-    t0 = timer_millis();
-    while ((xhci_rd32(c->op, 0x04u) & 1u) && timer_elapsed_ms(t0) < 200u) __asm__ volatile("pause");
-    if (xhci_rd32(c->op, 0x04u) & 1u) {
-        xhci_free_ctrl(c);
-        return;
+    for (;;) {
+        uint32_t st = xhci_rd32(c->op, 0x04u);
+        if (st == 0xFFFFFFFFu || (st & 0x1004u) != 0u) {
+            xhci_free_ctrl(c);
+            return;
+        }
+        if ((st & 1u) == 0u) break;
+        __asm__ volatile("pause");
     }
 
     c->next = s_xhci_list;
@@ -1420,18 +1416,16 @@ static void xhci_probe_one(const pci_device_t *pdev) {
         if ((ps & 2u) == 0u) {
             /* Issue Port Reset (PR bit 4) and clear CSC/PRC; retry with USB3 Warm Port Reset (WPR bit 31) if needed */
             xhci_wr32(c->op, off, (ps & 0x0E000E00u) | 0x00220210u);
-            uint32_t rt0 = timer_millis();
-            while (timer_elapsed_ms(rt0) < 200u) {
+            for (;;) {
                 ps = xhci_rd32(c->op, off);
-                if (ps & 2u) break;
+                if (ps == 0xFFFFFFFFu || (ps & 1u) == 0u || (ps & 2u) != 0u || (ps & (1u << 4)) == 0u) break;
                 __asm__ volatile("pause");
             }
-            if ((ps & 2u) == 0u) {
+            if ((ps & 1u) != 0u && (ps & 2u) == 0u) {
                 xhci_wr32(c->op, off, (ps & 0x0E000E00u) | 0x80220200u);
-                rt0 = timer_millis();
-                while (timer_elapsed_ms(rt0) < 200u) {
+                for (;;) {
                     ps = xhci_rd32(c->op, off);
-                    if (ps & 2u) break;
+                    if (ps == 0xFFFFFFFFu || (ps & 1u) == 0u || (ps & 2u) != 0u || (ps & (1u << 31)) == 0u) break;
                     __asm__ volatile("pause");
                 }
             }

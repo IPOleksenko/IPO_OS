@@ -112,6 +112,7 @@ static void ohci_delay_ms(uint32_t ms) {
 
 static bool ohci_exec_ed_locked(ohci_ctrl_t *c, bool is_ctrl, uint8_t addr, uint8_t ep, uint16_t mps,
                                 uint32_t n_tds, uint8_t *toggle, uint32_t timeout_ms, bool *out_stall) {
+    (void)timeout_ms;
     if (out_stall) *out_stall = false;
     if (c->dead || n_tds == 0u || n_tds > OHCI_MAX_TDS) return false;
     c->dummy->control = 0xF0000000u;
@@ -139,7 +140,6 @@ static bool ohci_exec_ed_locked(ohci_ctrl_t *c, bool is_ctrl, uint8_t addr, uint
     ohci_wr32(c->mmio, OHCI_REG_CTRL, (ohci_rd32(c->mmio, OHCI_REG_CTRL) & ~0x30u) | 0x80u | en_bit);
     ohci_wr32(c->mmio, OHCI_REG_CMDSTS, fill_bit);
 
-    uint32_t t0 = timer_millis();
     bool done = false;
     for (;;) {
         uint32_t hp = c->ed->head_p;
@@ -147,37 +147,58 @@ static bool ohci_exec_ed_locked(ohci_ctrl_t *c, bool is_ctrl, uint8_t addr, uint
             done = true;
             break;
         }
-        if (timer_elapsed_ms(t0) > timeout_ms) break;
+        uint32_t ist = ohci_rd32(c->mmio, OHCI_REG_INTSTS);
+        if (ist == 0xFFFFFFFFu || (ist & (1u << 4)) != 0u) { /* UnrecoverableError or bus unplug */
+            c->dead = true;
+            break;
+        }
         __asm__ volatile("pause");
     }
 
     ohci_wr32(c->mmio, OHCI_REG_CTRL, (ohci_rd32(c->mmio, OHCI_REG_CTRL) & ~0x30u) | 0x80u);
     /* Per OHCI §6.4.2, wait for next Start-of-Frame before touching/clearing ED/TDs after disable */
-    if (!done) {
+    if (!done && !c->dead) {
         ohci_wr32(c->mmio, OHCI_REG_INTSTS, (1u << 2)); /* clear SF */
-        uint32_t sf_t0 = timer_millis();
-        while (!(ohci_rd32(c->mmio, OHCI_REG_INTSTS) & (1u << 2)) && timer_elapsed_ms(sf_t0) < 20u) {
+        for (;;) {
+            uint32_t ist = ohci_rd32(c->mmio, OHCI_REG_INTSTS);
+            if (ist & (1u << 2)) break;
+            if (ist == 0xFFFFFFFFu || (ist & (1u << 4)) != 0u) {
+                c->dead = true;
+                break;
+            }
             __asm__ volatile("pause");
-        }
-        if (!(ohci_rd32(c->mmio, OHCI_REG_INTSTS) & (1u << 2))) {
-            c->dead = true;
         }
     }
     if (is_ctrl) ohci_wr32(c->mmio, OHCI_REG_CTRL_HEAD, 0u);
     else ohci_wr32(c->mmio, OHCI_REG_BULK_HEAD, 0u);
 
-    if (!done) return false;
+    if (!done) {
+        serial_printf("[usb_ohci] exec timeout is_ctrl=%u ep=%u hp=0x%08x intsts=0x%08x ctrl=0x%08x dead=%u\n",
+                      (unsigned)is_ctrl, (unsigned)ep, (unsigned)c->ed->head_p,
+                      (unsigned)ohci_rd32(c->mmio, OHCI_REG_INTSTS),
+                      (unsigned)ohci_rd32(c->mmio, OHCI_REG_CTRL),
+                      (unsigned)c->dead);
+        return false;
+    }
     if ((c->ed->head_p & 1u) != 0u) {
+        uint32_t bad_cc = 0xFFu;
         for (uint32_t i = 0u; i < n_tds; i++) {
             uint32_t cc = c->tds[i].control >> 28;
+            if (cc != 0u && bad_cc == 0xFFu) bad_cc = cc;
             if (cc == 4u) { if (out_stall) *out_stall = true; break; }
         }
+        serial_printf("[usb_ohci] exec halted is_ctrl=%u ep=%u hp=0x%08x cc=%u\n",
+                      (unsigned)is_ctrl, (unsigned)ep, (unsigned)c->ed->head_p, (unsigned)bad_cc);
         return false;
     }
     for (uint32_t i = 0u; i < n_tds; i++) {
         uint32_t cc = c->tds[i].control >> 28;
         if (cc == 4u) { if (out_stall) *out_stall = true; return false; }
-        if (cc != 0u && cc != 9u) return false; /* Allow NoError (0) or DataUnderrun (9) */
+        if (cc != 0u && cc != 9u) {
+            serial_printf("[usb_ohci] exec bad cc=%u is_ctrl=%u ep=%u\n",
+                          (unsigned)cc, (unsigned)is_ctrl, (unsigned)ep);
+            return false; /* Allow NoError (0) or DataUnderrun (9) */
+        }
     }
     if (toggle) *toggle = (uint8_t)((c->ed->head_p >> 1) & 1u);
     return true;
@@ -452,15 +473,14 @@ static void ohci_probe_one(const pci_device_t *pdev) {
     volatile uint8_t *mmio = (volatile uint8_t *)pci_map_bar(bar0, 0x1000u);
     if (!mmio) return;
 
-    /* SMM ownership handoff if IR is set; abort cleanly if bios does not yield */
+    /* SMM ownership handoff if IR is set */
     if (ohci_rd32(mmio, OHCI_REG_CTRL) & (1u << 8)) {
         ohci_wr32(mmio, OHCI_REG_CMDSTS, (1u << 3)); /* OCR */
-        uint32_t t0 = timer_millis();
-        while ((ohci_rd32(mmio, OHCI_REG_CTRL) & (1u << 8)) && timer_elapsed_ms(t0) < 500u) {
+        for (;;) {
+            uint32_t ctl = ohci_rd32(mmio, OHCI_REG_CTRL);
+            if (ctl == 0xFFFFFFFFu) return;
+            if ((ctl & (1u << 8)) == 0u) break;
             __asm__ volatile("pause");
-        }
-        if (ohci_rd32(mmio, OHCI_REG_CTRL) & (1u << 8)) {
-            return;
         }
     }
 
@@ -507,15 +527,16 @@ static void ohci_probe_one(const pci_device_t *pdev) {
 
     ohci_wr32(mmio, OHCI_REG_INTDIS, 0x8000007Fu);
     ohci_wr32(mmio, OHCI_REG_CMDSTS, 1u); /* HCR */
-    uint32_t t0 = timer_millis();
-    while ((ohci_rd32(mmio, OHCI_REG_CMDSTS) & 1u) && timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint32_t cs = ohci_rd32(mmio, OHCI_REG_CMDSTS);
+        if (cs == 0xFFFFFFFFu) {
+            memory_page_free(meta);
+            memory_page_free(c->bounce);
+            kfree(c);
+            return;
+        }
+        if ((cs & 1u) == 0u) break;
         __asm__ volatile("pause");
-    }
-    if (ohci_rd32(mmio, OHCI_REG_CMDSTS) & 1u) {
-        memory_page_free(meta);
-        memory_page_free(c->bounce);
-        kfree(c);
-        return;
     }
     ohci_wr32(mmio, OHCI_REG_FMINTERVAL, fmi);
     ohci_wr32(mmio, OHCI_REG_PERSTART, (fi_bits * 9u) / 10u);
@@ -551,8 +572,9 @@ static void ohci_probe_one(const pci_device_t *pdev) {
         if (ps & (1u << 9)) continue; /* Low-Speed cannot be Mass Storage BOT */
 
         ohci_wr32(mmio, poff, (1u << 4)); /* PRS: port reset */
-        uint32_t tr = timer_millis();
-        while ((ohci_rd32(mmio, poff) & (1u << 4)) && timer_elapsed_ms(tr) < 100u) {
+        for (;;) {
+            uint32_t rps = ohci_rd32(mmio, poff);
+            if (rps == 0xFFFFFFFFu || (rps & 1u) == 0u || (rps & (1u << 4)) == 0u) break;
             __asm__ volatile("pause");
         }
         ohci_wr32(mmio, poff, (1u << 20) | (1u << 1)); /* clear PRSC, enable port */

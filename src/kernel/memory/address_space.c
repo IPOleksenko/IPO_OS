@@ -5,6 +5,7 @@
 #include <arch/context.h>
 #include <kernel/smp.h>
 #include <syscall.h>
+#include <driver/pci.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -1336,13 +1337,14 @@ bool address_space_set_identity_range(address_space_t *space,
         uint32_t last_dir = (uint32_t)((end - 1u) >> 22);
         uint32_t tramp_first = (uint32_t)(ADDRESS_SPACE_KMAP_BASE >> 22);
         uint32_t tramp_end = (uint32_t)(ADDRESS_SPACE_TRAMP_COPY_TOP >> 22);
+        bool use_pse = arch_mmu_supports_pse();
 
         for (uint32_t dir_idx = first_dir; dir_idx <= last_dir; dir_idx++) {
             uint64_t chunk_start = (uint64_t)dir_idx << 22;
             uint64_t chunk_end = chunk_start + 0x400000ULL;
             bool fully_covered = (chunk_start >= virtual_address && chunk_end <= end);
             bool is_tramp = (dir_idx >= tramp_first && dir_idx < tramp_end);
-            if (dir_idx > 3u && fully_covered && !is_tramp) {
+            if (use_pse && dir_idx > 3u && fully_covered && !is_tramp) {
                 continue;
             }
             if (!make_private_pt_2level(space, dir_idx)) {
@@ -1361,7 +1363,7 @@ bool address_space_set_identity_range(address_space_t *space,
 
             bool mpd = false;
             uint32_t *pd = (uint32_t *)address_space_kmap_acquire(space->root_paddr, 2u, &mpd);
-            if (dir_idx > 3u && fully_covered && !is_tramp) {
+            if (use_pse && dir_idx > 3u && fully_covered && !is_tramp) {
                 pd[dir_idx] = mapped ? ((dir_idx << 22) | (PDE_PRESENT | PDE_WRITABLE | PDE_PAGE_SIZE)) : 0u;
                 address_space_kmap_release(2u, mpd);
             } else {
@@ -1588,6 +1590,40 @@ static bool is_guard_low_page(uint32_t page) {
             page == 7u || (page >= 9u && page <= 15u));
 }
 
+static bool map_range_2level_no_pse(uint32_t *page_dir, uint64_t base, uint64_t size) {
+    if (!page_dir || size == 0ULL || base >= 0x100000000ULL) return true;
+    uint64_t start = base & ~0xFFFULL;
+    uint64_t max_len = 0x100000000ULL - start;
+    uint64_t end = (size > max_len) ? 0x100000000ULL : ((base + size + 0xFFFULL) & ~0xFFFULL);
+    if (end > 0x100000000ULL || end < start) end = 0x100000000ULL;
+    if (start < 0x01000000ULL) start = 0x01000000ULL;
+    if (start >= end) return true;
+
+    for (uint64_t addr = start; addr < end; ) {
+        uint32_t pde = (uint32_t)(addr >> 22);
+        uint64_t pde_end = ((uint64_t)(pde + 1u)) << 22;
+        uint64_t seg_end = (pde_end < end) ? pde_end : end;
+        if (!(page_dir[pde] & PDE_PRESENT)) {
+            uint32_t *pt = (uint32_t *)memory_map_alloc((size_t)PAGE_SIZE, (size_t)PAGE_SIZE);
+            if (!pt) {
+                serial_printf("[paging] Failed to allocate 4 KiB PT for PDE %u\n", pde);
+                return false;
+            }
+            memset(pt, 0, (size_t)PAGE_SIZE);
+            page_dir[pde] = ((uint32_t)(uintptr_t)pt) | PDE_PRESENT | PDE_WRITABLE;
+        }
+        if ((page_dir[pde] & PDE_PAGE_SIZE) == 0u) {
+            uint32_t *pt = (uint32_t *)(uintptr_t)(page_dir[pde] & PDE_ADDRESS);
+            for (uint64_t p = addr; p < seg_end; p += PAGE_SIZE) {
+                uint32_t tbl_idx = (uint32_t)((p >> 12) & 0x3FFu);
+                pt[tbl_idx] = (uint32_t)p | PTE_PRESENT | PTE_WRITABLE;
+            }
+        }
+        addr = seg_end;
+    }
+    return true;
+}
+
 static void paging_init_2level(ipo_vaddr_t ktext_start, ipo_vaddr_t krodata_end) {
     uint32_t *page_dir = (uint32_t *)memory_map_alloc((size_t)PAGE_SIZE, (size_t)PAGE_SIZE);
     uint32_t *pt_low   = (uint32_t *)memory_map_alloc((size_t)(4u * PAGE_SIZE), (size_t)PAGE_SIZE);
@@ -1617,8 +1653,44 @@ static void paging_init_2level(ipo_vaddr_t ktext_start, ipo_vaddr_t krodata_end)
     for (uint32_t pde = 0u; pde < 4u; pde++) {
         page_dir[pde] = ((uint32_t)(uintptr_t)&pt_low[pde * 1024u]) | PDE_PRESENT | PDE_WRITABLE;
     }
-    for (uint32_t pde = 4u; pde < 1024u; pde++) {
-        page_dir[pde] = (pde << 22) | PDE_PRESENT | PDE_WRITABLE | PDE_PAGE_SIZE;
+
+    bool use_pse = arch_mmu_supports_pse();
+    if (use_pse) {
+        for (uint32_t pde = 4u; pde < 1024u; pde++) {
+            page_dir[pde] = (pde << 22) | PDE_PRESENT | PDE_WRITABLE | PDE_PAGE_SIZE;
+        }
+    } else {
+        /* When large pages are unsupported, allocate regular 4 KiB page tables
+           for memory map, system MMIO, and PCI BAR ranges. */
+        uint32_t raw_cnt = memory_map_get_raw_e820_count();
+        for (uint32_t i = 0u; i < raw_cnt; i++) {
+            const e820_entry_t *e = memory_map_get_raw_e820_entry(i);
+            if (!e || e->length == 0ULL) continue;
+            if (!map_range_2level_no_pse(page_dir, e->base, e->length)) return;
+        }
+        uint32_t reg_cnt = memory_map_get_region_count();
+        for (uint32_t i = 0u; i < reg_cnt; i++) {
+            const memory_region_t *r = memory_map_get_region(i);
+            if (!r || r->size == 0u) continue;
+            if (!map_range_2level_no_pse(page_dir, (uint64_t)r->base, (uint64_t)r->size)) return;
+        }
+        if (!map_range_2level_no_pse(page_dir, 0xFEB00000ULL, 0x01500000ULL)) return;
+        uint32_t pcnt = pci_get_count();
+        for (uint32_t i = 0u; i < pcnt; i++) {
+            const pci_device_t *dev = pci_get_device(i);
+            if (!dev) continue;
+            for (size_t bi = 0u; bi < dev->bar_count; bi++) {
+                if (pci_bar_is_io(dev, (uint8_t)bi)) continue;
+                uint64_t baddr = pci_get_bar_addr(dev, (uint8_t)bi);
+                uint64_t bsz = pci_get_bar_size(dev, (uint8_t)bi);
+                if (baddr != 0ULL && bsz != 0ULL && baddr < 0x100000000ULL) {
+                    if (!(baddr >= ADDRESS_SPACE_KMAP_BASE && baddr < ADDRESS_SPACE_TRAMP_COPY_TOP)) {
+                        if (!map_range_2level_no_pse(page_dir, baddr, bsz)) return;
+                    }
+                }
+                if (pci_bar_is_64bit(dev, (uint8_t)bi)) bi++;
+            }
+        }
     }
 
     s_kernel_paging_levels = 2u;
@@ -1766,6 +1838,7 @@ static void paging_init_ia32e(uint8_t levels, ipo_vaddr_t ktext_start, ipo_vaddr
 static bool s_pat_wc_ready = false;
 
 static bool pat_enable_wc_slot4_local(void) {
+    if (!arch_cpu_has_cpuid()) return false;
     uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     if ((edx & (1u << 16)) == 0u) {

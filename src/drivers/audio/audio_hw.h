@@ -30,6 +30,7 @@ typedef struct audio_hw_ops {
 void audio_notify_irq_work(void);
 
 const audio_hw_ops_t *ac97_probe(void);
+const audio_hw_ops_t *es1370_probe(void);
 const audio_hw_ops_t *hda_probe(void);
 const audio_hw_ops_t *virtio_sound_probe(void);
 

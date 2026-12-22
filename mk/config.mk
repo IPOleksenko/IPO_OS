@@ -70,7 +70,7 @@ ASM_BIN_FLAGS := -f bin \
 
 ASM_ELF_FLAGS := -f elf32
 
-LIB_CFLAGS := -m32 -march=i486 -mtune=generic -mno-sse -mno-mmx -Os -fno-strict-aliasing -fno-omit-frame-pointer \
+LIB_CFLAGS := -m32 -march=i386 -mtune=generic -mno-sse -mno-mmx -Os -fno-strict-aliasing -fno-omit-frame-pointer \
 	-ffreestanding \
 	-fno-pic -fno-pie \
 	-fno-builtin \

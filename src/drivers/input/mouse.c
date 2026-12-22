@@ -92,19 +92,16 @@ static inline int32_t mouse_sign_extend_z4(uint8_t raw) {
 }
 
 static bool mouse_wait_write(void) {
-    uint32_t t0 = timer_millis();
-    while (timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
         uint8_t st = inb(KBD_STATUS_PORT);
         if (st == 0xFFu) return false;
         if ((st & KBD_STATUS_IBF) == 0u) return true;
         io_wait();
     }
-    return false;
 }
 
 static bool mouse_wait_read_ex(bool expect_aux, uint8_t *out_byte) {
-    uint32_t t0 = timer_millis();
-    while (timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
         uint8_t st = inb(KBD_STATUS_PORT);
         if (st == 0xFFu) return false;
         if (st & KBD_STATUS_OBF) {
@@ -122,7 +119,6 @@ static bool mouse_wait_read_ex(bool expect_aux, uint8_t *out_byte) {
         }
         io_wait();
     }
-    return false;
 }
 
 static bool mouse_read_ok(uint8_t *out_byte) {

@@ -818,24 +818,18 @@ static bool vgpu_ensure_slot_dma(vgpu_inflight_t *sl, size_t cmd_need, size_t re
 
 static int vgpu_ctrl_wait_slot(vgpu_inflight_t *sl, const void *cmd,
                                void *resp, uint32_t resp_len, uint32_t copy_cmd_len) {
-    uint32_t start_ms = timer_millis();
-    uint32_t spin = 0u;
     while (sl->in_use) {
         vgpu_ctrl_poll_completions();
         if (!sl->in_use) break;
-        __asm__ volatile("pause" ::: "memory");
-        spin++;
-        if ((spin & 0x3FFu) == 0u) {
-            if ((uint32_t)(timer_millis() - start_ms) > 3000u || spin > 80000000u) {
-                /* Retire slot instead of overwriting an in-flight descriptor chain */
+        if (s_common) {
+            uint8_t st = s_common->device_status;
+            if (st == 0xFFu || (st & 0x40u) != 0u) {
                 sl->retired = true;
                 sl->in_use = false;
-                s_stat_timeouts++;
-                serial_printf("[gpu] VirtIO controlq timeout (cmd=0x%x)\n",
-                              ((const vgpu_ctrl_hdr_t *)cmd)->type);
                 return -1;
             }
         }
+        __asm__ volatile("pause" ::: "memory");
     }
     if (resp && resp_len > 0u) {
         const uint8_t *resp_dma = sl->cmd_dma + copy_cmd_len;
@@ -852,8 +846,6 @@ static int vgpu_ctrl_wait_slot(vgpu_inflight_t *sl, const void *cmd,
 
 static void vgpu_ctrl_drain_all(void) {
     if (!s_inflight) return;
-    uint32_t start_ms = timer_millis();
-    uint32_t spin = 0u;
     for (;;) {
         vgpu_ctrl_poll_completions();
         bool any = false;
@@ -861,10 +853,9 @@ static void vgpu_ctrl_drain_all(void) {
             if (s_inflight[si].in_use) { any = true; break; }
         }
         if (!any) return;
-        __asm__ volatile("pause" ::: "memory");
-        spin++;
-        if ((spin & 0x3FFu) == 0u) {
-            if ((uint32_t)(timer_millis() - start_ms) > 3000u || spin > 80000000u) {
+        if (s_common) {
+            uint8_t st = s_common->device_status;
+            if (st == 0xFFu || (st & 0x40u) != 0u) {
                 for (uint16_t si = 0u; si < s_inflight_cap; si++) {
                     if (s_inflight[si].in_use) {
                         s_inflight[si].retired = true;
@@ -874,6 +865,7 @@ static void vgpu_ctrl_drain_all(void) {
                 return;
             }
         }
+        __asm__ volatile("pause" ::: "memory");
     }
 }
 
@@ -901,8 +893,6 @@ static int vgpu_ctrl_submit_ex(const void *cmd, uint32_t cmd_len,
 
     vgpu_ctrl_poll_completions();
     vgpu_inflight_t *sl = NULL;
-    uint32_t start_ms = timer_millis();
-    uint32_t spin = 0u;
     while (!sl) {
         for (uint16_t si = 0u; si < s_inflight_cap; si++) {
             if (!s_inflight[si].in_use && !s_inflight[si].retired) {
@@ -915,18 +905,14 @@ static int vgpu_ctrl_submit_ex(const void *cmd, uint32_t cmd_len,
             vgpu_ctrl_kick();
         }
         vgpu_ctrl_poll_completions();
-        __asm__ volatile("pause" ::: "memory");
-        spin++;
-        if ((spin & 0x3FFu) == 0u) {
-            if ((uint32_t)(timer_millis() - start_ms) > 3000u || spin > 80000000u) {
+        if (s_common) {
+            uint8_t st = s_common->device_status;
+            if (st == 0xFFu || (st & 0x40u) != 0u) {
                 if (defer_free_raw) kfree(defer_free_raw);
-                s_stat_timeouts++;
-                /* Attempt to reclaim any completed descriptors that arrived late */
-                vgpu_ctrl_poll_completions();
-                serial_printf("[gpu] VirtIO controlq slots exhausted\n");
                 return -1;
             }
         }
+        __asm__ volatile("pause" ::: "memory");
     }
 
     size_t copy_cmd_len = (size_t)cmd_len;
@@ -1225,11 +1211,12 @@ bool virtio_gpu_init(void) {
     if (s_common->device_status != 0u) {
         s_common->device_status = 0u;
         vgpu_mb();
-        uint32_t rst_t0 = timer_millis();
-        while (s_common->device_status != 0u && (uint32_t)(timer_millis() - rst_t0) < 500u) {
+        for (;;) {
+            uint8_t st = s_common->device_status;
+            if (st == 0u) break;
+            if (st == 0xFFu) return false;
             __asm__ volatile("pause" ::: "memory");
         }
-        if (s_common->device_status != 0u) return false;
     }
     s_common->device_status = VIRTIO_STATUS_ACK;
     vgpu_mb();
@@ -3393,19 +3380,14 @@ int virtio_gpu_submit_batch(const ipo_gpu_batch_desc_t *batch, uint32_t caller_p
  * ========================================================================= */
 static void vgpu_wait_fence_unlocked(uint64_t fence_id) {
     if (fence_id == 0u || s_completed_fence >= fence_id) return;
-    uint32_t start_ms = timer_millis();
-    uint32_t spin = 0u;
     while (s_completed_fence < fence_id) {
         vgpu_ctrl_poll_completions();
         if (s_completed_fence >= fence_id) break;
-        __asm__ volatile("pause" ::: "memory");
-        spin++;
-        if ((spin & 0x3FFu) == 0u) {
-            if ((uint32_t)(timer_millis() - start_ms) > 1500u || spin > 40000000u) {
-                s_stat_timeouts++;
-                break;
-            }
+        if (s_common) {
+            uint8_t st = s_common->device_status;
+            if (st == 0xFFu || (st & 0x40u) != 0u) break;
         }
+        __asm__ volatile("pause" ::: "memory");
     }
 }
 

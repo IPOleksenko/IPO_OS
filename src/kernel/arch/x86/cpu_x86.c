@@ -155,6 +155,7 @@ static bool x86_has_efer_msr(void) {
 
 static bool x86_is_long_mode_hw(void) {
     if ((x86_read_cr0() & (ipo_reg_t)X86_CR0_PG) == 0u) return false;
+    if (!x86_has_cpuid()) return false;
     if ((x86_read_cr4() & (ipo_reg_t)X86_CR4_PAE) == 0u) return false;
     return x86_has_efer_msr() && ((x86_rdmsr(X86_EFER_MSR) & X86_EFER_LMA) != 0ULL);
 }
@@ -204,12 +205,16 @@ static int x86_reg_read_raw_u64(uint32_t hw_encoding, uint64_t *out_val) {
         case X86_HW_REG_CR0:    *out_val = (uint64_t)x86_read_cr0(); return 0;
         case X86_HW_REG_CR2:    *out_val = (uint64_t)x86_read_cr2(); return 0;
         case X86_HW_REG_CR3:    *out_val = (uint64_t)x86_read_cr3(); return 0;
-        case X86_HW_REG_CR4:    *out_val = (uint64_t)x86_read_cr4(); return 0;
+        case X86_HW_REG_CR4:
+            if (!x86_has_cpuid()) return -3;
+            *out_val = (uint64_t)x86_read_cr4();
+            return 0;
         case X86_HW_REG_EFER:
             if (!x86_has_efer_msr()) return -3;
             *out_val = x86_rdmsr(X86_EFER_MSR);
             return 0;
         case X86_HW_REG_TSC:
+            if (!x86_has_cpuid()) return -3;
             *out_val = x86_rdtsc();
             return 0;
         case X86_HW_REG_GSBASE:
@@ -227,7 +232,10 @@ static int x86_reg_write_raw_u64(uint32_t hw_encoding, uint64_t val) {
         case X86_HW_REG_SP:     x86_write_sp((ipo_vaddr_t)val); return 0;
         case X86_HW_REG_CR0:    x86_write_cr0((ipo_reg_t)val); return 0;
         case X86_HW_REG_CR3:    x86_write_cr3((ipo_reg_t)val); return 0;
-        case X86_HW_REG_CR4:    x86_write_cr4((ipo_reg_t)val); return 0;
+        case X86_HW_REG_CR4:
+            if (!x86_has_cpuid()) return -3;
+            x86_write_cr4((ipo_reg_t)val);
+            return 0;
         case X86_HW_REG_EFER:
             if (!x86_has_efer_msr()) return -3;
             x86_wrmsr(X86_EFER_MSR, val);
@@ -373,8 +381,8 @@ void arch_cpu_atomic_patch_bytes(ipo_vaddr_t dst_vaddr, const void *src, ipo_siz
     ipo_reg_t irq_flags = x86_irq_save();
     ipo_reg_t saved_cr0 = arch_cpu_wp_disable();
     const uint8_t *s = (const uint8_t *)src;
-    /* Only issue an 8-byte cmpxchg8b when all 8 bytes stay within one 4 KiB page. */
-    if (len <= 8u && (dst_vaddr & 0xFFFu) <= 0xFF8u) {
+    /* Only issue an 8-byte cmpxchg8b when CPU supports CX8 and bytes stay within one 4 KiB page. */
+    if (x86_has_cx8() && len <= 8u && (dst_vaddr & 0xFFFu) <= 0xFF8u) {
         volatile uint64_t *ptr64 = (volatile uint64_t *)(uintptr_t)dst_vaddr;
         for (;;) {
             uint64_t old_val = *ptr64;
@@ -467,7 +475,19 @@ void arch_mmu_flush_all(void) {
 }
 
 void arch_mmu_flush_page(ipo_vaddr_t vaddr) {
-    x86_invlpg(vaddr);
+    if (x86_is_486_or_newer()) {
+        x86_invlpg(vaddr);
+    } else {
+        arch_mmu_flush_all();
+    }
+}
+
+bool arch_cpu_has_cpuid(void) {
+    return x86_has_cpuid();
+}
+
+bool arch_mmu_supports_pse(void) {
+    return x86_has_pse();
 }
 
 ipo_vaddr_t arch_mmu_get_fault_addr(void) {
@@ -485,7 +505,7 @@ uint32_t arch_mmu_get_paging_levels(void) {
         lvls = (x86_read_cr4() & (ipo_reg_t)X86_CR4_LA57) ? 5u : 4u;
     } else {
         g_x86_is_long_mode = 0u;
-        if (x86_read_cr4() & (ipo_reg_t)X86_CR4_PAE) lvls = 3u;
+        if (x86_has_cpuid() && (x86_read_cr4() & (ipo_reg_t)X86_CR4_PAE)) lvls = 3u;
     }
     __atomic_store_n(&s_pg_levels_cached, lvls, __ATOMIC_RELAXED);
     return (uint32_t)lvls;
@@ -501,14 +521,10 @@ void arch_mmu_enable_paging(ipo_paddr_t root_paddr, uint32_t paging_levels) {
         cr4 |= (ipo_reg_t)X86_CR4_PAE;
         x86_write_cr4(cr4);
     } else if (paging_levels < 3u) {
-        if (x86_has_cpuid()) {
-            uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
-            x86_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
-            if (edx & (1u << 3)) {
-                ipo_reg_t cr4 = x86_read_cr4();
-                cr4 |= (ipo_reg_t)X86_CR4_PSE;
-                x86_write_cr4(cr4);
-            }
+        if (x86_has_pse()) {
+            ipo_reg_t cr4 = x86_read_cr4();
+            cr4 |= (ipo_reg_t)X86_CR4_PSE;
+            x86_write_cr4(cr4);
         }
     } else if (paging_levels == 5u && !x86_is_long_mode_hw()) {
         ipo_reg_t cr4 = x86_read_cr4();

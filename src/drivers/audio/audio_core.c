@@ -513,6 +513,7 @@ bool audio_init(void) {
     const audio_hw_ops_t *ops = virtio_sound_probe();
     if (!ops) ops = hda_probe();
     if (!ops) ops = ac97_probe();
+    if (!ops) ops = es1370_probe();
 
     if (ops) {
         s_hw_ops = ops;
@@ -566,6 +567,7 @@ const char *audio_get_backend_name(void) {
     switch (b) {
         case AUDIO_BACKEND_SB16:       return "Sound Blaster 16 (Event-Driven Continuous DMA)";
         case AUDIO_BACKEND_AC97:       return "Intel AC97 PCI Audio";
+        case AUDIO_BACKEND_ES1370:     return "Ensoniq AudioPCI (ES1370)";
         case AUDIO_BACKEND_HDA:        return "Intel High Definition Audio (HDA)";
         case AUDIO_BACKEND_VIRTIO_SND: return "VirtIO Sound Device";
         case AUDIO_BACKEND_PC_SPEAKER: return "PC Speaker PWM (Timer 2)";
@@ -2012,10 +2014,13 @@ static void pcspk_service_locked(void) {
     if (active_count > 0 && peak_amp > thresh && zero_crossings > 0) {
         uint32_t eff_rate = SB16_SAMPLE_RATE / pt_stride;
         uint32_t freq = ((uint32_t)zero_crossings * eff_rate) / (2u * test_pts);
-        if (freq < 50u) freq = 50u;
-        if (freq > 4500u) freq = 4500u;
-        sound_play(freq);
-        s_pcspk_hw_active = true;
+        if (freq > 0u) {
+            sound_play(freq);
+            s_pcspk_hw_active = true;
+        } else if (s_pcspk_hw_active) {
+            sound_stop();
+            s_pcspk_hw_active = false;
+        }
     } else if (s_pcspk_hw_active) {
         sound_stop();
         s_pcspk_hw_active = false;
@@ -2262,8 +2267,8 @@ int ipo_audio_get_device_info(uint32_t device_id, ipo_audio_device_info_t *out_i
         out_info->caps_flags = IPO_AUDIO_CAP_PLAYBACK;
         out_info->pcm_formats_mask = all_fmts;
         out_info->native_sample_rate = 11025u;
-        out_info->min_sample_rate = 50u;
-        out_info->max_sample_rate = 48000u;
+        out_info->min_sample_rate = 1u;
+        out_info->max_sample_rate = 0xFFFFFFFFu;
         out_info->max_channels = 1u;
         out_info->fp_arbitrary_supported = 0u;
         out_info->capture_supported = 0u;

@@ -106,18 +106,18 @@ static inline void ac97_nabm_wr32(uint16_t reg, uint32_t val) {
 
 static void ac97_reset_channel(uint16_t base) {
     ac97_nabm_wr8((uint16_t)(base + AC97_CH_CR), 0x02u);
-    uint32_t t0 = timer_millis();
-    while ((ac97_nabm_rd8((uint16_t)(base + AC97_CH_CR)) & 0x02u) != 0u &&
-           timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint8_t cr = ac97_nabm_rd8((uint16_t)(base + AC97_CH_CR));
+        if (cr == 0xFFu || (cr & 0x02u) == 0u) break;
         __asm__ volatile("pause");
     }
     ac97_nabm_wr16((uint16_t)(base + AC97_CH_SR), 0x1Cu);
 }
 
 static void ac97_wait_halt(uint16_t base) {
-    uint32_t t0 = timer_millis();
-    while ((ac97_nabm_rd16((uint16_t)(base + AC97_CH_SR)) & 0x01u) == 0u &&
-           timer_elapsed_ms(t0) < 50u) {
+    for (;;) {
+        uint16_t sr = ac97_nabm_rd16((uint16_t)(base + AC97_CH_SR));
+        if (sr == 0xFFFFu || (sr & 0x01u) != 0u) break;
         __asm__ volatile("pause");
     }
 }
@@ -339,12 +339,13 @@ const audio_hw_ops_t *ac97_probe(void) {
 
     /* Cold reset release + interrupt enable */
     ac97_nabm_wr32(AC97_NABM_GLOB_CNT, 0x00000002u);
-    uint32_t t0 = timer_millis();
-    while ((ac97_nabm_rd32(AC97_NABM_GLOB_STA) & 0x0100u) == 0u) {
-        if (timer_elapsed_ms(t0) > 200u) {
+    for (;;) {
+        uint32_t gs = ac97_nabm_rd32(AC97_NABM_GLOB_STA);
+        if (gs == 0xFFFFFFFFu) {
             memset(&s_ac97, 0, sizeof(s_ac97));
             return NULL;
         }
+        if ((gs & 0x0100u) != 0u) break;
         __asm__ volatile("pause");
     }
 
@@ -368,8 +369,8 @@ const audio_hw_ops_t *ac97_probe(void) {
         ac97_nam_wr16(AC97_NAM_ADC_RATE, 44100u);
         uint16_t rd_dac = ac97_nam_rd16(AC97_NAM_DAC_RATE);
         uint16_t rd_adc = ac97_nam_rd16(AC97_NAM_ADC_RATE);
-        if (rd_dac >= 8000u && rd_dac <= 48000u) dac_rate = rd_dac;
-        if (rd_adc >= 8000u && rd_adc <= 48000u) adc_rate = rd_adc;
+        if (rd_dac != 0u && rd_dac != 0xFFFFu) dac_rate = rd_dac;
+        if (rd_adc != 0u && rd_adc != 0xFFFFu) adc_rate = rd_adc;
     }
 
     s_ac97.po_bdl  = (ac97_bdl_entry_t *)memory_page_alloc();

@@ -23,6 +23,11 @@
 #define VBLK_T_OUT          1u
 #define VBLK_T_FLUSH        4u
 
+#define VMMIO_BASE_SCAN     0xFEB00000u
+#define VMMIO_STRIDE        0x00000200u
+#define VMMIO_MAX_SLOTS     32u
+#define VMMIO_MAGIC         0x74726976u
+
 typedef struct __attribute__((packed)) {
     uint64_t addr;
     uint32_t len;
@@ -77,9 +82,12 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
     bool is_modern;
+    bool is_mmio;
     bool dead;
     bool has_flush;
     uint16_t io_base;
+    volatile uint8_t *mmio_base;
+    uint32_t mmio_version;
     volatile vblk_common_cfg_t *common;
     volatile uint16_t *notify_ptr;
     volatile uint8_t *dev_cfg;
@@ -110,10 +118,18 @@ static inline uint64_t vblk_v2p(const void *p) {
 }
 
 static void vblk_reset_and_quarantine(vblk_dev_t *dev) {
-    if (dev->is_modern && dev->common) {
+    if (dev->is_mmio && dev->mmio_base) {
+        *(volatile uint32_t *)(dev->mmio_base + 0x70u) = 0u;
+        for (;;) {
+            uint32_t st = *(volatile uint32_t *)(dev->mmio_base + 0x70u);
+            if (st == 0u || st == 0xFFFFFFFFu) break;
+            __asm__ volatile("pause");
+        }
+    } else if (dev->is_modern && dev->common) {
         dev->common->device_status = 0u;
-        uint32_t t0 = timer_millis();
-        while (dev->common->device_status != 0u && timer_elapsed_ms(t0) < 100u) {
+        for (;;) {
+            uint8_t st = dev->common->device_status;
+            if (st == 0u || st == 0xFFu) break;
             __asm__ volatile("pause");
         }
     } else if (!dev->is_modern) {
@@ -131,24 +147,30 @@ static bool vblk_submit_wait(vblk_dev_t *dev, uint16_t head_desc, bool *out_time
     dev->avail->idx = (uint16_t)(aidx + 1u);
     __sync_synchronize();
 
-    if (dev->is_modern) {
+    if (dev->is_mmio) {
+        *(volatile uint32_t *)(dev->mmio_base + 0x50u) = 0u;
+    } else if (dev->is_modern) {
         *dev->notify_ptr = 0u;
     } else {
         outw((uint16_t)(dev->io_base + 0x10u), 0u);
     }
 
-    uint32_t t0 = timer_millis();
-    while (timer_elapsed_ms(t0) < 5000u) {
+    for (;;) {
         __sync_synchronize();
         if (dev->used->idx != dev->last_used) {
             dev->last_used = dev->used->idx;
             return (*dev->status_byte == 0u);
         }
+        uint32_t st = dev->is_mmio
+            ? *(volatile uint32_t *)(dev->mmio_base + 0x70u)
+            : (dev->is_modern ? (uint32_t)dev->common->device_status
+                              : (uint32_t)inb((uint16_t)(dev->io_base + 0x12u)));
+        if (st == 0xFFFFFFFFu || (!dev->is_mmio && st == 0xFFu) || (st & 0x40u) != 0u) {
+            vblk_reset_and_quarantine(dev);
+            return false;
+        }
         __asm__ volatile("pause");
     }
-    if (out_timed_out) *out_timed_out = true;
-    vblk_reset_and_quarantine(dev);
-    return false;
 }
 
 static bool vblk_exec_flush(vblk_dev_t *dev) {
@@ -174,11 +196,13 @@ static bool vblk_exec_flush(vblk_dev_t *dev) {
 static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *buf,
                          uint64_t count, uint64_t *out_done_sectors) {
     if (!dev || !buf || count == 0ULL || dev->qsz < 3u) return false;
+    uint32_t align = (dev->blk_size >= 512u && (dev->blk_size % 512u) == 0u) ? dev->blk_size : 512u;
+    uint32_t max_chunk = 0xFFFFFFFFu - (0xFFFFFFFFu % align);
     bool is_read = (type == VBLK_T_IN);
     uint64_t max_bytes64 = (count > (uint64_t)(SIZE_MAX / 512u))
-        ? (uint64_t)((SIZE_MAX / 512u) * 512u) : (count * 512ULL);
-    size_t max_bytes = (size_t)max_bytes64;
-    if (max_bytes < 512u) return false;
+        ? (uint64_t)((SIZE_MAX / align) * align) : (count * 512ULL);
+    size_t max_bytes = ((size_t)max_bytes64 / align) * align;
+    if (max_bytes < align) return false;
 
     uint16_t max_data_segs = (uint16_t)(dev->qsz - 2u);
     uint16_t seg_cnt = 0u;
@@ -192,7 +216,7 @@ static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *
             break;
         }
         uint64_t run64 = (uint64_t)run;
-        uint32_t chunk = (run64 > 0xFFFFFFFFULL) ? 0xFFFFFE00u : (uint32_t)run64;
+        uint32_t chunk = (run64 > 0xFFFFFFFFULL) ? max_chunk : (uint32_t)run64;
         uint16_t idx = (uint16_t)(1u + seg_cnt);
         dev->desc[idx].addr  = pa;
         dev->desc[idx].len   = chunk;
@@ -203,16 +227,16 @@ static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *
         mapped_bytes = off;
     }
 
-    size_t xfer_bytes = (mapped_bytes / 512u) * 512u;
+    size_t xfer_bytes = (mapped_bytes / align) * align;
     size_t off_total = mapped_bytes;
     if (xfer_bytes == 0u || seg_cnt == 0u) {
         size_t b_try = max_bytes;
-        while (b_try >= 512u) {
+        while (b_try >= align) {
             bounce = (uint8_t *)kmalloc(b_try);
             if (bounce) break;
-            if (b_try == 512u) break;
-            b_try = ((b_try / 1024u) * 512u);
-            if (b_try < 512u) b_try = 512u;
+            if (b_try == align) break;
+            b_try = ((b_try / 2u) / align) * align;
+            if (b_try < align) b_try = align;
         }
         if (!bounce) return false;
         if (!is_read) memcpy(bounce, buf, b_try);
@@ -225,7 +249,7 @@ static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *
                 break;
             }
             uint64_t run64 = (uint64_t)run;
-            uint32_t chunk = (run64 > 0xFFFFFFFFULL) ? 0xFFFFFE00u : (uint32_t)run64;
+            uint32_t chunk = (run64 > 0xFFFFFFFFULL) ? max_chunk : (uint32_t)run64;
             uint16_t idx = (uint16_t)(1u + seg_cnt);
             dev->desc[idx].addr  = pa;
             dev->desc[idx].len   = chunk;
@@ -235,14 +259,14 @@ static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *
             off += chunk;
         }
         off_total = off;
-        xfer_bytes = (off / 512u) * 512u;
+        xfer_bytes = (off / align) * align;
         if (xfer_bytes == 0u || seg_cnt == 0u) {
             kfree(bounce);
             return false;
         }
     }
 
-    /* Trim final segment length if mapped_bytes landed mid-sector (direct or bounce). */
+    /* Trim final segment length if mapped_bytes landed mid-block (direct or bounce). */
     size_t built_bytes = bounce ? off_total : mapped_bytes;
     if (xfer_bytes < built_bytes) {
         size_t trim = built_bytes - xfer_bytes;
@@ -293,30 +317,92 @@ static bool vblk_exec_sg(vblk_dev_t *dev, uint32_t type, uint64_t sector, void *
     return ok;
 }
 
+static bool vblk_rw_sectors_locked(vblk_dev_t *dev, uint64_t lba, uint64_t count, void *buf, bool is_write) {
+    if (!dev || !buf || count == 0ULL) return false;
+    if (dev->blk_size < 512u || (dev->blk_size % 512u) != 0u) return false;
+    if (count > dev->total_sectors || lba > dev->total_sectors - count) return false;
+
+    uint32_t ratio = dev->blk_size / 512u;
+    uint8_t *ptr = (uint8_t *)buf;
+    uint64_t rem = count;
+    uint64_t cur_lba = lba;
+
+    if (ratio == 1u) {
+        while (rem > 0ULL) {
+            uint64_t done = 0ULL;
+            if (!vblk_exec_sg(dev, is_write ? VBLK_T_OUT : VBLK_T_IN, cur_lba, ptr, rem, &done) || done == 0ULL) {
+                return false;
+            }
+            ptr += (size_t)done * 512u;
+            cur_lba += done;
+            rem -= done;
+        }
+        return true;
+    }
+
+    uint8_t *tmp = (uint8_t *)kmalloc(dev->blk_size);
+    if (!tmp) return false;
+
+    bool ok = true;
+    while (rem > 0ULL) {
+        uint64_t sub = cur_lba % (uint64_t)ratio;
+        if (sub == 0ULL && rem >= (uint64_t)ratio) {
+            uint64_t aligned_rem = (rem / (uint64_t)ratio) * (uint64_t)ratio;
+            uint64_t done = 0ULL;
+            if (!vblk_exec_sg(dev, is_write ? VBLK_T_OUT : VBLK_T_IN, cur_lba, ptr, aligned_rem, &done) ||
+                done == 0ULL || (done % (uint64_t)ratio) != 0ULL) {
+                ok = false;
+                break;
+            }
+            ptr += (size_t)done * 512u;
+            cur_lba += done;
+            rem -= done;
+        } else {
+            uint64_t base_lba = cur_lba - sub;
+            if (base_lba > dev->total_sectors || dev->total_sectors - base_lba < (uint64_t)ratio) {
+                ok = false;
+                break;
+            }
+            uint64_t slices = (uint64_t)ratio - sub;
+            if (slices > rem) slices = rem;
+            uint64_t done = 0ULL;
+            if (!vblk_exec_sg(dev, VBLK_T_IN, base_lba, tmp, (uint64_t)ratio, &done) ||
+                done != (uint64_t)ratio) {
+                ok = false;
+                break;
+            }
+            size_t boff = (size_t)sub * 512u;
+            size_t blen = (size_t)slices * 512u;
+            if (is_write) {
+                memcpy(tmp + boff, ptr, blen);
+                done = 0ULL;
+                if (!vblk_exec_sg(dev, VBLK_T_OUT, base_lba, tmp, (uint64_t)ratio, &done) ||
+                    done != (uint64_t)ratio) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                memcpy(ptr, tmp + boff, blen);
+            }
+            ptr += blen;
+            cur_lba += slices;
+            rem -= slices;
+        }
+    }
+    kfree(tmp);
+    return ok;
+}
+
 static bool vblk_rw_sectors(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf, bool is_write) {
     if (!bdev || !buf || count == 0ULL) return false;
     uint32_t idx = (uint32_t)(uintptr_t)bdev->priv_data;
     if (idx >= s_vblk_count) return false;
     vblk_dev_t *dev = &s_vblk_devs[idx];
-    if (count > dev->total_sectors || lba > dev->total_sectors - count) return false;
-
-    uint8_t *ptr = (uint8_t *)buf;
-    uint64_t rem = count;
-    uint64_t cur_lba = lba;
 
     spin_lock_nopreempt(&dev->lock);
-    while (rem > 0ULL) {
-        uint64_t done = 0ULL;
-        if (!vblk_exec_sg(dev, is_write ? VBLK_T_OUT : VBLK_T_IN, cur_lba, ptr, rem, &done) || done == 0ULL) {
-            spin_unlock_nopreempt(&dev->lock);
-            return false;
-        }
-        ptr += (size_t)done * 512u;
-        cur_lba += done;
-        rem -= done;
-    }
+    bool ok = vblk_rw_sectors_locked(dev, lba, count, buf, is_write);
     spin_unlock_nopreempt(&dev->lock);
-    return true;
+    return ok;
 }
 
 static bool vblk_bdev_read(block_device_t *bdev, uint64_t lba, uint64_t count, void *buf) {
@@ -418,11 +504,12 @@ static bool vblk_setup_device(const pci_device_t *pdev, vblk_dev_t *out) {
 
     if (modern) {
         common->device_status = 0u;
-        uint32_t rt0 = timer_millis();
-        while (common->device_status != 0u && timer_elapsed_ms(rt0) < 200u) {
+        for (;;) {
+            uint8_t st = common->device_status;
+            if (st == 0u) break;
+            if (st == 0xFFu) return false;
             __asm__ volatile("pause");
         }
-        if (common->device_status != 0u) return false;
         common->device_status = 1u | 2u; /* ACK | DRIVER */
         __sync_synchronize();
 
@@ -591,6 +678,187 @@ static bool vblk_setup_device(const pci_device_t *pdev, vblk_dev_t *out) {
     return true;
 }
 
+static bool vblk_setup_mmio(uint32_t phys_base, vblk_dev_t *out) {
+    volatile uint8_t *base = (volatile uint8_t *)pci_map_bar((uint64_t)phys_base, VMMIO_STRIDE);
+    if (!base) return false;
+    if (*(volatile uint32_t *)(base + 0x000u) != VMMIO_MAGIC) return false;
+    if (*(volatile uint32_t *)(base + 0x008u) != 2u) return false;
+    uint32_t ver = *(volatile uint32_t *)(base + 0x004u);
+    if (ver != 1u && ver != 2u) return false;
+
+    memset(out, 0, sizeof(*out));
+    *(volatile uint32_t *)(base + 0x070u) = 0u;
+    for (;;) {
+        uint32_t st = *(volatile uint32_t *)(base + 0x070u);
+        if (st == 0u) break;
+        if (st == 0xFFFFFFFFu) return false;
+        __asm__ volatile("pause");
+    }
+    *(volatile uint32_t *)(base + 0x070u) = 1u | 2u; /* ACK | DRIVER */
+    __sync_synchronize();
+
+    *(volatile uint32_t *)(base + 0x014u) = 0u;
+    uint32_t f_lo = *(volatile uint32_t *)(base + 0x010u);
+    uint32_t drv_lo = 0u;
+    bool has_blk_size = (f_lo & (1u << 6)) != 0u;
+    bool has_flush = (f_lo & (1u << 9)) != 0u;
+    if (has_blk_size) drv_lo |= (1u << 6);
+    if (has_flush) drv_lo |= (1u << 9);
+    *(volatile uint32_t *)(base + 0x024u) = 0u;
+    *(volatile uint32_t *)(base + 0x020u) = drv_lo;
+
+    uint32_t blk_size = 512u;
+    if (has_blk_size) {
+        uint32_t bs = *(volatile uint32_t *)(base + 0x114u);
+        if (bs >= 512u && (bs % 512u) == 0u && (bs & (bs - 1u)) == 0u) blk_size = bs;
+    }
+
+    if (ver == 2u) {
+        *(volatile uint32_t *)(base + 0x014u) = 1u;
+        uint32_t f_hi = *(volatile uint32_t *)(base + 0x010u);
+        if ((f_hi & 1u) == 0u) {
+            *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+            return false;
+        }
+        *(volatile uint32_t *)(base + 0x024u) = 1u;
+        *(volatile uint32_t *)(base + 0x020u) = 1u;
+        __sync_synchronize();
+        *(volatile uint32_t *)(base + 0x070u) = 1u | 2u | 8u; /* FEATURES_OK */
+        __sync_synchronize();
+        if ((*(volatile uint32_t *)(base + 0x070u) & 8u) == 0u) {
+            *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+            return false;
+        }
+    } else {
+        *(volatile uint32_t *)(base + 0x028u) = 4096u;
+    }
+
+    uint32_t cap_lo = *(volatile uint32_t *)(base + 0x100u);
+    uint32_t cap_hi = *(volatile uint32_t *)(base + 0x104u);
+    uint64_t sectors = (uint64_t)cap_lo | ((uint64_t)cap_hi << 32);
+    if (sectors == 0ULL) {
+        *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+        return false;
+    }
+
+    *(volatile uint32_t *)(base + 0x030u) = 0u;
+    uint32_t qmax = *(volatile uint32_t *)(base + 0x034u);
+    if (qmax < 4u) {
+        *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+        return false;
+    }
+    uint16_t qsz = 1u;
+    while ((uint32_t)(qsz * 2u) <= qmax && qsz < 128u) qsz = (uint16_t)(qsz * 2u);
+
+    uint32_t desc_bytes = (uint32_t)qsz * (uint32_t)sizeof(vblk_desc_t);
+    uint32_t avail_bytes = 6u + (uint32_t)qsz * 2u;
+    uint32_t avail_off = desc_bytes;
+    uint32_t used_off = (avail_off + avail_bytes + 4095u) & ~4095u;
+    uint32_t used_bytes = 6u + (uint32_t)qsz * (uint32_t)sizeof(vblk_used_elem_t);
+    uint32_t ring_total = (used_off + used_bytes + 4095u) & ~4095u;
+
+    uint8_t *ring_va = (uint8_t *)memory_pages_alloc_contiguous(ring_total, 4096u);
+    void *meta_pg = memory_page_alloc();
+    if (!ring_va || !meta_pg) {
+        if (ring_va) {
+            for (uint32_t off = 0u; off < ring_total; off += 4096u) {
+                memory_page_free(ring_va + off);
+            }
+        }
+        if (meta_pg) memory_page_free(meta_pg);
+        *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+        return false;
+    }
+    uint64_t rphys = vblk_v2p(ring_va);
+    uint64_t mphys = vblk_v2p(meta_pg);
+    if (rphys == 0ULL || mphys == 0ULL || (ver == 1u && (rphys >> 12) >= 0x100000000ULL)) {
+        for (uint32_t off = 0u; off < ring_total; off += 4096u) {
+            memory_page_free(ring_va + off);
+        }
+        memory_page_free(meta_pg);
+        *(volatile uint32_t *)(base + 0x070u) = 0x80u;
+        return false;
+    }
+    memset(ring_va, 0, ring_total);
+    memset(meta_pg, 0, 4096u);
+
+    out->is_mmio = true;
+    out->is_modern = (ver == 2u);
+    out->mmio_base = base;
+    out->mmio_version = ver;
+    out->qsz = qsz;
+    out->desc = (vblk_desc_t *)ring_va;
+    out->avail = (vblk_avail_t *)(ring_va + avail_off);
+    out->used = (vblk_used_t *)(ring_va + used_off);
+    out->avail->flags = 1u; /* NO_INT */
+    out->req_hdr = (vblk_req_hdr_t *)meta_pg;
+    out->req_hdr_pa = mphys;
+    out->status_byte = (uint8_t *)meta_pg + 64u;
+    out->status_byte_pa = mphys + 64ULL;
+    out->has_flush = has_flush;
+    out->blk_size = blk_size;
+    out->total_sectors = sectors;
+    spinlock_init(&out->lock);
+
+    *(volatile uint32_t *)(base + 0x038u) = (uint32_t)qsz;
+    if (ver == 2u) {
+        *(volatile uint32_t *)(base + 0x080u) = (uint32_t)rphys;
+        *(volatile uint32_t *)(base + 0x084u) = (uint32_t)(rphys >> 32);
+        *(volatile uint32_t *)(base + 0x090u) = (uint32_t)(rphys + avail_off);
+        *(volatile uint32_t *)(base + 0x094u) = (uint32_t)((rphys + avail_off) >> 32);
+        *(volatile uint32_t *)(base + 0x0A0u) = (uint32_t)(rphys + used_off);
+        *(volatile uint32_t *)(base + 0x0A4u) = (uint32_t)((rphys + used_off) >> 32);
+        __sync_synchronize();
+        *(volatile uint32_t *)(base + 0x044u) = 1u;
+        __sync_synchronize();
+        *(volatile uint32_t *)(base + 0x070u) = 1u | 2u | 8u | 4u; /* DRIVER_OK */
+    } else {
+        *(volatile uint32_t *)(base + 0x03Cu) = 4096u;
+        *(volatile uint32_t *)(base + 0x040u) = (uint32_t)(rphys >> 12);
+        __sync_synchronize();
+        *(volatile uint32_t *)(base + 0x070u) = 1u | 2u | 4u; /* DRIVER_OK */
+    }
+    return true;
+}
+
+static void vblk_register_slot(uint32_t dev_idx) {
+    vblk_dev_t *d = &s_vblk_devs[dev_idx];
+    uint8_t *mbr_buf = (uint8_t *)kmalloc(512u);
+    spin_lock_nopreempt(&d->lock);
+    bool has_mbr = (mbr_buf != NULL &&
+                    vblk_rw_sectors_locked(d, 0ULL, 1ULL, mbr_buf, false) &&
+                    mbr_buf[510] == 0x55u && mbr_buf[511] == 0xAAu);
+    spin_unlock_nopreempt(&d->lock);
+    if (mbr_buf) kfree(mbr_buf);
+
+    size_t name_cap = 16u;
+    for (uint32_t tmp = dev_idx; tmp >= 10u; tmp /= 10u) name_cap++;
+    char *name_buf = (char *)kmalloc(name_cap);
+    if (name_buf) {
+        snprintf(name_buf, name_cap, "vblk%u", dev_idx);
+    }
+
+    block_device_t bdev;
+    memset(&bdev, 0, sizeof(bdev));
+    bdev.name = name_buf ? name_buf : "vblk";
+    bdev.total_sectors = d->total_sectors;
+    bdev.sector_size = 512u;
+    bdev.flags = has_mbr ? BLOCK_DEV_BOOTABLE : 0u;
+    bdev.ops = &s_vblk_ops;
+    bdev.priv_data = (void *)(uintptr_t)dev_idx;
+    if (block_dev_register(&bdev) == 0) {
+        printf("[virtio_blk] Registered '%s' (%llu sectors, native %uB, %s%s%s)\n",
+               bdev.name, (unsigned long long)d->total_sectors, d->blk_size,
+               d->is_mmio ? "mmio-" : "",
+               d->is_modern ? "modern" : "legacy",
+               has_mbr ? ", bootable" : "");
+    } else {
+        vblk_reset_and_quarantine(d);
+        s_vblk_count--;
+    }
+    if (name_buf) kfree(name_buf);
+}
+
 void virtio_blk_init(void) {
     if (__atomic_exchange_n(&s_vblk_initialized, 1, __ATOMIC_ACQ_REL) != 0) {
         return;
@@ -614,43 +882,22 @@ void virtio_blk_init(void) {
         uint32_t dev_idx = s_vblk_count;
         if (!vblk_setup_device(pdev, &s_vblk_devs[dev_idx])) continue;
         s_vblk_count++;
+        vblk_register_slot(dev_idx);
+    }
 
-        vblk_dev_t *d = &s_vblk_devs[dev_idx];
-        uint8_t *mbr_buf = (uint8_t *)kmalloc(512u);
-        uint64_t mbr_done = 0ULL;
-        spin_lock_nopreempt(&d->lock);
-        bool has_mbr = (mbr_buf != NULL &&
-                        vblk_exec_sg(d, VBLK_T_IN, 0ULL, mbr_buf, 1ULL, &mbr_done) &&
-                        mbr_done == 1ULL &&
-                        mbr_buf[510] == 0x55u && mbr_buf[511] == 0xAAu);
-        spin_unlock_nopreempt(&d->lock);
-        if (mbr_buf) kfree(mbr_buf);
-
-        size_t name_cap = 16u;
-        for (uint32_t tmp = dev_idx; tmp >= 10u; tmp /= 10u) name_cap++;
-        char *name_buf = (char *)kmalloc(name_cap);
-        if (name_buf) {
-            snprintf(name_buf, name_cap, "vblk%u", dev_idx);
+    for (uint32_t slot = 0u; slot < VMMIO_MAX_SLOTS; slot++) {
+        uint32_t addr = VMMIO_BASE_SCAN + slot * VMMIO_STRIDE;
+        if (s_vblk_count >= s_vblk_cap) {
+            uint32_t nc = s_vblk_cap ? (s_vblk_cap * 2u) : 4u;
+            vblk_dev_t *na = (vblk_dev_t *)krealloc(s_vblk_devs, (size_t)nc * sizeof(vblk_dev_t));
+            if (!na) return;
+            s_vblk_devs = na;
+            s_vblk_cap = nc;
         }
-
-        block_device_t bdev;
-        memset(&bdev, 0, sizeof(bdev));
-        bdev.name = name_buf ? name_buf : "vblk";
-        bdev.total_sectors = d->total_sectors;
-        bdev.sector_size = 512u;
-        bdev.flags = has_mbr ? BLOCK_DEV_BOOTABLE : 0u;
-        bdev.ops = &s_vblk_ops;
-        bdev.priv_data = (void *)(uintptr_t)dev_idx;
-        if (block_dev_register(&bdev) == 0) {
-            printf("[virtio_blk] Registered '%s' (%llu sectors, native %uB, %s%s)\n",
-                   bdev.name, (unsigned long long)d->total_sectors, d->blk_size,
-                   d->is_modern ? "modern" : "legacy",
-                   has_mbr ? ", bootable" : "");
-        } else {
-            vblk_reset_and_quarantine(d);
-            s_vblk_count--;
-        }
-        if (name_buf) kfree(name_buf);
+        uint32_t dev_idx = s_vblk_count;
+        if (!vblk_setup_mmio(addr, &s_vblk_devs[dev_idx])) continue;
+        s_vblk_count++;
+        vblk_register_slot(dev_idx);
     }
 }
 

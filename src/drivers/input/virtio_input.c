@@ -365,13 +365,14 @@ static bool vio_in_setup_one(const pci_device_t *pdev) {
     vio_in_cfg_free(&cfg);
 
     common->device_status = 0u;
-    uint32_t rt0 = timer_millis();
-    while (common->device_status != 0u && timer_elapsed_ms(rt0) < 200u) {
+    for (;;) {
+        uint8_t st = common->device_status;
+        if (st == 0u) break;
+        if (st == 0xFFu) {
+            if (dev_name) kfree(dev_name);
+            return false;
+        }
         __asm__ volatile("pause");
-    }
-    if (common->device_status != 0u) {
-        if (dev_name) kfree(dev_name);
-        return false;
     }
     common->device_status = 1u | 2u;
     __sync_synchronize();
